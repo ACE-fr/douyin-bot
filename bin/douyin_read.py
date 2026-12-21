@@ -42,6 +42,7 @@ douyin_read.py — 抖音作品全量只读阅读、长文解析与快速评论�
 import argparse
 import base64
 import hashlib
+import html
 import json
 import math
 import os
@@ -76,8 +77,17 @@ STATE_DB = cdpmod.STATE_DB
 DEFAULT_MAX_FRAMES = 12
 HARD_MAX_FRAMES = 20
 AUTO_CLEANUP_KEEP_WORKS = 5
+AUTO_CLEANUP_KEEP_DIAGS = 3
 AUTO_CLEANUP_MAX_AGE_SEC = 24 * 3600
 AUTO_CLEANUP_MAX_BYTES = 30 * 1024 * 1024
+
+CAPTION_MAX_BYTES = 512 * 1024
+CAPTION_FETCH_TIMEOUT = 5.0
+STORYBOARD_TARGET_MAX_BYTES = 120 * 1024
+DEFAULT_AUDIO_MAX_SEC = 300
+HARD_MAX_AUDIO_SEC = 1800
+STORYBOARD_MODES = ("auto", "2x3", "3x3", "4x3", "off")
+AUDIO_MODES = ("off", "auto", "always")
 
 DEFAULT_READ_TIMEOUT = 45.0
 DEFAULT_COMMENTS_TIMEOUT = 25.0
@@ -624,6 +634,44 @@ def read_and_stop_playback(cdp: CDPClient) -> Dict[str, Any]:
 # Output Directory Cleanup Policy
 # ---------------------------------------------------------------------------
 
+def _list_managed_artifacts(out_dir: Path) -> List[Path]:
+    """List managed screenshot, storyboard, audio, and diagnostic artifacts in out_dir."""
+    files: List[Path] = []
+    seen = set()
+    for pat in ("*.jpg", "audio_*.ogg", "audio_*.mp3"):
+        for f in out_dir.glob(pat):
+            if f.name in seen:
+                continue
+            try:
+                if f.is_file():
+                    seen.add(f.name)
+                    files.append(f)
+            except Exception:
+                pass
+    return files
+
+
+def _extract_work_id_from_prefix(work_prefix: str) -> str:
+    m = re.match(r"^(?:note|video|article)_(\d+)$", str(work_prefix or ""))
+    return m.group(1) if m else ""
+
+
+def _artifact_group_key(name: str) -> Optional[str]:
+    """Map an artifact filename to its work group key (None for diag_*.jpg handled separately)."""
+    if name.startswith("diag_") and name.endswith(".jpg"):
+        return None
+    m = re.match(r"^((?:note|video|article)_\d+)_\d+\.jpg$", name)
+    if m:
+        return m.group(1)
+    m_sb = re.match(r"^storyboard_(\d+)\.jpg$", name)
+    if m_sb:
+        return f"video_{m_sb.group(1)}"
+    m_au = re.match(r"^audio_(\d+)\.(?:ogg|mp3)$", name)
+    if m_au:
+        return f"video_{m_au.group(1)}"
+    return name
+
+
 def prepare_out_dir(
     out_dir: Path,
     work_prefix: str,
@@ -633,8 +681,9 @@ def prepare_out_dir(
 ) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     removed = 0
+    work_id = _extract_work_id_from_prefix(work_prefix)
     if clean_before:
-        for f in out_dir.glob("*.jpg"):
+        for f in _list_managed_artifacts(out_dir):
             try:
                 f.unlink()
                 removed += 1
@@ -653,6 +702,15 @@ def prepare_out_dir(
                 removed += 1
             except Exception:
                 pass
+        if work_id:
+            for extra_name in (f"storyboard_{work_id}.jpg", f"audio_{work_id}.ogg", f"audio_{work_id}.mp3"):
+                ef = out_dir / extra_name
+                if ef.exists():
+                    try:
+                        ef.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
     else:
         for f in out_dir.glob(f"{work_prefix}_*.jpg"):
             try:
@@ -660,23 +718,49 @@ def prepare_out_dir(
                 removed += 1
             except Exception:
                 pass
+        if work_id:
+            for extra_name in (f"storyboard_{work_id}.jpg", f"audio_{work_id}.ogg", f"audio_{work_id}.mp3"):
+                ef = out_dir / extra_name
+                if ef.exists():
+                    try:
+                        ef.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
 
     pruned = 0
     if not no_cleanup and out_dir.resolve() == DEFAULT_OUT_DIR.resolve():
         now = time.time()
-        all_jpgs = list(out_dir.glob("*.jpg"))
-        for f in list(all_jpgs):
+        all_files = _list_managed_artifacts(out_dir)
+        for f in list(all_files):
             try:
                 if now - f.stat().st_mtime > AUTO_CLEANUP_MAX_AGE_SEC:
                     f.unlink()
-                    all_jpgs.remove(f)
+                    all_files.remove(f)
                     pruned += 1
             except Exception:
                 pass
+
+        # Prune diag_*.jpg separately (keep latest AUTO_CLEANUP_KEEP_DIAGS) so diags never evict works
+        diag_files = sorted(
+            (f for f in all_files if f.name.startswith("diag_") and f.name.endswith(".jpg") and f.exists()),
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        for old_diag in diag_files[AUTO_CLEANUP_KEEP_DIAGS:]:
+            try:
+                old_diag.unlink()
+                pruned += 1
+            except Exception:
+                pass
+
         groups: Dict[str, List[Path]] = {}
-        for f in all_jpgs:
-            m = re.match(r"^((?:note|video|article)_\d+)_\d+\.jpg$", f.name)
-            key = m.group(1) if m else f.name
+        for f in all_files:
+            if not f.exists():
+                continue
+            key = _artifact_group_key(f.name)
+            if key is None:
+                continue
             groups.setdefault(key, []).append(f)
         if len(groups) >= AUTO_CLEANUP_KEEP_WORKS:
             ordered = sorted(
@@ -692,8 +776,8 @@ def prepare_out_dir(
                     except Exception:
                         pass
         rem_files = sorted(
-            (f for f in out_dir.glob("*.jpg") if f.exists()),
-            key=lambda p: p.stat().st_mtime,
+            (f for f in _list_managed_artifacts(out_dir) if f.exists()),
+            key=lambda p: (p.stat().st_mtime, p.name),
         )
         total_bytes = sum(f.stat().st_size for f in rem_files)
         while total_bytes > AUTO_CLEANUP_MAX_BYTES and rem_files:
@@ -706,6 +790,23 @@ def prepare_out_dir(
             except Exception:
                 pass
     return {"removed_current_stale": removed, "pruned_old": pruned}
+
+
+def _maybe_capture_read_diag(
+    cdp: Any,
+    tag: str,
+    out_dir: Optional[Path] = None,
+    hint: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Safely invoke cdpmod.capture_failure_diag on fatal DOM failure paths (non-throwing, mock-safe)."""
+    fn = getattr(cdpmod, "capture_failure_diag", None)
+    if not callable(fn):
+        return {}
+    try:
+        res = fn(cdp, tag, out_dir=out_dir, hint=hint)
+        return res if isinstance(res, dict) and res.get("diag_screenshot") else {}
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -2410,6 +2511,13 @@ def _read_note_on_page(
     else:
         meta = _extract_note_meta(cdp)
         missing_list = ["timeout_exceeded"] if budget.timed_out else ["image_count_unreadable"]
+        diag = (
+            {}
+            if budget.timed_out
+            else _maybe_capture_read_diag(
+                cdp, "read_note_dom", out_dir=out_dir, hint={"aweme_id": actual_id, "missing": missing_list}
+            )
+        )
         return {
             "ok": False,
             "aweme_id": actual_id,
@@ -2426,6 +2534,7 @@ def _read_note_on_page(
             "captcha_detected": False,
             "drifted": False,
             "parked": not keep_page,
+            **diag,
             "meta": {"hydrated": hydrated, "playback": playback_info, "detect": _summarize_detect_info(detect_info)},
         }, 4
 
@@ -2608,6 +2717,15 @@ def _read_note_on_page(
         },
     }
     exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
+    if not read_complete and not budget.timed_out and not post_safety["captcha_detected"] and not drifted:
+        result.update(
+            _maybe_capture_read_diag(
+                cdp,
+                "read_note_incomplete",
+                out_dir=out_dir,
+                hint={"aweme_id": actual_id, "missing": missing[:5]},
+            )
+        )
     return result, exit_code
 
 
@@ -2884,6 +3002,1091 @@ def _collect_play_urls(detail_obj: Optional[Dict[str, Any]], dom_video: Dict[str
     return urls
 
 
+# ---------------------------------------------------------------------------
+# Phase 3: XHR Native Captions, Chapters, Storyboard & On-Demand Mono Audio
+# ---------------------------------------------------------------------------
+
+_CAPTION_TIME_LINE_RE = re.compile(
+    r"^\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})(?:\s.*)?$"
+)
+_CAPTION_TAG_RE = re.compile(r"<[^>]+>")
+_CAPTION_ASS_TAG_RE = re.compile(r"\{\\[^}]+\}")
+_AUDIO_NETWORK_ERR_RE = re.compile(
+    r"http error|403|404|410|connection|timed out|timeout|name or service|temporary failure|"
+    r"end of file|invalid data found|server returned|network is unreachable",
+    re.IGNORECASE,
+)
+_AUDIO_CODEC_ERR_RE = re.compile(
+    r"unknown encoder|encoder\s+['\"]?libopus|could not find|unsupported codec|invalid argument",
+    re.IGNORECASE,
+)
+
+
+def _is_http_url(u: Any) -> bool:
+    return isinstance(u, str) and u.strip().startswith(("http://", "https://"))
+
+
+def _parse_caption_timestamp(ts_str: str) -> Optional[float]:
+    """Parse WebVTT/SRT timestamp ('HH:MM:SS.mmm', 'HH:MM:SS,mmm', 'MM:SS.mmm') into seconds."""
+    s = str(ts_str or "").strip().replace(",", ".")
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        return None
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_caption_text(raw: str) -> str:
+    s = _CAPTION_TAG_RE.sub("", str(raw or ""))
+    s = _CAPTION_ASS_TAG_RE.sub("", s)
+    s = html.unescape(s)
+    s = cdpmod.sanitize_surrogates(s)
+    s = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def parse_vtt_or_srt(raw_text: str) -> List[Dict[str, Any]]:
+    """Parse WebVTT or SRT subtitle text into normalized [{'start', 'end', 'text'}] segments."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return []
+    text = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    segments: List[Dict[str, Any]] = []
+    n = len(lines)
+    i = 0
+
+    while i < n:
+        line = lines[i].strip()
+        if not line:
+            i += 1
+            continue
+        # Skip WebVTT header / metadata blocks
+        upper = line.upper()
+        if upper.startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+            i += 1
+            while i < n and lines[i].strip() and not _CAPTION_TIME_LINE_RE.match(lines[i]):
+                i += 1
+            continue
+
+        m = _CAPTION_TIME_LINE_RE.match(line)
+        if not m:
+            i += 1
+            continue
+
+        start_s = _parse_caption_timestamp(m.group(1))
+        end_s = _parse_caption_timestamp(m.group(2))
+        i += 1
+
+        cue_lines: List[str] = []
+        while i < n:
+            cur = lines[i].strip()
+            if not cur:
+                i += 1
+                break
+            if _CAPTION_TIME_LINE_RE.match(cur):
+                break
+            # Handle adjacent SRT cue without blank line: pure index followed by timestamp line
+            if cur.isdigit() and i + 1 < n and _CAPTION_TIME_LINE_RE.match(lines[i + 1].strip()):
+                i += 1
+                break
+            cue_lines.append(cur)
+            i += 1
+
+        if start_s is None or end_s is None:
+            continue
+        clean = _clean_caption_text(" ".join(cue_lines))
+        if not clean:
+            continue
+        segments.append({
+            "start": round(max(0.0, start_s), 3),
+            "end": round(max(start_s, end_s), 3),
+            "text": clean,
+        })
+
+    return segments
+
+
+def parse_json_captions(raw_text: Any) -> List[Dict[str, Any]]:
+    """Parse Douyin/ByteDance JSON caption payloads (utterances/segments/body/events) into segments."""
+    obj = raw_text
+    if isinstance(raw_text, str):
+        trimmed = raw_text.lstrip("\ufeff").strip()
+        if not trimmed or not trimmed.startswith(("{", "[")):
+            return []
+        try:
+            obj = json.loads(trimmed)
+        except Exception:
+            return []
+
+    items: Optional[List[Any]] = None
+    if isinstance(obj, list):
+        items = obj
+    elif isinstance(obj, dict):
+        for key in ("utterances", "segments", "body", "captions", "subtitles", "events"):
+            val = obj.get(key)
+            if isinstance(val, list):
+                items = val
+                break
+        if items is None and isinstance(obj.get("data"), dict):
+            data_obj = obj["data"]
+            for key in ("utterances", "segments", "body", "captions", "subtitles", "events"):
+                val = data_obj.get(key)
+                if isinstance(val, list):
+                    items = val
+                    break
+    if not items:
+        return []
+
+    dict_items = [it for it in items if isinstance(it, dict)]
+    if not dict_items:
+        return []
+
+    # Detect whether start_time/end_time are in milliseconds (Douyin standard) vs fractional seconds
+    has_fractional_st = False
+    max_st_val = 0.0
+    for it in dict_items:
+        for k in ("start_time", "end_time"):
+            v = it.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                max_st_val = max(max_st_val, fv)
+                if isinstance(v, float) and not fv.is_integer():
+                    has_fractional_st = True
+    start_time_is_sec = has_fractional_st and max_st_val <= 3600.0
+
+    def _to_float(val: Any) -> Optional[float]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    segments: List[Dict[str, Any]] = []
+    for it in dict_items:
+        start_s: Optional[float] = None
+        end_s: Optional[float] = None
+
+        if "start_ms" in it or "end_ms" in it:
+            s_v = _to_float(it.get("start_ms"))
+            e_v = _to_float(it.get("end_ms"))
+            start_s = (s_v / 1000.0) if s_v is not None else 0.0
+            end_s = (e_v / 1000.0) if e_v is not None else start_s
+        elif "tStartMs" in it:
+            s_v = _to_float(it.get("tStartMs"))
+            d_v = _to_float(it.get("dDurationMs")) or 0.0
+            start_s = (s_v / 1000.0) if s_v is not None else 0.0
+            end_s = start_s + max(0.0, d_v / 1000.0)
+        elif "start_time" in it or "end_time" in it:
+            s_v = _to_float(it.get("start_time"))
+            e_v = _to_float(it.get("end_time"))
+            div = 1.0 if start_time_is_sec else 1000.0
+            start_s = (s_v / div) if s_v is not None else 0.0
+            end_s = (e_v / div) if e_v is not None else start_s
+        elif "start" in it or "end" in it:
+            s_v = _to_float(it.get("start"))
+            e_v = _to_float(it.get("end"))
+            start_s = s_v if s_v is not None else 0.0
+            end_s = e_v if e_v is not None else start_s
+        elif "from" in it or "to" in it:
+            s_v = _to_float(it.get("from"))
+            e_v = _to_float(it.get("to"))
+            start_s = s_v if s_v is not None else 0.0
+            end_s = e_v if e_v is not None else start_s
+        else:
+            start_s = 0.0
+            end_s = 0.0
+
+        raw_txt = it.get("text")
+        if not isinstance(raw_txt, str) or not raw_txt.strip():
+            raw_txt = it.get("content")
+        if (not isinstance(raw_txt, str) or not raw_txt.strip()) and isinstance(it.get("words"), list):
+            raw_txt = "".join(
+                str(w.get("text") or w.get("word") or "")
+                for w in it["words"]
+                if isinstance(w, dict)
+            )
+        if (not isinstance(raw_txt, str) or not raw_txt.strip()) and isinstance(it.get("segs"), list):
+            raw_txt = "".join(
+                str(sg.get("utf8") or sg.get("text") or "")
+                for sg in it["segs"]
+                if isinstance(sg, dict)
+            )
+        clean = _clean_caption_text(str(raw_txt or ""))
+        if not clean:
+            continue
+        start_s = max(0.0, float(start_s or 0.0))
+        end_s = max(start_s, float(end_s if end_s is not None else start_s))
+        segments.append({
+            "start": round(start_s, 3),
+            "end": round(end_s, 3),
+            "text": clean,
+        })
+
+    return segments
+
+
+def parse_caption_content(raw_text: str, fmt_hint: str = "") -> List[Dict[str, Any]]:
+    """Auto-detect and parse WebVTT, SRT, or JSON caption text into normalized segments."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return []
+    trimmed = raw_text.lstrip("\ufeff").strip()
+    hint = str(fmt_hint or "").lower()
+    if trimmed.startswith(("{", "[")) or "json" in hint:
+        segs = parse_json_captions(trimmed)
+        if segs:
+            return segs
+    if "-->" in trimmed or any(k in hint for k in ("vtt", "webvtt", "srt")):
+        segs = parse_vtt_or_srt(trimmed)
+        if segs:
+            return segs
+    return parse_json_captions(trimmed) or parse_vtt_or_srt(trimmed)
+
+
+def extract_caption_tracks(detail_obj: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Defensively extract soft caption/subtitle track descriptors from aweme/detail XHR.
+    Inspects video.cla_info.caption_infos[], video.caption_infos[], caption_infos[],
+    video.subtitle_infos[], and subtitle_infos[]. Pure helper, zero network calls.
+    """
+    if not isinstance(detail_obj, dict):
+        return []
+    vobj = detail_obj.get("video") if isinstance(detail_obj.get("video"), dict) else {}
+    cla_info = vobj.get("cla_info") if isinstance(vobj.get("cla_info"), dict) else {}
+    orig_lang_info = cla_info.get("original_language_info") if isinstance(cla_info.get("original_language_info"), dict) else {}
+    orig_lang = str(
+        orig_lang_info.get("lang")
+        or orig_lang_info.get("language_code")
+        or cla_info.get("original_language")
+        or ""
+    ).strip().lower()
+
+    raw_lists = [
+        cla_info.get("caption_infos"),
+        vobj.get("caption_infos"),
+        detail_obj.get("caption_infos"),
+        vobj.get("subtitle_infos"),
+        detail_obj.get("subtitle_infos"),
+    ]
+
+    tracks: List[Dict[str, Any]] = []
+    seen_track_keys = set()
+
+    def _collect_track_urls(item: Dict[str, Any]) -> List[str]:
+        urls: List[str] = []
+        seen_u = set()
+
+        def _add(u: Any) -> None:
+            if _is_http_url(u):
+                cu = u.strip()
+                if cu not in seen_u:
+                    seen_u.add(cu)
+                    urls.append(cu)
+
+        for key in ("url_list", "UrlList"):
+            val = item.get(key)
+            if isinstance(val, list):
+                for u in val:
+                    _add(u)
+            elif isinstance(val, dict):
+                for subk in ("main_url", "backup_url", "fallback_url"):
+                    _add(val.get(subk))
+                if isinstance(val.get("url_list"), list):
+                    for u in val["url_list"]:
+                        _add(u)
+        for key in ("url", "Url", "src"):
+            _add(item.get(key))
+        return urls
+
+    for raw_list in raw_lists:
+        if not isinstance(raw_list, list):
+            continue
+        for idx, raw_item in enumerate(raw_list):
+            item = raw_item
+            if isinstance(item, str) and item.strip().startswith("{"):
+                try:
+                    item = json.loads(item)
+                except Exception:
+                    continue
+            if not isinstance(item, dict):
+                continue
+
+            urls = _collect_track_urls(item)
+            inline_raw = item.get("utterances") or item.get("segments")
+            inline_text = item.get("caption_text") or item.get("content") or ""
+            if not urls and not inline_raw and not (isinstance(inline_text, str) and inline_text.strip()):
+                continue
+
+            lang = str(
+                item.get("lang")
+                or item.get("language")
+                or item.get("language_code")
+                or item.get("LanguageCodeName")
+                or item.get("LanguageCode")
+                or ""
+            ).strip()
+            fmt = str(
+                item.get("caption_format")
+                or item.get("format")
+                or item.get("Format")
+                or ""
+            ).strip().lower()
+            is_auto = bool(item.get("is_auto_generated", False))
+            is_orig = bool(
+                item.get("is_original_caption")
+                or item.get("is_original")
+                or (orig_lang and lang.lower() == orig_lang)
+            )
+            track_key = (tuple(urls), lang.lower(), fmt)
+            if track_key in seen_track_keys:
+                continue
+            seen_track_keys.add(track_key)
+
+            tracks.append({
+                "urls": urls,
+                "language": cdpmod.sanitize_surrogates(lang),
+                "format": fmt,
+                "is_auto_generated": is_auto,
+                "is_original": is_orig,
+                "inline_segments": inline_raw if isinstance(inline_raw, list) else None,
+                "inline_text": inline_text if isinstance(inline_text, str) else "",
+                "_order": len(tracks) + idx * 0.001,
+            })
+
+    def _track_priority(t: Dict[str, Any]) -> Tuple[int, int, int, int, float]:
+        lang_l = (t.get("language") or "").lower()
+        is_zh = 1 if (lang_l.startswith(("zh", "cmn")) or lang_l in ("cn", "chinese")) else 0
+        is_orig = 1 if t.get("is_original") else 0
+        not_auto = 0 if t.get("is_auto_generated") else 1
+        fmt_l = t.get("format") or ""
+        good_fmt = 1 if any(k in fmt_l for k in ("webvtt", "vtt", "srt", "json")) else 0
+        return (-is_orig, -is_zh, -not_auto, -good_fmt, float(t.get("_order", 0)))
+
+    tracks.sort(key=_track_priority)
+    for t in tracks:
+        t.pop("_order", None)
+    return tracks
+
+
+def _fetch_caption_text(
+    url: str,
+    user_agent: str = "Mozilla/5.0",
+    timeout: float = CAPTION_FETCH_TIMEOUT,
+    max_bytes: int = CAPTION_MAX_BYTES,
+) -> str:
+    """Fetch a remote soft-caption track with strict timeout (<=5s) and size (<=512KB) caps."""
+    if not _is_http_url(url):
+        raise ValueError("invalid_caption_url")
+    eff_timeout = max(0.5, min(CAPTION_FETCH_TIMEOUT, float(timeout)))
+    eff_max = max(1024, min(CAPTION_MAX_BYTES, int(max_bytes)))
+    req = urllib.request.Request(
+        url.strip(),
+        headers={
+            "User-Agent": user_agent or "Mozilla/5.0",
+            "Referer": "https://www.douyin.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+        cl_hdr = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+        if cl_hdr is not None:
+            try:
+                if int(cl_hdr) > eff_max:
+                    raise ValueError("caption_too_large")
+            except ValueError as e:
+                if str(e) == "caption_too_large":
+                    raise
+        raw = resp.read(eff_max + 1)
+    if len(raw) > eff_max:
+        raise ValueError("caption_too_large")
+    return raw.decode("utf-8", errors="replace")
+
+
+def fetch_xhr_transcript(
+    detail_obj: Optional[Dict[str, Any]],
+    user_agent: str = "Mozilla/5.0",
+    budget: Optional[ReadBudget] = None,
+) -> Dict[str, Any]:
+    """
+    Attempt to obtain spoken transcript from already-captured aweme/detail soft caption tracks.
+    Zero network calls when no soft caption tracks exist (typical on Douyin CN Web).
+    Returns {"source": "xhr_caption"|"none", "language": str, "text": str, "segments": [...]}.
+    """
+    empty: Dict[str, Any] = {
+        "source": "none",
+        "language": "",
+        "text": "",
+        "segments": [],
+    }
+    tracks = extract_caption_tracks(detail_obj)
+    if not tracks:
+        return empty
+
+    for track in tracks[:2]:
+        # Support inline utterances/text if ever embedded directly in detail_obj
+        segments: List[Dict[str, Any]] = []
+        if track.get("inline_segments"):
+            segments = parse_json_captions(track["inline_segments"])
+        elif track.get("inline_text"):
+            segments = parse_caption_content(track["inline_text"], fmt_hint=track.get("format", ""))
+
+        if not segments:
+            for url in (track.get("urls") or [])[:2]:
+                if budget is not None and budget.expired():
+                    return empty
+                req_timeout = (
+                    min(CAPTION_FETCH_TIMEOUT, budget.cap_timeout(CAPTION_FETCH_TIMEOUT, floor_s=0.5))
+                    if budget is not None
+                    else CAPTION_FETCH_TIMEOUT
+                )
+                if req_timeout <= 0:
+                    return empty
+                try:
+                    raw_text = _fetch_caption_text(
+                        url,
+                        user_agent=user_agent,
+                        timeout=req_timeout,
+                        max_bytes=CAPTION_MAX_BYTES,
+                    )
+                    segments = parse_caption_content(raw_text, fmt_hint=track.get("format", ""))
+                    if segments:
+                        break
+                except Exception:
+                    continue
+
+        if segments:
+            joined = "\n".join(seg["text"] for seg in segments if seg.get("text")).strip()
+            if joined:
+                res: Dict[str, Any] = {
+                    "source": "xhr_caption",
+                    "language": str(track.get("language") or ""),
+                    "text": cdpmod.sanitize_surrogates(joined),
+                    "segments": segments,
+                }
+                if track.get("format"):
+                    res["format"] = track["format"]
+                return res
+
+    return empty
+
+
+def _extract_interaction_sticker_texts(stickers: Any) -> List[str]:
+    """Extract clean readable text strings from aweme_detail.interaction_stickers."""
+    if not isinstance(stickers, list):
+        return []
+    texts: List[str] = []
+    seen = set()
+
+    def _add(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        s = cdpmod.sanitize_surrogates(re.sub(r"\s+", " ", val).strip())
+        if s and s not in seen:
+            seen.add(s)
+            texts.append(s[:300])
+
+    def _scan_obj(obj: Any) -> None:
+        if isinstance(obj, str):
+            trimmed = obj.strip()
+            if trimmed.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(trimmed)
+                    _scan_obj(parsed)
+                    return
+                except Exception:
+                    pass
+            _add(trimmed)
+        elif isinstance(obj, dict):
+            for k in ("text", "title", "content", "label", "question", "option_text", "desc"):
+                if isinstance(obj.get(k), str):
+                    _add(obj[k])
+            for k in ("options", "texts", "items"):
+                if isinstance(obj.get(k), list):
+                    for sub in obj[k]:
+                        _scan_obj(sub)
+        elif isinstance(obj, list):
+            for sub in obj:
+                _scan_obj(sub)
+
+    for st in stickers:
+        if not isinstance(st, dict):
+            continue
+        for key in ("text_info", "vote_info", "poll_struct", "flash_mob_info"):
+            if st.get(key) is not None:
+                _scan_obj(st[key])
+        for key in ("text", "title", "content", "label"):
+            if isinstance(st.get(key), str):
+                _add(st[key])
+
+    return texts
+
+
+def extract_chapters_and_metadata(detail_obj: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Pure helper (zero network calls) extracting verified Douyin CN chapter/summary metadata
+    from aweme/detail: chapter_abstract, chapter_list[], recommend_chapter_info, caption,
+    and interaction_stickers text.
+    """
+    empty: Dict[str, Any] = {
+        "chapter_abstract": "",
+        "chapters": [],
+        "chapter_source": "",
+        "caption": "",
+        "sticker_texts": [],
+    }
+    if not isinstance(detail_obj, dict):
+        return empty
+
+    rec_info = detail_obj.get("recommend_chapter_info")
+    if isinstance(rec_info, str) and rec_info.strip().startswith("{"):
+        try:
+            rec_info = json.loads(rec_info)
+        except Exception:
+            rec_info = {}
+    if not isinstance(rec_info, dict):
+        rec_info = {}
+
+    chapter_abstract = cdpmod.sanitize_surrogates(
+        str(detail_obj.get("chapter_abstract") or rec_info.get("chapter_abstract") or "").strip()
+    )
+
+    raw_chapters = detail_obj.get("chapter_list")
+    chapter_source = "chapter_list" if isinstance(raw_chapters, list) and raw_chapters else ""
+    if not chapter_source:
+        rec_list = rec_info.get("recommend_chapter_list") or rec_info.get("chapter_list")
+        if isinstance(rec_list, list) and rec_list:
+            raw_chapters = rec_list
+            chapter_source = "recommend_chapter_info"
+        else:
+            raw_chapters = []
+
+    duration_ms = _safe_int(detail_obj.get("duration") or (detail_obj.get("video") or {}).get("duration"), 0)
+    duration_sec = (duration_ms / 1000.0) if duration_ms > 0 else 0.0
+
+    # Determine whether chapter timestamps are in milliseconds or seconds uniformly across the list
+    numeric_ts: List[float] = []
+    for ch in raw_chapters:
+        if not isinstance(ch, dict):
+            continue
+        raw_t = ch.get("timestamp")
+        if raw_t is None or isinstance(raw_t, bool):
+            continue
+        try:
+            numeric_ts.append(float(raw_t))
+        except (TypeError, ValueError):
+            pass
+    max_ts = max(numeric_ts) if numeric_ts else 0.0
+    ts_in_ms = (duration_sec > 0 and max_ts > duration_sec * 1.1) or (duration_sec == 0 and max_ts > 86400.0)
+
+    chapters: List[Dict[str, Any]] = []
+    for ch in raw_chapters:
+        if not isinstance(ch, dict):
+            continue
+        desc_s = cdpmod.sanitize_surrogates(str(ch.get("desc") or "").strip())
+        detail_s = cdpmod.sanitize_surrogates(str(ch.get("detail") or "").strip())
+        if not desc_s and not detail_s:
+            continue
+        raw_t = ch.get("timestamp")
+        ts_sec: Optional[float] = None
+        if raw_t is not None and not isinstance(raw_t, bool):
+            try:
+                tv = float(raw_t)
+                ts_sec = round((tv / 1000.0) if ts_in_ms else tv, 2)
+            except (TypeError, ValueError):
+                ts_sec = None
+        chapters.append({
+            "index": len(chapters) + 1,
+            "timestamp_sec": ts_sec,
+            "desc": desc_s,
+            "detail": detail_s,
+        })
+
+    caption_text = cdpmod.sanitize_surrogates(str(detail_obj.get("caption") or "").strip())
+    sticker_texts = _extract_interaction_sticker_texts(detail_obj.get("interaction_stickers"))
+
+    return {
+        "chapter_abstract": chapter_abstract,
+        "chapters": chapters,
+        "chapter_source": chapter_source if chapters else "",
+        "caption": caption_text,
+        "sticker_texts": sticker_texts,
+    }
+
+
+def compute_storyboard_grid(frame_count: int, mode: str = "auto") -> Optional[Tuple[int, int]]:
+    """
+    Pure helper mapping (frame_count, mode) to (cols, rows) for ffmpeg tile filter.
+    Returns None when mode=='off' or frame_count<=1.
+    """
+    m = str(mode or "off").strip().lower()
+    if m == "off":
+        return None
+    n = int(frame_count or 0)
+    if n <= 1:
+        return None
+    if m == "auto":
+        if n <= 4:
+            return (2, 2)
+        if n <= 6:
+            return (3, 2)
+        if n <= 9:
+            return (3, 3)
+        if n <= 12:
+            return (4, 3)
+        if n <= 16:
+            return (4, 4)
+        if n <= 20:
+            return (5, 4)
+        return (5, math.ceil(n / 5))
+    match = re.fullmatch(r"(\d+)x(\d+)", m)
+    if match:
+        cols, rows = int(match.group(1)), int(match.group(2))
+        if cols >= 1 and rows >= 1 and cols * rows >= 2:
+            return (cols, rows)
+    raise ValueError(f"invalid_storyboard_mode:{mode}")
+
+
+def _select_storyboard_frames(frame_paths: List[Path], capacity: int) -> List[Path]:
+    """Select up to `capacity` frames evenly across start..end when explicit grid is smaller than frame count."""
+    n = len(frame_paths)
+    if n <= capacity or capacity <= 0:
+        return list(frame_paths)
+    if capacity == 1:
+        return [frame_paths[0]]
+    chosen_idxs: List[int] = []
+    used = set()
+    for i in range(capacity):
+        idx = int(round(i * (n - 1) / (capacity - 1)))
+        while idx in used and idx + 1 < n:
+            idx += 1
+        used.add(idx)
+        chosen_idxs.append(idx)
+    return [frame_paths[i] for i in chosen_idxs]
+
+
+def _read_jpeg_size(path: Path) -> Optional[Tuple[int, int]]:
+    """Read (width, height) from a JPEG SOF marker in pure Python (zero Pillow dependency)."""
+    try:
+        with path.open("rb") as f:
+            if f.read(2) != b"\xff\xd8":
+                return None
+            while True:
+                b = f.read(1)
+                if not b:
+                    return None
+                if b != b"\xff":
+                    continue
+                while True:
+                    marker = f.read(1)
+                    if not marker:
+                        return None
+                    if marker != b"\xff":
+                        break
+                code = marker[0]
+                if code in (0xD8, 0xD9, 0x01) or (0xD0 <= code <= 0xD7):
+                    continue
+                seg_len_b = f.read(2)
+                if len(seg_len_b) < 2:
+                    return None
+                seg_len = int.from_bytes(seg_len_b, "big")
+                if seg_len < 2:
+                    return None
+                if code in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    sof = f.read(5)
+                    if len(sof) < 5:
+                        return None
+                    h = int.from_bytes(sof[1:3], "big")
+                    w = int.from_bytes(sof[3:5], "big")
+                    return (w, h) if w > 0 and h > 0 else None
+                f.seek(seg_len - 2, os.SEEK_CUR)
+    except Exception:
+        return None
+
+
+def build_storyboard_ffmpeg_cmd(
+    concat_list_path: Path,
+    out_path: Path,
+    cols: int,
+    rows: int,
+    qscale: int = 5,
+    frame_paths: Optional[List[Path]] = None,
+    mixed_target_h: int = 0,
+) -> List[str]:
+    """Build lightweight ffmpeg tile command (-threads 2, scale=320:-2 + pad + tile=CxR, -q:v 5)."""
+    if mixed_target_h > 0 and frame_paths:
+        target_h = int(mixed_target_h)
+        if target_h % 2 != 0:
+            target_h += 1
+        cmd: List[str] = ["ffmpeg", "-loglevel", "error", "-y", "-threads", "2"]
+        for fp in frame_paths:
+            cmd.extend(["-i", str(fp)])
+        fc_parts: List[str] = []
+        labels: List[str] = []
+        for idx in range(len(frame_paths)):
+            fc_parts.append(
+                f"[{idx}:v]scale=320:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad=320:{target_h}:(ow-iw)/2:(oh-ih)/2[v{idx}]"
+            )
+            labels.append(f"[v{idx}]")
+        fc_parts.append(f"{''.join(labels)}concat=n={len(frame_paths)}:v=1:a=0,tile={cols}x{rows}[out]")
+        cmd.extend([
+            "-filter_complex", ";".join(fc_parts),
+            "-map", "[out]",
+            "-frames:v", "1",
+            "-q:v", str(int(qscale)),
+            str(out_path),
+        ])
+        return cmd
+
+    vf = (
+        "scale=320:-2:force_original_aspect_ratio=decrease,"
+        "pad=320:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2,"
+        f"tile={cols}x{rows}"
+    )
+    return [
+        "ffmpeg", "-loglevel", "error", "-y",
+        "-threads", "2",
+        "-f", "concat", "-safe", "0",
+        "-i", str(concat_list_path),
+        "-vf", vf,
+        "-frames:v", "1",
+        "-q:v", str(int(qscale)),
+        str(out_path),
+    ]
+
+
+def _build_video_storyboard(
+    frames: List[Dict[str, Any]],
+    out_dir: Path,
+    aweme_id: str,
+    mode: str = "auto",
+    budget: Optional[ReadBudget] = None,
+) -> Dict[str, Any]:
+    """Stitch extracted frame JPEGs into a single compact storyboard_<aweme_id>.jpg using ffmpeg tile."""
+    empty: Dict[str, Any] = {"path": None, "grid": None, "bytes": 0}
+    try:
+        grid = compute_storyboard_grid(len(frames), mode=mode)
+    except ValueError as e:
+        return {**empty, "error": str(e)}
+    if grid is None:
+        return empty
+
+    valid_paths = [
+        Path(f["screenshot_path"])
+        for f in frames
+        if isinstance(f, dict) and f.get("screenshot_path") and Path(f["screenshot_path"]).exists()
+    ]
+    grid = compute_storyboard_grid(len(valid_paths), mode=mode)
+    if grid is None:
+        return empty
+
+    cols, rows = grid
+    selected = _select_storyboard_frames(valid_paths, cols * rows)
+    if len(selected) < 2:
+        return empty
+    if budget is not None and budget.expired():
+        return {**empty, "error": "timeout_exceeded"}
+
+    # Detect mixed JPEG dimensions (e.g. mixed browser_seek + ffmpeg fallback frames)
+    dims = [d for d in (_read_jpeg_size(p) for p in selected) if d is not None]
+    mixed_target_h = 0
+    if len(dims) >= 2 and len(set(dims)) > 1:
+        scaled_hs = [max(2, int(round(h * (320.0 / w)))) for w, h in dims if w > 0]
+        if scaled_hs:
+            max_h = max(scaled_hs)
+            mixed_target_h = max_h + (max_h % 2)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(aweme_id or "unknown")) or "unknown"
+    out_path = out_dir / f"storyboard_{safe_id}.jpg"
+    tmp_path = out_dir / f"storyboard_{safe_id}.tmp.jpg"
+    list_path = out_dir / f".storyboard_{safe_id}.ffconcat.txt"
+
+    try:
+        if mixed_target_h == 0:
+            lines = []
+            for p in selected:
+                escaped = str(p.resolve()).replace("'", "'\\''")
+                lines.append(f"file '{escaped}'")
+            list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        cmd = build_storyboard_ffmpeg_cmd(
+            list_path,
+            tmp_path,
+            cols=cols,
+            rows=rows,
+            qscale=5,
+            frame_paths=selected if mixed_target_h > 0 else None,
+            mixed_target_h=mixed_target_h,
+        )
+        run_timeout = budget.cap_timeout(15.0, floor_s=2.0) if budget is not None else 15.0
+        if run_timeout <= 0:
+            return {**empty, "error": "timeout_exceeded"}
+        proc = subprocess.run(cmd, timeout=max(2.0, run_timeout), capture_output=True)
+        if proc.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size <= 512:
+            err_msg = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:160]
+            return {**empty, "error": err_msg or f"ffmpeg_rc_{proc.returncode}"}
+
+        tmp_path.replace(out_path)
+        out_bytes = out_path.stat().st_size
+
+        # If stitched JPEG exceeds 120KB target, run one fast re-encode pass at -q:v 8
+        if out_bytes > STORYBOARD_TARGET_MAX_BYTES and not (budget is not None and budget.expired()):
+            reenc_tmp = out_dir / f"storyboard_{safe_id}.q8.tmp.jpg"
+            try:
+                reenc_timeout = budget.cap_timeout(8.0, floor_s=2.0) if budget is not None else 8.0
+                if reenc_timeout > 0:
+                    reenc_cmd = [
+                        "ffmpeg", "-loglevel", "error", "-y",
+                        "-threads", "2",
+                        "-i", str(out_path),
+                        "-frames:v", "1",
+                        "-q:v", "8",
+                        str(reenc_tmp),
+                    ]
+                    rproc = subprocess.run(reenc_cmd, timeout=max(2.0, reenc_timeout), capture_output=True)
+                    if rproc.returncode == 0 and reenc_tmp.exists():
+                        nsz = reenc_tmp.stat().st_size
+                        if 512 < nsz < out_bytes:
+                            reenc_tmp.replace(out_path)
+                            out_bytes = nsz
+            except Exception:
+                pass
+            finally:
+                if reenc_tmp.exists():
+                    try:
+                        reenc_tmp.unlink()
+                    except Exception:
+                        pass
+
+        return {
+            "path": str(out_path),
+            "grid": f"{cols}x{rows}",
+            "bytes": out_bytes,
+            "frames_used": len(selected),
+        }
+    except Exception as e:
+        return {**empty, "error": str(e)[:160]}
+    finally:
+        for cleanup_p in (tmp_path, list_path):
+            if cleanup_p.exists():
+                try:
+                    cleanup_p.unlink()
+                except Exception:
+                    pass
+
+
+def _empty_audio_info(skipped_reason: str = "off") -> Dict[str, Any]:
+    return {
+        "path": None,
+        "bytes": 0,
+        "duration_sec": 0.0,
+        "codec": "",
+        "source_kind": "",
+        "skipped_reason": str(skipped_reason or ""),
+    }
+
+
+def _collect_audio_urls(
+    detail_obj: Optional[Dict[str, Any]],
+    dom_video: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, str]]:
+    """
+    Pure URL prioritization helper for on-demand mono audio extraction:
+      1) video.bit_rate_audio[*].audio_meta.url_list.{main_url, backup_url, fallback_url} ('dash_audio')
+      2) music.play_url.url_list[] ONLY when music.is_original_sound is True ('original_music')
+      3) Muxed video play_urls fallback via _collect_play_urls ('muxed_video')
+    """
+    candidates: List[Tuple[str, str]] = []
+    seen = set()
+
+    def _add(url: Any, kind: str) -> None:
+        if not _is_http_url(url):
+            return
+        cu = url.strip()
+        if cu not in seen:
+            seen.add(cu)
+            candidates.append((cu, kind))
+
+    if isinstance(detail_obj, dict):
+        # Tier 1: DASH audio-only stream (lowest bandwidth on Pi)
+        vobj = detail_obj.get("video") if isinstance(detail_obj.get("video"), dict) else {}
+        for bra in (vobj.get("bit_rate_audio") or []):
+            if not isinstance(bra, dict):
+                continue
+            ameta = bra.get("audio_meta") if isinstance(bra.get("audio_meta"), dict) else {}
+            ul = ameta.get("url_list")
+            if isinstance(ul, dict):
+                for key in ("main_url", "backup_url", "fallback_url"):
+                    _add(ul.get(key), "dash_audio")
+                if isinstance(ul.get("url_list"), list):
+                    for u in ul["url_list"]:
+                        _add(u, "dash_audio")
+            elif isinstance(ul, list):
+                for u in ul:
+                    _add(u, "dash_audio")
+            # Defensive fallback if url_list sits directly under bit_rate_audio entry
+            direct_ul = bra.get("url_list") or (bra.get("play_addr") or {}).get("url_list")
+            if isinstance(direct_ul, dict):
+                for key in ("main_url", "backup_url", "fallback_url"):
+                    _add(direct_ul.get(key), "dash_audio")
+            elif isinstance(direct_ul, list):
+                for u in direct_ul:
+                    _add(u, "dash_audio")
+
+        # Tier 2: Original sound MP3 ONLY when is_original_sound is strictly True
+        music = detail_obj.get("music") if isinstance(detail_obj.get("music"), dict) else {}
+        if music.get("is_original_sound") is True:
+            play_url = music.get("play_url") if isinstance(music.get("play_url"), dict) else {}
+            for u in (play_url.get("url_list") or []):
+                _add(u, "original_music")
+            _add(play_url.get("uri"), "original_music")
+
+    # Tier 3: Muxed video streams fallback
+    for u in _collect_play_urls(detail_obj, dom_video or {}):
+        _add(u, "muxed_video")
+
+    return candidates
+
+
+def build_audio_ffmpeg_cmd(
+    url: str,
+    out_path: Path,
+    user_agent: str,
+    max_sec: int = DEFAULT_AUDIO_MAX_SEC,
+    codec: str = "libopus",
+) -> List[str]:
+    """Build lightweight mono 16kHz 24kbps ffmpeg audio extraction command (-threads 2)."""
+    headers = f"Referer: https://www.douyin.com/\r\nUser-Agent: {user_agent or 'Mozilla/5.0'}\r\n"
+    clamped_sec = max(1, min(HARD_MAX_AUDIO_SEC, int(max_sec or DEFAULT_AUDIO_MAX_SEC)))
+    if codec == "libopus":
+        codec_args = ["-c:a", "libopus", "-b:a", "24k"]
+    else:
+        codec_args = ["-c:a", "libmp3lame", "-b:a", "24k"]
+    return [
+        "ffmpeg", "-loglevel", "error", "-y",
+        "-threads", "2",
+        "-headers", headers,
+        "-i", url,
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-t", str(clamped_sec),
+        *codec_args,
+        str(out_path),
+    ]
+
+
+def _ffmpeg_extract_audio(
+    audio_candidates: List[Tuple[str, str]],
+    out_dir: Path,
+    aweme_id: str,
+    user_agent: str,
+    max_sec: int = DEFAULT_AUDIO_MAX_SEC,
+    duration_hint: float = 0.0,
+    budget: Optional[ReadBudget] = None,
+) -> Dict[str, Any]:
+    """
+    Extract tiny mono 16kHz 24kbps audio track trying libopus (.ogg) with automatic fallback
+    to libmp3lame (.mp3). Bounded by budget and tries up to 2 URLs per source tier (max 6).
+    """
+    if not audio_candidates:
+        return _empty_audio_info("no_audio_urls")
+    if budget is not None and budget.expired():
+        return _empty_audio_info("timeout_exceeded")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(aweme_id or "unknown")) or "unknown"
+    clamped_sec = max(1, min(HARD_MAX_AUDIO_SEC, int(max_sec or DEFAULT_AUDIO_MAX_SEC)))
+    eff_dur = round(min(float(duration_hint), float(clamped_sec)), 2) if duration_hint and duration_hint > 0 else 0.0
+
+    # Cap to at most 2 URLs per tier (max 6 total) so dead hosts in tier 1 don't starve tier 2/3
+    tier_counts: Dict[str, int] = {}
+    selected_cands: List[Tuple[str, str]] = []
+    for url, kind in audio_candidates:
+        if not _is_http_url(url):
+            continue
+        if tier_counts.get(kind, 0) >= 2:
+            continue
+        tier_counts[kind] = tier_counts.get(kind, 0) + 1
+        selected_cands.append((url, kind))
+        if len(selected_cands) >= 6:
+            break
+
+    if not selected_cands:
+        return _empty_audio_info("no_audio_urls")
+
+    libopus_unavailable = False
+    for url, source_kind in selected_cands:
+        if budget is not None and budget.expired():
+            return _empty_audio_info("timeout_exceeded")
+
+        codec_order = [("libmp3lame", ".mp3")] if libopus_unavailable else [("libopus", ".ogg"), ("libmp3lame", ".mp3")]
+        for codec, ext in codec_order:
+            if budget is not None and budget.expired():
+                return _empty_audio_info("timeout_exceeded")
+            out_path = out_dir / f"audio_{safe_id}{ext}"
+            tmp_path = out_dir / f"audio_{safe_id}.tmp{ext}"
+            run_timeout = budget.cap_timeout(20.0, floor_s=2.0) if budget is not None else 20.0
+            if run_timeout <= 0:
+                return _empty_audio_info("timeout_exceeded")
+            cmd = build_audio_ffmpeg_cmd(
+                url,
+                tmp_path,
+                user_agent=user_agent,
+                max_sec=clamped_sec,
+                codec=codec,
+            )
+            try:
+                proc = subprocess.run(cmd, timeout=max(2.0, run_timeout), capture_output=True)
+                if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 256:
+                    sz = tmp_path.stat().st_size
+                    tmp_path.replace(out_path)
+                    # Clean alternate extension if stale
+                    alt_ext = ".mp3" if ext == ".ogg" else ".ogg"
+                    alt_path = out_dir / f"audio_{safe_id}{alt_ext}"
+                    if alt_path.exists():
+                        try:
+                            alt_path.unlink()
+                        except Exception:
+                            pass
+                    return {
+                        "path": str(out_path),
+                        "bytes": sz,
+                        "duration_sec": eff_dur,
+                        "codec": codec,
+                        "source_kind": source_kind,
+                        "skipped_reason": "",
+                    }
+                stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+                if codec == "libopus":
+                    if _AUDIO_CODEC_ERR_RE.search(stderr_txt):
+                        libopus_unavailable = True
+                        continue  # Immediately fall back to libmp3lame on same URL
+                    if _AUDIO_NETWORK_ERR_RE.search(stderr_txt):
+                        break  # Dead URL -> move to next candidate URL instead of retrying mp3
+                    # Non-network failure -> allow fallback to libmp3lame on this URL
+                    continue
+            except subprocess.TimeoutExpired:
+                break
+            except Exception:
+                break
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+
+    return _empty_audio_info("ffmpeg_failed")
+
+
 def _read_video_on_page(
     cdp: CDPClient,
     net: NetworkCapture,
@@ -2905,6 +4108,9 @@ def _read_video_on_page(
     no_cleanup = bool(getattr(args, "no_cleanup", False))
     explicit_frames = int(getattr(args, "frames", 0))
     max_frames = int(getattr(args, "max_frames", DEFAULT_MAX_FRAMES))
+    storyboard_mode = str(getattr(args, "storyboard", "off") or "off")
+    audio_mode = str(getattr(args, "audio", "off") or "off")
+    audio_max_sec = int(getattr(args, "audio_max_sec", DEFAULT_AUDIO_MAX_SEC) or DEFAULT_AUDIO_MAX_SEC)
 
     # Wait for video metadata / readyState >= 2, early-exiting immediately on /note/ or /article/ redirect!
     ready = False
@@ -3278,6 +4484,68 @@ def _read_video_on_page(
         detail_obj = net.find_detail(actual_id)
     work_stats = _extract_work_stats(detail_obj, comments_meta=comments_meta)
 
+    # Phase 3.1: XHR native captions & Douyin CN chapter/summary metadata (zero-audio-transfer first)
+    chapter_meta = extract_chapters_and_metadata(detail_obj)
+    transcript = fetch_xhr_transcript(detail_obj, user_agent=user_agent, budget=budget)
+
+    # Phase 3.2: Optional compact storyboard grid stitching via ffmpeg tile
+    storyboard_info: Dict[str, Any] = {"path": None, "grid": None, "bytes": 0}
+    if storyboard_mode != "off" and len(frames) >= 2 and not budget.expired():
+        storyboard_info = _build_video_storyboard(
+            frames,
+            out_dir=out_dir,
+            aweme_id=actual_id or "unknown",
+            mode=storyboard_mode,
+            budget=budget,
+        )
+        budget.maybe_heartbeat("read_video_storyboard", f"grid={storyboard_info.get('grid')}")
+
+    # Phase 3.3: On-demand tiny mono 16kHz 24kbps audio track extraction
+    if audio_mode == "off":
+        audio_info = _empty_audio_info("off")
+    elif (
+        audio_mode == "auto"
+        and transcript.get("source") == "xhr_caption"
+        and bool((transcript.get("text") or "").strip())
+    ):
+        audio_info = _empty_audio_info("xhr_caption_present")
+    elif budget.expired():
+        audio_info = _empty_audio_info("timeout_exceeded")
+    else:
+        audio_candidates = _collect_audio_urls(detail_obj, dom_video)
+        if not audio_candidates:
+            audio_info = _empty_audio_info("no_audio_urls")
+        else:
+            budget.maybe_heartbeat("read_video_audio", f"candidates={len(audio_candidates)}")
+            audio_info = _ffmpeg_extract_audio(
+                audio_candidates,
+                out_dir=out_dir,
+                aweme_id=actual_id or "unknown",
+                user_agent=user_agent,
+                max_sec=audio_max_sec,
+                duration_hint=duration,
+                budget=budget,
+            )
+
+    video_meta: Dict[str, Any] = {
+        "elapsed_ms": round((time.time() - t0) * 1000, 1),
+        "video_ready": ready,
+        "resolution": [dom_video.get("vw", 0), dom_video.get("vh", 0)],
+        "clip_mode": clip_mode,
+        "play_urls_found": len(play_urls),
+        "ffmpeg_fallback_used": ffmpeg_fallback_used,
+        "playback": playback_info,
+        "comments_meta": comments_meta,
+        "cleanup": cleanup_info,
+        "detect": _summarize_detect_info(detect_info),
+        "heartbeats_emitted": budget.heartbeat_count,
+        "chapter_source": chapter_meta["chapter_source"],
+        "storyboard_mode": storyboard_mode,
+        "audio_mode": audio_mode,
+    }
+    if storyboard_info.get("error"):
+        video_meta["storyboard_error"] = storyboard_info["error"]
+
     result = {
         "ok": read_complete,
         "aweme_id": actual_id,
@@ -3298,6 +4566,15 @@ def _read_video_on_page(
         "frame_count": len(frames),
         "frame_policy": frame_policy,
         "frames": frames,
+        "storyboard_path": storyboard_info["path"],
+        "storyboard_grid": storyboard_info["grid"],
+        "storyboard_bytes": storyboard_info["bytes"],
+        "transcript": transcript,
+        "chapter_abstract": chapter_meta["chapter_abstract"],
+        "chapters": chapter_meta["chapters"],
+        "caption": chapter_meta["caption"],
+        "sticker_texts": chapter_meta["sticker_texts"],
+        "audio": audio_info,
         "hot_comments": hot_comments,
         "read_complete": read_complete,
         "timed_out": budget.timed_out,
@@ -3306,21 +4583,18 @@ def _read_video_on_page(
         "drifted": drifted,
         "out_dir": str(out_dir),
         "parked": not keep_page,
-        "meta": {
-            "elapsed_ms": round((time.time() - t0) * 1000, 1),
-            "video_ready": ready,
-            "resolution": [dom_video.get("vw", 0), dom_video.get("vh", 0)],
-            "clip_mode": clip_mode,
-            "play_urls_found": len(play_urls),
-            "ffmpeg_fallback_used": ffmpeg_fallback_used,
-            "playback": playback_info,
-            "comments_meta": comments_meta,
-            "cleanup": cleanup_info,
-            "detect": _summarize_detect_info(detect_info),
-            "heartbeats_emitted": budget.heartbeat_count,
-        },
+        "meta": video_meta,
     }
     exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
+    if not read_complete and not budget.timed_out and not post_safety["captcha_detected"] and not drifted:
+        result.update(
+            _maybe_capture_read_diag(
+                cdp,
+                "read_video_incomplete",
+                out_dir=out_dir,
+                hint={"aweme_id": actual_id, "missing": missing[:5]},
+            )
+        )
     return result, exit_code
 
 
@@ -3802,6 +5076,15 @@ def _read_article_on_page(
         },
     }
     exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
+    if not read_complete and not budget.timed_out and not post_safety["captcha_detected"] and not drifted:
+        result.update(
+            _maybe_capture_read_diag(
+                cdp,
+                "read_article_empty",
+                out_dir=out_dir,
+                hint={"aweme_id": actual_id, "missing": missing[:5]},
+            )
+        )
     return result, exit_code
 
 
@@ -4625,6 +5908,15 @@ def _read_comments_on_page(
         result["target_replies"] = cmeta.get("target_replies") or []
 
     exit_code = 3 if post_safety["captcha_detected"] else (0 if ok else 4)
+    if not ok and not budget.timed_out and not post_safety["captcha_detected"] and not drifted:
+        result.update(
+            _maybe_capture_read_diag(
+                cdp,
+                "read_comments_dom",
+                out_dir=DEFAULT_OUT_DIR,
+                hint={"aweme_id": actual_id, "error": error_tag, "missing": missing[:5]},
+            )
+        )
     return result, exit_code
 
 
@@ -4828,6 +6120,9 @@ def register_read_subparsers(subparsers: Any) -> Tuple[argparse.ArgumentParser, 
     p_read.add_argument("--clip", choices=["player", "full"], default="player", help="裁剪模式（默认 player）")
     p_read.add_argument("--frames", type=int, default=0, help="视频固定抽帧数（0=按时长自适应）")
     p_read.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES, help=f"自适应最大帧数（默认 {DEFAULT_MAX_FRAMES}）")
+    p_read.add_argument("--storyboard", choices=list(STORYBOARD_MODES), default="off", help="视频帧拼接总览图网格（auto|2x3|3x3|4x3|off，默认 off）")
+    p_read.add_argument("--audio", choices=list(AUDIO_MODES), default="off", help="视频按需单声道音轨提取（off|auto|always，默认 off；auto 仅在无 XHR 字幕时提取）")
+    p_read.add_argument("--audio-max-sec", type=int, default=DEFAULT_AUDIO_MAX_SEC, help=f"单声道音轨最大截取秒数（默认 {DEFAULT_AUDIO_MAX_SEC}）")
     p_read.add_argument("--comments-limit", type=int, default=5, help="热评条数（默认 5）")
     p_read.add_argument("--capture-images", action="store_true", default=False, help="长文模式可选：为内嵌图片逐张截视口图")
     p_read.add_argument("--fixed-names", action="store_true", default=False)
@@ -4886,6 +6181,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_video, default_clip="full")
     p_video.add_argument("--frames", type=int, default=0, help="显式指定抽帧数（0=按时长自动计算）")
     p_video.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES, help=f"自动抽帧上限（默认 {DEFAULT_MAX_FRAMES}，最高 {HARD_MAX_FRAMES}）")
+    p_video.add_argument("--storyboard", choices=list(STORYBOARD_MODES), default="off", help="视频帧拼接总览图网格（auto|2x3|3x3|4x3|off，默认 off）")
+    p_video.add_argument("--audio", choices=list(AUDIO_MODES), default="off", help="视频按需单声道音轨提取（off|auto|always，默认 off；auto 仅在无 XHR 字幕时提取）")
+    p_video.add_argument("--audio-max-sec", type=int, default=DEFAULT_AUDIO_MAX_SEC, help=f"单声道音轨最大截取秒数（默认 {DEFAULT_AUDIO_MAX_SEC}）")
 
     p_article = sub.add_parser("read-article", help="原生 /article/ 长文阅读：提取标题/作者/发布时间/正文段落/内嵌图片与热评")
     add_common(p_article, default_clip="full")
@@ -4898,6 +6196,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--capture-images", action="store_true", default=False)
     p_auto.add_argument("--frames", type=int, default=0)
     p_auto.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES)
+    p_auto.add_argument("--storyboard", choices=list(STORYBOARD_MODES), default="off")
+    p_auto.add_argument("--audio", choices=list(AUDIO_MODES), default="off")
+    p_auto.add_argument("--audio-max-sec", type=int, default=DEFAULT_AUDIO_MAX_SEC)
 
     p_comments = sub.add_parser("comments", help="极速只读评论巡检（零翻图/零抽帧，支持楼中楼与限评检测）")
     _add_comments_arguments(p_comments)

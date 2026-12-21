@@ -1870,5 +1870,763 @@ class TestCliSubparsersAndHelpers(unittest.TestCase):
             self.assertTrue((td / "keep.jpg").exists())
 
 
+def _make_minimal_jpeg_sof0(width: int, height: int) -> bytes:
+    """Build a minimal valid JPEG header containing SOF0 dimensions (>=2048B) for offline pure-Python tests."""
+    sof_payload = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes([1, 1, 0x11, 0])
+    sof_len = (len(sof_payload) + 2).to_bytes(2, "big")
+    return b"\xff\xd8\xff\xc0" + sof_len + sof_payload + b"\xff\xd9" + (b"\x00" * 2500)
+
+
+class _FakeHTTPResponse:
+    """Minimal context-manager HTTP response stub for offline urllib caption tests."""
+
+    def __init__(self, body: bytes, content_length: int | None = None) -> None:
+        self._buf = io.BytesIO(body)
+        self.headers = {} if content_length is None else {"Content-Length": str(content_length)}
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._buf.close()
+        return False
+
+
+class TestPhase3CaptionsAndChapters(unittest.TestCase):
+    def test_parse_vtt_and_srt_captions(self):
+        vtt = (
+            "\ufeffWEBVTT\n"
+            "Kind: captions\n"
+            "Language: zh-CN\n\n"
+            "NOTE editorial comment to ignore\n\n"
+            "00:00:00.500 --> 00:00:02.800 align:start position:0%\n"
+            "<c>大家好</c>，欢迎收看 &amp; 测试\n\n"
+            "00:03.100 --> 00:05.250\n"
+            "{\\an8}短时间戳\n"
+            "第二行内容\n"
+        )
+        segs_vtt = dread.parse_vtt_or_srt(vtt)
+        self.assertEqual(len(segs_vtt), 2)
+        self.assertEqual(segs_vtt[0], {"start": 0.5, "end": 2.8, "text": "大家好，欢迎收看 & 测试"})
+        self.assertEqual(segs_vtt[1], {"start": 3.1, "end": 5.25, "text": "短时间戳 第二行内容"})
+
+        # SRT with comma decimals and adjacent cue without blank line
+        srt = (
+            "1\r\n"
+            "00:00:01,200 --> 00:00:03,400\r\n"
+            "第一句台词\r\n"
+            "2\r\n"
+            "00:00:04,000 --> 00:00:06,500\r\n"
+            "第二句台词\r\n"
+        )
+        segs_srt = dread.parse_caption_content(srt, fmt_hint="srt")
+        self.assertEqual(len(segs_srt), 2)
+        self.assertEqual(segs_srt[0]["start"], 1.2)
+        self.assertEqual(segs_srt[0]["end"], 3.4)
+        self.assertEqual(segs_srt[0]["text"], "第一句台词")
+        self.assertEqual(segs_srt[1]["start"], 4.0)
+        self.assertEqual(segs_srt[1]["text"], "第二句台词")
+
+    def test_parse_json_captions_utterances_ms_and_sec(self):
+        # Standard ByteDance/Douyin JSON utterances (millisecond ints)
+        payload_ms = json.dumps({
+            "utterances": [
+                {"start_time": 0, "end_time": 1800, "text": "开场介绍"},
+                {"start_time": 2100, "end_time": 4500, "words": [{"text": "核心"}, {"text": "要点"}]},
+                {"start_time": 5000, "end_time": 6000, "text": "   "},
+            ]
+        }, ensure_ascii=False)
+        segs = dread.parse_caption_content(payload_ms, fmt_hint="json")
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0], {"start": 0.0, "end": 1.8, "text": "开场介绍"})
+        self.assertEqual(segs[1], {"start": 2.1, "end": 4.5, "text": "核心要点"})
+
+        # Fractional seconds shape
+        payload_sec = json.dumps({
+            "utterances": [
+                {"start_time": 0.5, "end_time": 2.25, "text": "第一段"},
+            ]
+        }, ensure_ascii=False)
+        segs_sec = dread.parse_json_captions(payload_sec)
+        self.assertEqual(segs_sec, [{"start": 0.5, "end": 2.25, "text": "第一段"}])
+
+    def test_extract_caption_tracks_and_fetch_caps(self):
+        detail = {
+            "video": {
+                "cla_info": {
+                    "original_language_info": {"lang": "zh-Hans"},
+                    "caption_infos": [
+                        {
+                            "lang": "en",
+                            "caption_format": "webvtt",
+                            "UrlList": ["https://cdn.example.com/en.vtt"],
+                            "is_auto_generated": True,
+                        },
+                        {
+                            "lang": "zh-Hans",
+                            "caption_format": "webvtt",
+                            "url_list": ["https://cdn.example.com/zh.vtt"],
+                            "is_original_caption": True,
+                        },
+                    ],
+                }
+            },
+            "subtitle_infos": [
+                {"LanguageCodeName": "ja", "Format": "srt", "Url": "https://cdn.example.com/ja.srt"},
+                {"LanguageCodeName": "bad", "url": "file:///etc/passwd"},
+            ],
+        }
+        tracks = dread.extract_caption_tracks(detail)
+        # Original zh-Hans prioritized first; file:// rejected
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual(tracks[0]["language"], "zh-Hans")
+        self.assertEqual(tracks[0]["urls"], ["https://cdn.example.com/zh.vtt"])
+        self.assertEqual(tracks[1]["language"], "ja")
+        self.assertEqual(tracks[2]["language"], "en")
+
+        # Hard cap: reject >512KB caption payloads cleanly
+        oversized = b"A" * (dread.CAPTION_MAX_BYTES + 10)
+        with mock.patch.object(dread.urllib.request, "urlopen", return_value=_FakeHTTPResponse(oversized)):
+            with self.assertRaises(ValueError) as ctx:
+                dread._fetch_caption_text("https://cdn.example.com/huge.vtt")
+        self.assertEqual(str(ctx.exception), "caption_too_large")
+
+        # Non-HTTP URL rejected before opening network
+        with self.assertRaises(ValueError):
+            dread._fetch_caption_text("file:///tmp/secret.vtt")
+
+        # fetch_xhr_transcript succeeds on zh track with browser UA and timeout <=5s
+        vtt_bytes = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n今天演示树莓派部署\n".encode("utf-8")
+        captured_reqs = []
+
+        def fake_urlopen(req, timeout=5.0):
+            captured_reqs.append((req, timeout))
+            return _FakeHTTPResponse(vtt_bytes, content_length=len(vtt_bytes))
+
+        with mock.patch.object(dread.urllib.request, "urlopen", side_effect=fake_urlopen):
+            tr = dread.fetch_xhr_transcript(detail, user_agent="TestUA/1.0")
+
+        self.assertEqual(tr["source"], "xhr_caption")
+        self.assertEqual(tr["language"], "zh-Hans")
+        self.assertEqual(tr["text"], "今天演示树莓派部署")
+        self.assertEqual(len(tr["segments"]), 1)
+        self.assertEqual(captured_reqs[0][0].full_url, "https://cdn.example.com/zh.vtt")
+        self.assertEqual(captured_reqs[0][0].get_header("User-agent"), "TestUA/1.0")
+        self.assertLessEqual(captured_reqs[0][1], 5.0)
+
+        # Zero network calls when no caption tracks exist (standard Douyin CN)
+        with mock.patch.object(dread.urllib.request, "urlopen") as m_open:
+            tr_empty = dread.fetch_xhr_transcript({"aweme_id": "7000000000000000001", "desc": "普通视频"})
+        self.assertEqual(m_open.call_count, 0)
+        self.assertEqual(tr_empty, {"source": "none", "language": "", "text": "", "segments": []})
+
+    def test_extract_chapters_and_metadata_douyin_cn_fields(self):
+        # Case 1: chapter_list null, populated recommend_chapter_info (verified live in #5) + stickers
+        detail_rec = {
+            "duration": 180000,  # 180s
+            "desc": "视频主文案 #技术",
+            "caption": "视频简洁文案",
+            "chapter_abstract": "",
+            "chapter_list": None,
+            "recommend_chapter_info": {
+                "chapter_abstract": "AI 自动生成的全片核心摘要。",
+                "recommend_chapter_list": [
+                    {"desc": "开场背景", "detail": "介绍硬件环境", "timestamp": 0},
+                    {"desc": "实战步骤", "detail": "配置轻量工具链", "timestamp": 45000},
+                    {"desc": "效果复盘", "detail": "内存占用表现", "timestamp": 120000},
+                ],
+            },
+            "interaction_stickers": [
+                {"text_info": json.dumps({"text": "置顶贴纸提示"}, ensure_ascii=False)},
+                {"vote_info": {"question": "你用哪款开发板？", "options": [{"option_text": "Pi 5"}, {"option_text": "迷你主机"}]}},
+            ],
+        }
+        meta = dread.extract_chapters_and_metadata(detail_rec)
+        self.assertEqual(meta["chapter_abstract"], "AI 自动生成的全片核心摘要。")
+        self.assertEqual(meta["chapter_source"], "recommend_chapter_info")
+        self.assertEqual(len(meta["chapters"]), 3)
+        # Millisecond timestamps cleanly normalized to seconds
+        self.assertEqual([c["timestamp_sec"] for c in meta["chapters"]], [0.0, 45.0, 120.0])
+        self.assertEqual(meta["chapters"][1]["desc"], "实战步骤")
+        self.assertEqual(meta["caption"], "视频简洁文案")
+        self.assertIn("置顶贴纸提示", meta["sticker_texts"])
+        self.assertIn("你用哪款开发板？", meta["sticker_texts"])
+        self.assertIn("Pi 5", meta["sticker_texts"])
+
+        # Case 2: direct chapter_list with second timestamps takes precedence over recommend_chapter_info
+        detail_direct = {
+            "duration": 90000,
+            "chapter_abstract": "作者手写摘要",
+            "chapter_list": [
+                {"desc": "第一幕", "detail": "开场", "timestamp": 0},
+                {"desc": "第二幕", "detail": "结尾", "timestamp": 50},
+            ],
+            "recommend_chapter_info": {
+                "chapter_abstract": "推荐摘要",
+                "recommend_chapter_list": [{"desc": "忽略", "detail": "", "timestamp": 10}],
+            },
+        }
+        meta2 = dread.extract_chapters_and_metadata(detail_direct)
+        self.assertEqual(meta2["chapter_abstract"], "作者手写摘要")
+        self.assertEqual(meta2["chapter_source"], "chapter_list")
+        self.assertEqual([c["timestamp_sec"] for c in meta2["chapters"]], [0.0, 50.0])
+
+
+class TestPhase3StoryboardAndAudio(unittest.TestCase):
+    def test_compute_storyboard_grid_all_ranges_and_explicit(self):
+        self.assertIsNone(dread.compute_storyboard_grid(0, "auto"))
+        self.assertIsNone(dread.compute_storyboard_grid(1, "auto"))
+        self.assertIsNone(dread.compute_storyboard_grid(6, "off"))
+        self.assertEqual(dread.compute_storyboard_grid(2, "auto"), (2, 2))
+        self.assertEqual(dread.compute_storyboard_grid(4, "auto"), (2, 2))
+        self.assertEqual(dread.compute_storyboard_grid(5, "auto"), (3, 2))
+        self.assertEqual(dread.compute_storyboard_grid(6, "auto"), (3, 2))
+        self.assertEqual(dread.compute_storyboard_grid(7, "auto"), (3, 3))
+        self.assertEqual(dread.compute_storyboard_grid(9, "auto"), (3, 3))
+        self.assertEqual(dread.compute_storyboard_grid(10, "auto"), (4, 3))
+        self.assertEqual(dread.compute_storyboard_grid(12, "auto"), (4, 3))
+        self.assertEqual(dread.compute_storyboard_grid(13, "auto"), (4, 4))
+        self.assertEqual(dread.compute_storyboard_grid(16, "auto"), (4, 4))
+        self.assertEqual(dread.compute_storyboard_grid(17, "auto"), (5, 4))
+        self.assertEqual(dread.compute_storyboard_grid(20, "auto"), (5, 4))
+        # Explicit modes
+        self.assertEqual(dread.compute_storyboard_grid(6, "2x3"), (2, 3))
+        self.assertEqual(dread.compute_storyboard_grid(9, "3x3"), (3, 3))
+        self.assertEqual(dread.compute_storyboard_grid(12, "4x3"), (4, 3))
+        with self.assertRaises(ValueError):
+            dread.compute_storyboard_grid(6, "invalid")
+
+    def test_storyboard_ffmpeg_cmd_and_build_uniform_mixed_and_reencode(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            # Uniform JPEG dimensions -> lightweight concat + -vf tile filter
+            frame_entries = []
+            for idx in range(1, 7):
+                fp = td / f"video_7000000000000000030_{idx:02d}.jpg"
+                fp.write_bytes(_make_minimal_jpeg_sof0(720, 1280))
+                frame_entries.append({"index": idx, "screenshot_path": str(fp)})
+
+            captured_cmds = []
+
+            def fake_run(cmd, timeout=15.0, capture_output=True):
+                captured_cmds.append(cmd)
+                out_p = Path(cmd[-1])
+                # First pass writes >120KB to verify automatic q8 re-encode pass
+                if len(captured_cmds) == 1:
+                    out_p.write_bytes(b"\xff\xd8" + (b"\x01" * (dread.STORYBOARD_TARGET_MAX_BYTES + 2048)))
+                else:
+                    out_p.write_bytes(b"\xff\xd8" + (b"\x02" * 40960))
+                return mock.MagicMock(returncode=0, stderr=b"")
+
+            with mock.patch.object(dread.subprocess, "run", side_effect=fake_run):
+                sb = dread._build_video_storyboard(
+                    frame_entries, td, "7000000000000000030", mode="auto"
+                )
+
+            self.assertEqual(sb["grid"], "3x2")
+            self.assertEqual(sb["path"], str(td / "storyboard_7000000000000000030.jpg"))
+            self.assertTrue(Path(sb["path"]).exists())
+            self.assertEqual(sb["bytes"], 40962)
+            # Verify primary ffmpeg command matches Pi-verified tile filter & -threads 2 -q:v 5
+            cmd0 = captured_cmds[0]
+            self.assertIn("-threads", cmd0)
+            self.assertEqual(cmd0[cmd0.index("-threads") + 1], "2")
+            self.assertIn("-vf", cmd0)
+            vf_arg = cmd0[cmd0.index("-vf") + 1]
+            self.assertIn("scale=320:-2:force_original_aspect_ratio=decrease", vf_arg)
+            self.assertIn("pad=320:ceil(ih/2)*2:(ow-iw)/2:(oh-ih)/2", vf_arg)
+            self.assertIn("tile=3x2", vf_arg)
+            self.assertEqual(cmd0[cmd0.index("-q:v") + 1], "5")
+            # Second re-encode pass used -q:v 8
+            self.assertEqual(len(captured_cmds), 2)
+            self.assertEqual(captured_cmds[1][captured_cmds[1].index("-q:v") + 1], "8")
+            # Temp concat list cleaned up
+            self.assertFalse((td / ".storyboard_7000000000000000030.ffconcat.txt").exists())
+
+            # Mixed JPEG dimensions -> filter_complex normalizes cell sizes before concat+tile
+            f_a = td / "mix_1.jpg"
+            f_b = td / "mix_2.jpg"
+            f_a.write_bytes(_make_minimal_jpeg_sof0(600, 800))
+            f_b.write_bytes(_make_minimal_jpeg_sof0(1080, 1920))
+            mix_cmds = []
+
+            def fake_run_mix(cmd, timeout=15.0, capture_output=True):
+                mix_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"\xff\xd8" + (b"\x03" * 8192))
+                return mock.MagicMock(returncode=0, stderr=b"")
+
+            with mock.patch.object(dread.subprocess, "run", side_effect=fake_run_mix):
+                sb_mix = dread._build_video_storyboard(
+                    [{"screenshot_path": str(f_a)}, {"screenshot_path": str(f_b)}],
+                    td,
+                    "7000000000000000031",
+                    mode="auto",
+                )
+            self.assertEqual(sb_mix["grid"], "2x2")
+            self.assertEqual(len(mix_cmds), 1)
+            self.assertIn("-filter_complex", mix_cmds[0])
+            self.assertIn("tile=2x2", mix_cmds[0][mix_cmds[0].index("-filter_complex") + 1])
+
+    def test_collect_audio_urls_priority_and_original_sound_gating(self):
+        # 1. All 3 tiers present with is_original_sound=True
+        detail_orig = {
+            "video": {
+                "bit_rate_audio": [
+                    {
+                        "audio_meta": {
+                            "url_list": {
+                                "main_url": "https://cdn.example.com/dash_main.m4a",
+                                "backup_url": "https://cdn.example.com/dash_backup.m4a",
+                                "fallback_url": "https://cdn.example.com/dash_fallback.m4a",
+                            }
+                        }
+                    }
+                ],
+                "play_addr": {"url_list": ["https://cdn.example.com/muxed.mp4"]},
+            },
+            "music": {
+                "is_original_sound": True,
+                "play_url": {"url_list": ["https://cdn.example.com/orig_sound.mp3"]},
+            },
+        }
+        dom_v = {"current_src": "blob:https://www.douyin.com/abc", "sources": ["https://cdn.example.com/dom_fallback.mp4"]}
+        urls = dread._collect_audio_urls(detail_orig, dom_v)
+        self.assertEqual(
+            urls,
+            [
+                ("https://cdn.example.com/dash_main.m4a", "dash_audio"),
+                ("https://cdn.example.com/dash_backup.m4a", "dash_audio"),
+                ("https://cdn.example.com/dash_fallback.m4a", "dash_audio"),
+                ("https://cdn.example.com/orig_sound.mp3", "original_music"),
+                ("https://cdn.example.com/muxed.mp4", "muxed_video"),
+                ("https://cdn.example.com/dom_fallback.mp4", "muxed_video"),
+            ],
+        )
+
+        # 2. BGM track (is_original_sound=False or missing) MUST be excluded!
+        detail_bgm = {
+            "video": {"play_addr": {"url_list": ["https://cdn.example.com/muxed_only.mp4"]}},
+            "music": {
+                "is_original_sound": False,
+                "play_url": {"url_list": ["https://cdn.example.com/bgm_do_not_use.mp3"]},
+            },
+        }
+        urls_bgm = dread._collect_audio_urls(detail_bgm, {})
+        self.assertEqual(urls_bgm, [("https://cdn.example.com/muxed_only.mp4", "muxed_video")])
+
+        # Non-bool truthy (e.g. 1 or "true") also excluded by strict `is True` check
+        detail_bgm_int = {
+            "music": {"is_original_sound": 1, "play_url": {"url_list": ["https://cdn.example.com/bgm2.mp3"]}},
+        }
+        self.assertEqual(dread._collect_audio_urls(detail_bgm_int, {}), [])
+
+    def test_ffmpeg_extract_audio_libopus_and_libmp3lame_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            cands = [
+                ("https://cdn.example.com/dash_main.m4a", "dash_audio"),
+                ("https://cdn.example.com/muxed.mp4", "muxed_video"),
+            ]
+
+            # 1. Primary libopus succeeds -> .ogg
+            cmds_opus = []
+
+            def fake_opus_ok(cmd, timeout=20.0, capture_output=True):
+                cmds_opus.append(cmd)
+                Path(cmd[-1]).write_bytes(b"OggS" + (b"\x11" * 4096))
+                return mock.MagicMock(returncode=0, stderr=b"")
+
+            with mock.patch.object(dread.subprocess, "run", side_effect=fake_opus_ok):
+                res = dread._ffmpeg_extract_audio(
+                    cands, td, "7000000000000000040", "UA/1.0", max_sec=180, duration_hint=240.0
+                )
+            self.assertEqual(res["codec"], "libopus")
+            self.assertEqual(res["source_kind"], "dash_audio")
+            self.assertEqual(res["duration_sec"], 180.0)
+            self.assertEqual(res["skipped_reason"], "")
+            self.assertTrue(res["path"].endswith("audio_7000000000000000040.ogg"))
+            self.assertEqual(res["bytes"], 4100)
+            cmd = cmds_opus[0]
+            self.assertIn("-vn", cmd)
+            self.assertEqual(cmd[cmd.index("-ac") + 1], "1")
+            self.assertEqual(cmd[cmd.index("-ar") + 1], "16000")
+            self.assertEqual(cmd[cmd.index("-t") + 1], "180")
+            self.assertEqual(cmd[cmd.index("-threads") + 1], "2")
+            self.assertEqual(cmd[cmd.index("-c:a") + 1], "libopus")
+            self.assertEqual(cmd[cmd.index("-b:a") + 1], "24k")
+            hdrs = cmd[cmd.index("-headers") + 1]
+            self.assertIn("Referer: https://www.douyin.com/", hdrs)
+            self.assertIn("User-Agent: UA/1.0", hdrs)
+
+            # 2. libopus unsupported -> automatic fallback to libmp3lame (.mp3) on same URL
+            cmds_fb = []
+
+            def fake_mp3_fallback(cmd, timeout=20.0, capture_output=True):
+                cmds_fb.append(cmd)
+                if "libopus" in cmd:
+                    return mock.MagicMock(returncode=1, stderr=b"Unknown encoder 'libopus'")
+                Path(cmd[-1]).write_bytes(b"ID3" + (b"\x22" * 3000))
+                return mock.MagicMock(returncode=0, stderr=b"")
+
+            with mock.patch.object(dread.subprocess, "run", side_effect=fake_mp3_fallback):
+                res_mp3 = dread._ffmpeg_extract_audio(
+                    cands, td, "7000000000000000041", "UA/1.0", max_sec=300, duration_hint=45.0
+                )
+            self.assertEqual(len(cmds_fb), 2)
+            self.assertEqual(res_mp3["codec"], "libmp3lame")
+            self.assertEqual(res_mp3["source_kind"], "dash_audio")
+            self.assertEqual(res_mp3["duration_sec"], 45.0)
+            self.assertTrue(res_mp3["path"].endswith("audio_7000000000000000041.mp3"))
+
+            # 3. HTTP 403 on URL 1 skips straight to URL 2 with libopus
+            cmds_net = []
+
+            def fake_403_then_ok(cmd, timeout=20.0, capture_output=True):
+                cmds_net.append(cmd)
+                if any("dash_main.m4a" in arg for arg in cmd):
+                    return mock.MagicMock(returncode=1, stderr=b"HTTP error 403 Forbidden")
+                Path(cmd[-1]).write_bytes(b"OggS" + (b"\x33" * 2048))
+                return mock.MagicMock(returncode=0, stderr=b"")
+
+            with mock.patch.object(dread.subprocess, "run", side_effect=fake_403_then_ok):
+                res_net = dread._ffmpeg_extract_audio(
+                    cands, td, "7000000000000000042", "UA/1.0", max_sec=300, duration_hint=30.0
+                )
+            self.assertEqual(len(cmds_net), 2)
+            self.assertEqual(res_net["codec"], "libopus")
+            self.assertEqual(res_net["source_kind"], "muxed_video")
+
+
+class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
+    def _run_mocked_video(
+        self,
+        tmpdir: str,
+        detail_obj: dict,
+        storyboard: str = "off",
+        audio: str = "off",
+        audio_max_sec: int = 300,
+        caption_bytes: bytes | None = None,
+    ):
+        aid = detail_obj["aweme_id"]
+        video_url = f"https://www.douyin.com/video/{aid}"
+        budget = dread.ReadBudget(timeout_s=30.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "vOk" in expr:
+                return {"url": video_url, "vOk": True}
+            if "hasCaptchaText" in expr:
+                return {"url": video_url, "title": "测试视频 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if "current_src" in expr:
+                return {"ua": "TestBrowser/1.0", "page_title": "测试视频 - 抖音", "desc": detail_obj.get("desc", ""), "author": "示例作者", "duration": 18.0, "vw": 720, "vh": 1280, "current_src": "", "sources": []}
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 0, "empty_hint": True, "restricted_text": "", "panel_text": "", "items": []}
+            if expr == "location.href":
+                return video_url
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        def fake_capture(path, quality=82, clip=None):
+            p = Path(path)
+            p.write_bytes(_make_minimal_jpeg_sof0(720, 1280))
+            return {"screenshot_path": str(p), "bytes": p.stat().st_size, "sha256": f"h_{p.name}"}
+
+        fake_cdp.capture_jpeg.side_effect = fake_capture
+
+        def fake_seek(cdp, ts, prev_grid=None, timeout=14.0):
+            return {
+                "ok": True,
+                "actual_t": ts,
+                "luma_mean": 75.0,
+                "non_zero_pct": 90.0,
+                "stale_frame": False,
+                "grid": [int(ts * 10)] * 576,
+                "rect": {"x": 0, "y": 0, "width": 500, "height": 800},
+            }
+
+        def fake_ffmpeg_run(cmd, timeout=20.0, capture_output=True):
+            out_p = Path(cmd[-1])
+            if out_p.suffix == ".jpg":
+                out_p.write_bytes(b"\xff\xd8" + (b"\x01" * 16384))
+            else:
+                out_p.write_bytes(b"OggS" + (b"\x02" * 8192))
+            return mock.MagicMock(returncode=0, stderr=b"")
+
+        args = argparse.Namespace(
+            target=aid,
+            out_dir=tmpdir,
+            quality=82,
+            clip="player",
+            frames=0,
+            max_frames=12,
+            comments_limit=5,
+            fixed_names=False,
+            clean_before=False,
+            no_cleanup=True,
+            keep_page=False,
+            storyboard=storyboard,
+            audio=audio,
+            audio_max_sec=audio_max_sec,
+        )
+
+        urlopen_cm = (
+            mock.patch.object(
+                dread.urllib.request,
+                "urlopen",
+                side_effect=lambda req, timeout=5.0: _FakeHTTPResponse(caption_bytes),
+            )
+            if caption_bytes is not None
+            else mock.patch.object(dread.urllib.request, "urlopen", side_effect=AssertionError("unexpected urlopen"))
+        )
+
+        with urlopen_cm, \
+             mock.patch.object(dread, "_browser_seek_and_check", side_effect=fake_seek), \
+             mock.patch.object(dread.cdpmod, "reset_page_scroll_top", return_value=None), \
+             mock.patch.object(dread.cdpmod, "scroll_to_comment_section", return_value={"scrolled": True}), \
+             mock.patch.object(dread.subprocess, "run", side_effect=fake_ffmpeg_run) as mock_run, \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            res, code = dread._read_video_on_page(
+                fake_cdp, net, args, video_url, aid, budget, t0=1000.0, detail_obj=detail_obj
+            )
+        return res, code, mock_run
+
+    def test_video_audio_auto_skips_when_xhr_caption_present_and_builds_storyboard(self):
+        detail = {
+            "aweme_id": "7000000000000000050",
+            "desc": "有字幕视频",
+            "duration": 18000,
+            "author": {"nickname": "示例作者", "sec_uid": "sec_a"},
+            "video": {
+                "cla_info": {
+                    "caption_infos": [
+                        {"lang": "zh-CN", "caption_format": "webvtt", "url_list": ["https://cdn.example.com/sub.vtt"]}
+                    ]
+                },
+                "bit_rate_audio": [
+                    {"audio_meta": {"url_list": {"main_url": "https://cdn.example.com/dash.m4a"}}}
+                ],
+            },
+            "chapter_abstract": "简洁摘要",
+        }
+        vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nverbatim spoken caption\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res, code, mock_run = self._run_mocked_video(
+                tmpdir, detail, storyboard="auto", audio="auto", caption_bytes=vtt
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["transcript"]["source"], "xhr_caption")
+            self.assertEqual(res["transcript"]["text"], "verbatim spoken caption")
+            self.assertEqual(res["chapter_abstract"], "简洁摘要")
+            # Storyboard built (3 frames -> 2x2)
+            self.assertEqual(res["storyboard_grid"], "2x2")
+            self.assertEqual(res["storyboard_path"], str(Path(tmpdir) / "storyboard_7000000000000000050.jpg"))
+            self.assertGreater(res["storyboard_bytes"], 0)
+            # Audio skipped because xhr_caption already present!
+            self.assertIsNone(res["audio"]["path"])
+            self.assertEqual(res["audio"]["skipped_reason"], "xhr_caption_present")
+            # Only 1 ffmpeg call (storyboard), 0 audio ffmpeg calls!
+            self.assertEqual(mock_run.call_count, 1)
+
+            # With --audio always, audio IS extracted even when xhr_caption exists
+            res_always, code_always, mock_run2 = self._run_mocked_video(
+                tmpdir, detail, storyboard="off", audio="always", caption_bytes=vtt
+            )
+            self.assertEqual(code_always, 0)
+            self.assertEqual(res_always["transcript"]["source"], "xhr_caption")
+            self.assertEqual(res_always["audio"]["codec"], "libopus")
+            self.assertEqual(res_always["audio"]["source_kind"], "dash_audio")
+            self.assertEqual(res_always["audio"]["skipped_reason"], "")
+            self.assertEqual(mock_run2.call_count, 1)
+
+    def test_video_audio_auto_extracts_when_only_chapters_no_soft_caption(self):
+        detail = {
+            "aweme_id": "7000000000000000051",
+            "desc": "无软字幕但有章节的视频",
+            "caption": "纯文本标题",
+            "duration": 18000,
+            "author": {"nickname": "示例作者", "sec_uid": "sec_a"},
+            "recommend_chapter_info": {
+                "chapter_abstract": "章节摘要不等于逐字稿",
+                "recommend_chapter_list": [
+                    {"desc": "章节一", "detail": "详情一", "timestamp": 0},
+                    {"desc": "章节二", "detail": "详情二", "timestamp": 9000},
+                ],
+            },
+            "video": {
+                "bit_rate_audio": [
+                    {"audio_meta": {"url_list": {"main_url": "https://cdn.example.com/dash51.m4a"}}}
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res, code, mock_run = self._run_mocked_video(
+                tmpdir, detail, storyboard="2x3", audio="auto", audio_max_sec=120
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ok"])
+            # Transcript MUST stay source="none" (never conflated with chapters!)
+            self.assertEqual(res["transcript"]["source"], "none")
+            self.assertEqual(res["transcript"]["text"], "")
+            self.assertEqual(res["chapter_abstract"], "章节摘要不等于逐字稿")
+            self.assertEqual(len(res["chapters"]), 2)
+            self.assertEqual(res["caption"], "纯文本标题")
+            self.assertEqual(res["storyboard_grid"], "2x3")
+            # Audio extracted via dash_audio because no verbatim caption existed
+            self.assertEqual(res["audio"]["codec"], "libopus")
+            self.assertEqual(res["audio"]["source_kind"], "dash_audio")
+            self.assertEqual(res["audio"]["skipped_reason"], "")
+            self.assertTrue(Path(res["audio"]["path"]).exists())
+            self.assertEqual(mock_run.call_count, 2)
+
+    def test_prepare_out_dir_tracks_and_cleans_storyboard_audio_and_diag(self):
+        import os as _os
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            now = 1_750_000_000.0
+
+            def _touch(name: str, size: int, age_sec: float) -> Path:
+                p = td / name
+                p.write_bytes(b"x" * size)
+                mt = now - age_sec
+                _os.utime(p, (mt, mt))
+                return p
+
+            # Create 5 older works (frames + storyboard + audio) + 4 diag files + 1 ancient audio (>24h)
+            for idx in range(1, 6):
+                aid = f"700000000000000010{idx}"
+                age = (6 - idx) * 60.0  # idx=1 is oldest (300s), idx=5 is newest (60s)
+                _touch(f"video_{aid}_01.jpg", 1024, age)
+                _touch(f"storyboard_{aid}.jpg", 2048, age)
+                _touch(f"audio_{aid}.ogg", 4096, age)
+
+            # 4 diag files: oldest should be pruned (keep latest 3), never evicting the 4 kept works!
+            for d_i in range(1, 5):
+                _touch(f"diag_fail_{d_i}.jpg", 512, (5 - d_i) * 10.0)
+
+            # 1 ancient mp3 (> 24h)
+            _touch("audio_7000000000000000099.mp3", 2048, dread.AUTO_CLEANUP_MAX_AGE_SEC + 100.0)
+
+            # Also seed stale storyboard & audio for current work being prepared
+            cur_id = "7000000000000000200"
+            _touch(f"video_{cur_id}_01.jpg", 512, 5.0)
+            _touch(f"storyboard_{cur_id}.jpg", 512, 5.0)
+            _touch(f"audio_{cur_id}.mp3", 512, 5.0)
+
+            with mock.patch.object(dread, "DEFAULT_OUT_DIR", td), \
+                 mock.patch.object(dread.time, "time", return_value=now):
+                info = dread.prepare_out_dir(td, f"video_{cur_id}", no_cleanup=False)
+
+            # Current work stale frame + storyboard + audio all removed
+            self.assertEqual(info["removed_current_stale"], 3)
+            self.assertFalse((td / f"storyboard_{cur_id}.jpg").exists())
+            self.assertFalse((td / f"audio_{cur_id}.mp3").exists())
+            # Ancient mp3 pruned
+            self.assertFalse((td / "audio_7000000000000000099.mp3").exists())
+            # Oldest diag pruned, latest 3 kept
+            self.assertFalse((td / "diag_fail_1.jpg").exists())
+            self.assertTrue((td / "diag_fail_4.jpg").exists())
+            # Oldest work (idx=1) pruned completely INCLUDING its storyboard & audio!
+            self.assertFalse((td / "video_7000000000000000101_01.jpg").exists())
+            self.assertFalse((td / "storyboard_7000000000000000101.jpg").exists())
+            self.assertFalse((td / "audio_7000000000000000101.ogg").exists())
+            # 4 newest works (idx=2..5) kept intact with their storyboard + audio
+            for idx in range(2, 6):
+                aid = f"700000000000000010{idx}"
+                self.assertTrue((td / f"storyboard_{aid}.jpg").exists())
+                self.assertTrue((td / f"audio_{aid}.ogg").exists())
+
+            # Test 30MB byte cap prunes oldest audio/storyboard files too
+            _touch("audio_7000000000000000102.ogg", 20000, 200.0)
+            with mock.patch.object(dread, "DEFAULT_OUT_DIR", td), \
+                 mock.patch.object(dread, "AUTO_CLEANUP_MAX_BYTES", 10000), \
+                 mock.patch.object(dread.time, "time", return_value=now):
+                dread.prepare_out_dir(td, f"video_{cur_id}", no_cleanup=False)
+            remaining_bytes = sum(f.stat().st_size for f in dread._list_managed_artifacts(td))
+            self.assertLessEqual(remaining_bytes, 10000)
+
+    def test_fatal_dom_failure_wires_capture_failure_diag(self):
+        aid = "7000000000000000060"
+        video_url = f"https://www.douyin.com/video/{aid}"
+        budget = dread.ReadBudget(timeout_s=20.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "vOk" in expr:
+                return {"url": video_url, "vOk": True}
+            if "hasCaptchaText" in expr:
+                return {"url": video_url, "title": "失败诊断 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if "current_src" in expr:
+                # duration=0 -> fatal DOM failure (duration_unknown)
+                return {"ua": "UA", "page_title": "失败诊断 - 抖音", "desc": "标题", "author": "作者", "duration": 0, "vw": 0, "vh": 0, "current_src": "", "sources": []}
+            if "found_visible_list" in expr:
+                return {"found_visible_list": False, "total_dom_items": 0, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = argparse.Namespace(target=aid, out_dir=tmpdir, no_cleanup=True, keep_page=False)
+            diag_payload = {"diag_screenshot": str(Path(tmpdir) / "diag_read_video_incomplete.jpg"), "diag_bytes": 4096, "diag_hint": {"aweme_id": aid}}
+            with mock.patch.object(dread.cdpmod, "capture_failure_diag", return_value=diag_payload) as m_diag, \
+                 mock.patch.object(dread.cdpmod, "scroll_to_comment_section", return_value={"scrolled": True}), \
+                 mock.patch.object(dread.time, "sleep", return_value=None):
+                res, code = dread._read_video_on_page(fake_cdp, net, args, video_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 4)
+        self.assertFalse(res["ok"])
+        self.assertIn("duration_unknown", res["missing"])
+        self.assertEqual(res["diag_screenshot"], diag_payload["diag_screenshot"])
+        self.assertEqual(m_diag.call_count, 1)
+
+    def test_cli_flags_storyboard_and_audio_defaults_and_choices(self):
+        # 1. register_read_subparsers (`douyin-ctl.py read`)
+        p = argparse.ArgumentParser()
+        sub = p.add_subparsers(dest="cmd", required=True)
+        dread.register_read_subparsers(sub)
+
+        ns_def = p.parse_args(["read", "7000000000000000001"])
+        self.assertEqual(ns_def.storyboard, "off")
+        self.assertEqual(ns_def.audio, "off")
+        self.assertEqual(ns_def.audio_max_sec, 300)
+
+        ns_custom = p.parse_args([
+            "read", "7000000000000000001",
+            "--storyboard", "auto",
+            "--audio", "auto",
+            "--audio-max-sec", "180",
+        ])
+        self.assertEqual(ns_custom.storyboard, "auto")
+        self.assertEqual(ns_custom.audio, "auto")
+        self.assertEqual(ns_custom.audio_max_sec, 180)
+
+        # 2. standalone build_parser (`read-video` and `read`)
+        bp = dread.build_parser()
+        ns_v = bp.parse_args(["read-video", "7000000000000000001", "--storyboard", "4x3", "--audio", "always", "--audio-max-sec", "120"])
+        self.assertEqual(ns_v.storyboard, "4x3")
+        self.assertEqual(ns_v.audio, "always")
+        self.assertEqual(ns_v.audio_max_sec, 120)
+
+        ns_a = bp.parse_args(["read", "7000000000000000001", "--storyboard", "2x3", "--audio", "auto"])
+        self.assertEqual(ns_a.storyboard, "2x3")
+        self.assertEqual(ns_a.audio, "auto")
+        self.assertEqual(ns_a.audio_max_sec, 300)
+
+
 if __name__ == "__main__":
     unittest.main()
