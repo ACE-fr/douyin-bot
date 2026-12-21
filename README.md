@@ -41,6 +41,12 @@ douyin-bot/
 ├── config/
 │   ├── chromium-flags.txt     # 树莓派 5 Wayland + V3D GPU 推荐 Chromium 参数
 │   └── send.env.example       # 本地私密配置模板（运行时复制为 send.env，已 gitignore）
+├── docs/
+│   └── SYNC.md                # 树莓派 ↔ GitHub 双向安全同步与脱敏发布规则
+├── scripts/
+│   ├── sync-to-pi.sh          # 本地 → 树莓派安全部署（默认 dry-run + 远端单测）
+│   ├── sync-from-pi.sh        # 树莓派 → 本地安全回流（git archive + 强制 PII 门禁）
+│   └── pii-check.py           # 隐私/密钥/真实 IP/真实作品 ID 静态扫描器
 ├── tests/                     # 全套离线单元测试（零网络、零浏览器写操作）
 └── requirements.txt
 ```
@@ -109,6 +115,27 @@ chmod 600 /var/lib/seestars/send.env
 
 ```bash
 python3 -m unittest discover -s tests -v
+```
+
+---
+
+## 部署与双向同步（树莓派 ↔ GitHub）
+
+完整同步矩阵、隐私自检门禁与回滚说明见 [`docs/SYNC.md`](docs/SYNC.md)。日常速用：
+
+```bash
+# 本地配置（已 gitignore）：在仓库根目录创建 .sync.env.local 与 .pii-blocklist.local
+
+# 1. 本地改动部署到树莓派（默认 dry-run 预览，--apply 才写入并跑远端单测）
+./scripts/sync-to-pi.sh
+./scripts/sync-to-pi.sh --apply --commit-remote
+
+# 2. 树莓派现场调试后回流到本仓库（自动仅拉 git archive HEAD 并触发 PII 门禁）
+./scripts/sync-from-pi.sh
+./scripts/sync-from-pi.sh --apply
+
+# 3. 提交前独立脱敏门禁检查
+python3 scripts/pii-check.py --staged
 ```
 
 ## 安全与合规声明

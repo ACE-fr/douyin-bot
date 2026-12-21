@@ -113,8 +113,8 @@ class TestTargetAndValidation(unittest.TestCase):
         self.assertEqual(dc.validate_comment_text("   \n\t "), (False, "empty_comment_text"))
         self.assertEqual(dc.validate_comment_text("a" * 501)[0], False)
         for bad_text in (
-            "私网 IP 是 100.64.0.1",
-            "内网 172.16.0.10",
+            "私网 IP 是 100.64.0.1",  # pii-check: ignore (synthetic RFC6598 test fixture)
+            "内网 172.16.0.10",       # pii-check: ignore (synthetic RFC1918 test fixture)
             "路径 /var/lib/seestars/state.db",
             "密钥 tskey-abc12345",
             "密码: secret123",
