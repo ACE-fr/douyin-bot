@@ -4,19 +4,24 @@
 
 ## 核心特性
 
-- **原生 CDP WebSocket（零常驻进程）**：直连本地 `127.0.0.1:9222`，状态检测 `<70 ms`，纯 CDP 体检 `<200 ms`，不依赖重型 Playwright 常驻驱动。
+- **原生 CDP 收口与环境解耦（`douyin_cdp.py`）**：全仓统一收口单份零常驻 `CDPClient` 直连 `127.0.0.1:9222`（状态检测 `<70 ms`，纯 CDP 体检 `<200 ms`，不依赖 Playwright 常驻驱动）；提供统一 `TaskBudget` 超时/心跳控制、`capture_failure_diag` 故障诊断小图抓取（`diag_screenshot`），并支持通过 `SEESTARS_STATE_DIR` / `SEESTARS_BIN_DIR` / `SEESTARS_TMP_DIR` / `SEESTARS_CDP_HTTP` / `SEESTARS_LOCKFILE` 解耦运行路径。
 - **双 Tab 硬隔离与 `/chat` 自愈**：
   - `chat` Tab：Chromium 启动直落 `/chat`（`config/chromium-flags.txt`），代码级拦截 `Page.navigate` 偏航，提供 `ensure-chat` / `status --ensure-chat` 水合恢复与 watchdog 缺失自愈。
-  - `work` Tab：专职刷流、搜索、通知、看作品、点赞/收藏/评论/关注，任务完成后自动停播静音并停泊至 `about:blank` 释放内存与 CPU。
+  - `work` Tab：专职刷流、热榜、搜索、通知、看作品、点赞/收藏/评论/关注/站内分享，任务完成后自动停播静音并停泊至 `about:blank` 释放内存与 CPU。
 - **并发防死锁互斥锁**：`run-with-lock.sh` 基于 `flock` + 祖先 PID 重入检测，支持 `--wait` / `--busy-exit <code>` / `--timeout` / `--owner`，忙锁或等锁超时向 `stdout` 输出结构化 JSON（如 `{"ok":false,"error":"lock_busy",...}`）。
-- **5 态 SQLite 幂等账本（`douyin_actions.py`）**：`PENDING` / `SENDING` / `CONFIRMED` / `UNKNOWN_NEED_AUDIT` / `FAILED_DEFINITE`，覆盖评论、楼中楼回复、作品赞/藏、评论点赞与关注/取关，杜绝重复提交或盲目重试（全链路无 SQLite `ResourceWarning`）。
+- **5 态 SQLite 幂等账本（`douyin_actions.py`）**：`PENDING` / `SENDING` / `CONFIRMED` / `UNKNOWN_NEED_AUDIT` / `FAILED_DEFINITE`，覆盖评论、楼中楼回复、作品赞/藏、评论点赞、关注/取关与站内卡片分享，杜绝重复提交或盲目重试（全链路无 SQLite `ResourceWarning`）。
+- **三层写操作安全护栏（账号锁 + 自动冷却 + 防失控熔断）**：
+  - **账号指纹锁（`account bind|status|reset`）**：仅保存登录账号的 SHA-256 指纹与脱敏预览，真实 `--send` 写前自动核对，串号即刻拦截（`account_mismatch`，退出码 `5`）。
+  - **风控自动退避冷却（`fsm clear-cooldown`）**：命中限流自动记录 15m → 1h → 6h 阶梯冷却，冷却期内拦截写入并透出 `cooldown_remaining_sec` / `retry_after`，成功写入后自动清零连击。
+  - **可配置高阈值防失控写熔断（`SEESTARS_FUSE_*`）**：按动作桶统计滚动窗口写入次数（赞 `80/24h`、藏 `40/24h`、评 `20/24h`、关 `15/24h`、分享 `30/24h`、聊天 `60/1h`，可在 `send.env` 调整或设 `0` 关闭单桶），仅保护真实 `--send` 写入、绝不阻断 `dry-run`。
 - **精准命中、拟人交互与错误可解释性（`douyin_cdp.py`）**：
   - 语义优先锚点 + 几何过滤 + 一次性 DOM 临时标记（防虚拟列表下标漂移）+ 严格 `elementFromPoint` 遮挡校验 + 顶栏精确像素位移补偿。
   - 分段缓动惯性滚动（3–6 步小 `mouseWheel` + 真实滚动容器识别 + 位移/`vid` 切换校验）。
-  - 全部写操作默认 `dry-run`，显式 `--send` + 本地 `send.env` 开关才真实执行；明确后端 XHR 拒发优先于前端乐观 UI，不误取消点赞/收藏/关注。
+  - 全部写操作默认 `dry-run`，显式 `--send` + 本地 `send.env` 开关才真实执行；明确后端 XHR 拒发优先于前端乐观 UI，不误取消点赞/收藏/关注；致命 DOM 失败自动附带轻量 `diag_screenshot` 供排障。
   - 内置抖音错误码可读翻译（如 `3002123` 作者限制评论等）+ 可见 Toast 捕获 + 评论发布前限评预检，统一透出 `error_code` / `error_category` / `human_message` / `retryable` / `toast_text`。
-- **极速阅读与长任务保护（`douyin_read.py`）**：单次加载自动识别图文 `/note/`、视频 `/video/` 与长文 `/article/`（直解 `aweme_type=163` Markdown 正文与内嵌图）；提供零抽帧/零翻图的极速 `comments` 巡检与楼中楼子回复展开；支持 `--timeout` 优雅返回与 `--heartbeat` 纯 `stderr` 心跳保活（`stdout` 恒为纯 JSON）。
-- **敏感信息拦截与异常熔断**：自动拦截内网/私网 IP、本机路径、SSH 密钥、密码等敏感内容；遇可见验证码或登录失效立即置 `PAUSED_FOR_HUMAN`（退出码 `3`）人工处理，绝不硬闯重试。
+- **极速阅读、视觉拼图与按需音轨（`douyin_read.py`）**：单次加载自动识别图文 `/note/`、视频 `/video/` 与长文 `/article/`（直解 `aweme_type=163` Markdown 正文与内嵌图）；优先直解 XHR 软字幕（`transcript`）与 AI 章节摘要（`chapter_abstract` / `chapters`）；支持 `--storyboard auto|2x3|3x3|4x3|off` 用本地 `ffmpeg tile` 合成单张 `<120KB` 网格拼图，以及 `--audio off|auto|always`（`--audio-max-sec`）在无软字幕时按需提取 16kHz 单声道低码率音轨（`.ogg`/`.mp3`）；提供零抽帧极速 `comments` 巡检与楼中楼展开，支持 `--timeout` 与 `--heartbeat` 纯 `stderr` 心跳保活（`stdout` 恒为纯 JSON）。
+- **人类式顺序刷流、只读热榜与站内原生卡片分享**：支持 `feed --browse N --dwell min,max`（100% 真实逐条切换与随机停留）、只读热榜 `hotboard`（直访 `/hot` 捕获热词与上升热点），以及 `share` 站内作品卡片转发（白名单 + 全闸 + 幂等账本）。
+- **敏感信息拦截、异常熔断与 Meta Muse 协同手册**：自动拦截内网/私网 IP、本机路径、SSH 密钥、密码及 `SEESTARS_EXTRA_SENSITIVE_REGEX` 敏感内容；遇可见验证码或登录失效立即置 `PAUSED_FOR_HUMAN`（退出码 `3`）人工处理，绝不硬闯重试；云端 Agent 协同规范见 [`docs/MUSE_SKILL.md`](docs/MUSE_SKILL.md)。
 
 ---
 
@@ -25,14 +30,15 @@
 ```text
 douyin-bot/
 ├── bin/
-│   ├── douyin-ctl.py          # 统一主入口 CLI（含 ensure-chat / chat-react / chat-recall / dm-user）
-│   ├── douyin_cdp.py          # 共享轻量 CDP 底座（双 Tab、ensure_chat_tab、错误码翻译/Toast、心跳、惯性滚动）
+│   ├── douyin-ctl.py          # 统一主入口 CLI（含 ensure-chat / chat-react / chat-recall / dm-user / account / fsm）
+│   ├── douyin_cdp.py          # 唯一规范 CDP 底座（双 Tab 隔离、环境路径解耦、诊断截屏、账号锁/冷却/写熔断、惯性滚动）
 │   ├── douyin_actions.py      # SQLite 5 态幂等账本（零未关闭连接警告）
 │   ├── douyin_chat.py         # 私聊/群聊增强（滚动查会话、--scroll-up 历史、--image 发图、--quote、--mention、表情回应/撤回）
-│   ├── douyin_browse.py       # 发现与社交模块（feed / profile 多 Tab / search 含找人 / notifications / follow / engage）
-│   ├── douyin_read.py         # 单次加载全量阅读（图文/视频/长文 /article/）+ 极速 comments 巡检（支持 --timeout / --heartbeat）
+│   ├── douyin_browse.py       # 发现与社交模块（feed 含 --browse 顺序刷流 / hotboard 热榜 / profile / search / notifications / follow / engage）
+│   ├── douyin_read.py         # 单次加载全量阅读（图文/视频/长文 + XHR 字幕与章节 + --storyboard 拼图 + --audio 按需音轨）+ 极速 comments
 │   ├── douyin_comment.py      # 作品评论与楼中楼回复（--reply-to + 限评预检 + Draft.js 三信号 + XHR/DOM 双验真）
 │   ├── douyin_react.py        # 作品点赞/收藏 + 评论点赞 comment-like（三信号读态防误取消 + XHR 验真）
+│   ├── douyin_share.py        # 站内原生作品卡片分享（悬浮面板匹配 + 视口防裁切 + 白名单/全闸/账本 + XHR/DOM/Toast 验真）
 │   ├── video-digest.py        # 轻量视频文案/热评与抽帧摘要
 │   ├── healthcheck.py         # 纯 CDP 综合体检（<0.2s，含 chat_tab_missing 与 --ensure-chat）
 │   ├── run-with-lock.sh       # 多模式 flock 防并发封装（忙锁/超时输出结构化 JSON）
@@ -44,6 +50,7 @@ douyin-bot/
 │   ├── chromium-flags.txt     # 树莓派 5 Wayland + V3D GPU 推荐 Chromium 参数
 │   └── send.env.example       # 本地私密配置模板（运行时复制为 send.env，已 gitignore）
 ├── docs/
+│   ├── MUSE_SKILL.md          # Meta Muse × 树莓派 5 协同操作手册（职责契约 / 双轨配方 / 退出码决策树）
 │   └── SYNC.md                # 树莓派 ↔ GitHub 双向安全同步与脱敏发布规则
 ├── scripts/
 │   ├── sync-to-pi.sh          # 本地 → 树莓派安全部署（默认 dry-run + 远端单测）
@@ -72,10 +79,16 @@ python3 -m venv venv
 sudo mkdir -p /var/lib/seestars
 cp config/send.env.example /var/lib/seestars/send.env
 chmod 600 /var/lib/seestars/send.env
-# 按需填写 DOUYIN_SELF_NICKNAME 与 SEESTARS_ALLOW_SEND=1
+# 按需填写 DOUYIN_SELF_NICKNAME、SEESTARS_ALLOW_SEND=1 及可选 SEESTARS_FUSE_* 熔断阈值
 ```
 
-启动带有 `--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222` 的 Chromium 实例并手动扫码登录抖音网页版（可参考 `config/chromium-flags.txt`）。
+启动带有 `--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222` 的 Chromium 实例并手动扫码登录抖音网页版（可参考 `config/chromium-flags.txt`）。登录完成后建议一次性绑定账号指纹锁：
+
+```bash
+./bin/douyin-ctl.py account bind
+```
+
+> 运行路径可通过环境变量按需覆盖：`SEESTARS_STATE_DIR`（默认 `/var/lib/seestars`）、`SEESTARS_BIN_DIR`、`SEESTARS_TMP_DIR`（默认 `/tmp/douyin-read`）、`SEESTARS_CDP_HTTP`（默认 `http://127.0.0.1:9222`）、`SEESTARS_LOCKFILE`。
 
 ---
 
@@ -83,7 +96,8 @@ chmod 600 /var/lib/seestars/send.env
 
 | 场景 | 命令示例 |
 | :--- | :--- |
-| **状态体检与 `/chat` 自愈** | `./bin/douyin-ctl.py status [--ensure-chat]`<br>`./bin/douyin-ctl.py ensure-chat` 或 `./bin/healthcheck.py` |
+| **状态体检与 `/chat` 自愈** | `./bin/douyin-ctl.py status [--ensure-chat]`（含 `account_lock` / `cooldown` / `write_fuse`）<br>`./bin/douyin-ctl.py ensure-chat` 或 `./bin/healthcheck.py` |
+| **账号指纹锁与状态机/冷却/白名单** | `./bin/douyin-ctl.py account status\|bind\|reset`<br>`./bin/douyin-ctl.py fsm show\|pause\|resume\|clear-cooldown`<br>`./bin/douyin-ctl.py fsm allow-chat "示例群聊"` |
 | **巡检私信/群未读（真实未读与火花热度分离 + 搜索态自愈）** | `./bin/douyin-ctl.py check-inbox`<br>严格区分真实未读 `unread` / `muted_unread` 与火花天数 `heat_days`，自动退出卡滞的 `/chat` 搜索态 |
 | **读会话消息（支持滚动查会话与上翻历史）** | `./bin/douyin-ctl.py read-chat "示例群聊" --limit 15 [--scroll-up 2]` |
 | **发送私聊 / 群聊（支持文本与本地图片）** | `./bin/douyin-ctl.py say "示例群聊" "收到啦"`<br>`./bin/douyin-ctl.py say "示例好友" --image /tmp/demo.png` |
@@ -95,12 +109,14 @@ chmod 600 /var/lib/seestars/send.env
 | **搜索找人（精确匹配校验）与搜索作品** | `./bin/douyin-ctl.py search "关键词" --type user --limit 5`（含 `total_favorited`/`is_private`）<br>`./bin/douyin-ctl.py search "关键词" --limit 10`（含 `author_sec_uid`/`author_unique_id`） |
 | **主页详情与多 Tab（作品 / 喜欢 / 收藏）** | `./bin/douyin-ctl.py profile self --limit 10`（含 `ip_location`、`aweme_count`/`public_aweme_count`/`private_aweme_count` 与 `works[].author_unique_id`）<br>`./bin/douyin-ctl.py profile <sec_uid> --tab posts\|likes\|favorites --limit 10` |
 | **关注 / 取消关注博主（幂等防误切，默认 dry-run）** | `./bin/douyin-ctl.py follow <sec_uid或URL> --task-id f1 [--unfollow] [--send]` |
-| **刷信息流（Fiber 精确整数计数 + 前后切换水合等待）** | `./bin/douyin-ctl.py feed --source recommend`<br>`./bin/douyin-ctl.py feed --next 1 --skip-live` / `--prev 1` |
-| **全量只读看作品（紧凑 JSON + 完整互动统计与发布时间）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--type auto\|note\|video\|article] [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]`<br>顶层透出 `digg_count`/`comment_count`/`collect_count`/`share_count`/`create_time`/`author_follower_count` |
+| **刷信息流（单步切条 / 人类式顺序多步浏览）** | `./bin/douyin-ctl.py feed --source recommend [--next 1\|--prev 1] --skip-live`<br>`./bin/douyin-ctl.py feed --source recommend\|follow\|friend --browse 6 --dwell 1.8,4.0 --skip-live --park [--timeout 90] [--heartbeat 5]`（100% 真实逐条切换停留，安全上限 `1..12`） |
+| **只读热榜（`/hot` 实时热词与上升热点）** | `./bin/douyin-ctl.py hotboard [--limit 20] [--include-trending] [--no-park] [--timeout 25] [--heartbeat 5]` |
+| **全量只读看作品（字幕/章节 + 拼图 + 按需音轨）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--type auto\|note\|video\|article] [--storyboard auto\|2x3\|3x3\|4x3\|off] [--audio off\|auto\|always] [--audio-max-sec 300] [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]`<br>顶层透出 `digg_count`/`comment_count`/`collect_count`/`share_count`/`create_time`/`author_follower_count`、`transcript`、`chapter_abstract`/`chapters`、`storyboard_path` 与 `audio.path` |
 | **极速评论巡检与楼中楼子回复（紧凑 JSON、零翻图/零抽帧）** | `./bin/douyin-ctl.py comments <aweme_id或URL> --limit 20 [--with-replies] [--replies-of <cid>]`<br>明确区分 `comment_count`/`xhr_total`/`returned_top_level`/`has_more`/`reply_threads_attached`（网页端无按时间排序时返回 `sort_not_supported_on_web`） |
 | **作品评论 / 楼中楼回复（含限评预检与错误码翻译）** | `./bin/douyin-ctl.py comment <ID> "文案" --task-id t1 [--type auto\|note\|video\|article] [--reply-to <cid\|作者\|片段>] [--timeout 45] [--heartbeat 5] [--send]` |
 | **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--verify-persist\|--no-verify-persist] [--timeout 35] [--heartbeat 5] [--send]`（默认开启 `--verify-persist` 重载核验防服务端静默吞赞假确认，自动过滤 `OPTIONS` 预检并精准识别风控空 200 响应） |
 | **同作品一次加载串行赞/藏/评（透出可读错误原因）** | `./bin/douyin-ctl.py engage <ID> --like --favorite --comment "文案" --task-id t1 [--type auto\|note\|video\|article] [--reuse-if-loaded] [--send]` |
+| **站内原生作品卡片分享（白名单 + 全闸 + 幂等，默认 dry-run）** | `./bin/douyin-ctl.py share <ID或URL> --to "示例好友" [--note "附言"] --task-id s1 [--type auto\|note\|video\|article] [--timeout 45] [--heartbeat 5] [--send]`（默认演练零点击；若浮窗无附言输入框则透出 `note_applied: false`） |
 | **拟人分段惯性滚动** | `./bin/douyin-ctl.py scroll down 420 [--target CSS/@eN] [--at x,y]` |
 | **停泊 work Tab 释放资源** | `./bin/douyin-ctl.py park-work` |
 
@@ -109,10 +125,12 @@ chmod 600 /var/lib/seestars/send.env
 - `0`：成功（已验真 / 远端已生效 `already` 零点击 / dry-run 通过 / 查重跳过）
 - `2`：参数非法、拒绝 `/chat` 目标或命中敏感词拦截
 - `3`：检测到验证码 / 安全验证 / 登录失效 / `PAUSED_FOR_HUMAN`（必须立即中止人工处理）
-- `4`：明确失败（作品不可见、URL 漂移、节点遮挡、状态 `unclear`、接口拒发；若 `rate_limited=true` 应暂缓）
-- `5`：被安全闸或幂等账本拦截
+- `4`：明确失败（作品不可见、URL 漂移、节点遮挡、状态 `unclear`、接口拒发；若 `rate_limited=true` 自动记入退避冷却；DOM 失败可附带 `diag_screenshot` 供排障）
+- `5`：被安全闸或幂等账本拦截（含 `account_mismatch`、`rate_limit_cooldown_active`、`write_fuse_tripped`、白名单 / `send.env` / 账本锁拦截）
 - `6`：`UNKNOWN_NEED_AUDIT`（严禁盲目自动重试，须先只读审计确认远端状态后再显式 `--audit-retry`）
 - `75`：`run-with-lock.sh` 忙锁（`--busy-exit 75`）或 `--wait` 等待锁超时（同时向 `stdout` 输出结构化 JSON）
+
+> 云端 AI Agent（Meta Muse）完整协同契约、双轨配方与退出码决策树请见 [`docs/MUSE_SKILL.md`](docs/MUSE_SKILL.md)。
 
 ---
 

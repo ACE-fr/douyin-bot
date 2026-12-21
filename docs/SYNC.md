@@ -68,9 +68,12 @@ SEESTARS_ALLOW_SEND=1
 DOUYIN_SELF_NICKNAME=<你的抖音昵称或独特子串>
 # 可选：附加敏感外发拦截正则（如本机出口 IP 前缀）
 # SEESTARS_EXTRA_SENSITIVE_REGEX=
+# 可选：覆盖防失控写操作熔断高阈值（完整列表见 config/send.env.example，设 0 关闭单桶）
+# SEESTARS_FUSE_LIKE_24H=80
+# SEESTARS_FUSE_SHARE_24H=30
 ```
 
-`scripts/sync-to-pi.sh` 会在 `--apply` 前自动检查远端 `send.env` 是否已配置 `DOUYIN_SELF_NICKNAME`（只判断键是否存在，不回显值），未配置时默认拒绝覆盖，防止评论查重静默失效。
+`scripts/sync-to-pi.sh` 会在 `--apply` 前自动检查远端 `send.env` 是否已配置 `DOUYIN_SELF_NICKNAME`（只判断键是否存在，不回显值），未配置时默认拒绝覆盖，防止评论查重静默失效。首次登录抖音后建议在树莓派执行一次 `/opt/seestars/bin/douyin-ctl.py account bind` 绑定账号指纹锁。
 
 ---
 
