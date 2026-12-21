@@ -419,6 +419,95 @@ def compute_profile_work_counts(
     return pub, priv
 
 
+def _dedupe_location_parts(raw_parts: List[str]) -> List[str]:
+    """Split and deduplicate location segments (avoiding duplicates like '北京·北京' or '北京市·北京')."""
+    out: List[str] = []
+    seen: set = set()
+    for raw in raw_parts or []:
+        for seg in re.split(r"[·•/\s]+", str(raw or "").strip()):
+            p = seg.strip()
+            if not p or p in ("暂不设置", "不展示", "隐藏"):
+                continue
+            norm = re.sub(r"[省市]$", "", p) if len(p) >= 2 else p
+            if norm in seen:
+                continue
+            seen.add(norm)
+            out.append(p)
+    return out
+
+
+def extract_profile_location_fields(
+    user: Optional[Dict[str, Any]],
+    dom_profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """
+    Extract ip_location, location, province, city, district from profile XHR + DOM fallback.
+    On /user/profile/self/, Douyin omits ip_location and populates location/province/city/district
+    instead; derive a clean, duplicate-free ip_location fallback (e.g. '北京·海淀', never '北京·北京').
+    """
+    u = user if isinstance(user, dict) else {}
+    dom = dom_profile if isinstance(dom_profile, dict) else {}
+
+    ip_location = str(u.get("ip_location") or dom.get("ip_location") or "").strip()[:40]
+    location = str(u.get("location") or dom.get("location") or "").strip()[:40]
+    province = str(u.get("province") or "").strip()[:30]
+    city = str(u.get("city") or "").strip()[:30]
+    district = str(u.get("district") or "").strip()[:30]
+
+    if not ip_location:
+        geo_parts = _dedupe_location_parts([province, city, district])
+        loc_parts = _dedupe_location_parts([location])
+        if loc_parts and geo_parts and len(geo_parts) > len(loc_parts):
+            geo_norms = {re.sub(r"[省市]$", "", y) if len(y) >= 2 else y for y in geo_parts}
+            loc_in_geo = all(
+                (re.sub(r"[省市]$", "", x) if len(x) >= 2 else x) in geo_norms
+                for x in loc_parts
+            )
+            if loc_in_geo:
+                ip_location = "·".join(geo_parts)[:40]
+            else:
+                ip_location = "·".join(loc_parts)[:40]
+        elif loc_parts:
+            ip_location = "·".join(loc_parts)[:40]
+        elif geo_parts:
+            ip_location = "·".join(geo_parts)[:40]
+
+    return {
+        "ip_location": ip_location,
+        "location": location,
+        "province": province,
+        "city": city,
+        "district": district,
+    }
+
+
+def backfill_profile_works_author_unique_id(
+    works: List[Dict[str, Any]],
+    profile: Optional[Dict[str, Any]],
+    tab: str = "posts",
+) -> List[Dict[str, Any]]:
+    """
+    On tab == 'posts', /aweme/v1/web/aweme/post/ returns compact author objects omitting unique_id.
+    Backfill author_unique_id from profile['unique_id'] when empty and author_sec_uid is empty or
+    matches profile['sec_uid'] (never on likes/favorites tabs, never overriding another author).
+    """
+    if tab != "posts" or not isinstance(profile, dict):
+        return works
+    prof_uid = str(profile.get("unique_id") or "").strip()
+    if not prof_uid:
+        return works
+    prof_sec = str(profile.get("sec_uid") or "").strip()
+    for w in works or []:
+        if not isinstance(w, dict):
+            continue
+        if w.get("author_unique_id"):
+            continue
+        w_sec = str(w.get("author_sec_uid") or "").strip()
+        if not w_sec or (prof_sec and w_sec == prof_sec):
+            w["author_unique_id"] = prof_uid
+    return works
+
+
 def parse_profile_detail(
     profile_payloads: List[Dict[str, Any]],
     dom_profile: Optional[Dict[str, Any]] = None,
@@ -435,7 +524,7 @@ def parse_profile_detail(
     sec_uid = str(u.get("sec_uid") or dom.get("sec_uid") or "").strip()
     unique_id = str(u.get("unique_id") or dom.get("unique_id") or "").strip()
     signature = str(u.get("signature") if u.get("signature") is not None else (dom.get("signature") or "")).strip()[:240]
-    ip_location = str(u.get("ip_location") or dom.get("ip_location") or "").strip()[:40]
+    loc_fields = extract_profile_location_fields(u, dom)
 
     follower_count = u.get("follower_count") if u.get("follower_count") is not None else dom.get("follower_count")
     following_count = u.get("following_count") if u.get("following_count") is not None else dom.get("following_count")
@@ -460,7 +549,11 @@ def parse_profile_detail(
         "sec_uid": sec_uid,
         "unique_id": unique_id,
         "signature": signature,
-        "ip_location": ip_location,
+        "ip_location": loc_fields["ip_location"],
+        "location": loc_fields["location"],
+        "province": loc_fields["province"],
+        "city": loc_fields["city"],
+        "district": loc_fields["district"],
         "follower_count": follower_count,
         "following_count": following_count,
         "total_favorited": total_favorited,
@@ -897,6 +990,23 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return item_out
 
 
+_NOTICE_ONLINE_STRIP_RE = re.compile(
+    r"(?:刚刚在线|刚刚活跃|\d+\s*(?:分钟|小时|天)前(?:在线|活跃)|当前在线)"
+)
+_NOTICE_REL_BADGE_SUFFIX_RE = re.compile(r"(?:\s+(?:朋友|互相关注|相互关注|粉丝|作者))+$")
+_NOTICE_BADGE_ONLY_TOKENS = frozenset({"朋友", "互相关注", "相互关注", "粉丝", "作者", "在线", "当前在线", "回关", "已关注", "关注"})
+
+
+def clean_notification_dom_nickname(raw: str) -> str:
+    """Normalize a DOM-scraped notification sender nickname by stripping newlines and inline badges."""
+    for ln in re.split(r"[\r\n]+", str(raw or "")):
+        s = _NOTICE_ONLINE_STRIP_RE.sub("", ln.strip()).strip()
+        s = _NOTICE_REL_BADGE_SUFFIX_RE.sub("", s).strip()
+        if s and s not in _NOTICE_BADGE_ONLY_TOKENS:
+            return s[:60]
+    return ""
+
+
 def enrich_notifications_with_online_status(
     items: List[Dict[str, Any]],
     online_map: Dict[str, str],
@@ -904,12 +1014,32 @@ def enrich_notifications_with_online_status(
     """Attach DOM-scraped online_status ('1小时前在线' etc.) by sender nickname when available."""
     if not online_map:
         return items
+    exact_map: Dict[str, str] = {}
+    cleaned_map: Dict[str, str] = {}
+    for raw_k, raw_v in online_map.items():
+        v = str(raw_v or "").strip()[:40]
+        if not v:
+            continue
+        k_exact = str(raw_k or "").strip()
+        if k_exact and k_exact not in exact_map:
+            exact_map[k_exact] = v
+        k_clean = clean_notification_dom_nickname(k_exact)
+        if k_clean and k_clean not in cleaned_map:
+            cleaned_map[k_clean] = v
+
     for it in items:
         if it.get("online_status"):
             continue
         nick = str((it.get("from_user") or {}).get("nickname") or "").strip()
-        if nick and nick in online_map:
-            it["online_status"] = online_map[nick]
+        if not nick:
+            continue
+        status = (
+            exact_map.get(nick)
+            or cleaned_map.get(nick)
+            or cleaned_map.get(clean_notification_dom_nickname(nick))
+        )
+        if status:
+            it["online_status"] = status
     return items
 
 
@@ -1897,7 +2027,27 @@ def _read_profile_dom_info(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
         const nameEl = pickHeading();
         const infoText = safe((info ? info.innerText : '') || '', 1200);
         const uidMatch = infoText.match(/抖音号[：:]\\s*([A-Za-z0-9._-]+)/);
-        const ipMatch = infoText.match(/IP属地[：:]\\s*([^\\s\\n]+)/);
+        const extractIpFromText = (txt) => {
+            const m = String(txt || '').match(/IP属地[：:]\\s*([^\\n|·•]{1,32})/);
+            if (!m) return '';
+            return m[1].split(/\\s{2,}|\\s+(?:抖音号|关注|粉丝|获赞)/)[0].trim();
+        };
+        let ipLocation = extractIpFromText(infoText);
+        if (!ipLocation) {
+            const mainRoot = document.querySelector('main, [data-e2e="user-detail"], [class*="user-detail"], [class*="UserDetail"]') || document.body;
+            if (mainRoot) {
+                const ipNodes = [...mainRoot.querySelectorAll('span, div, p')].filter(el => {
+                    if (el.closest('#douyin-header, header, nav, [data-e2e="douyin-navigation"]')) return false;
+                    if (el.children.length > 1) return false;
+                    const t = (el.innerText || '').trim();
+                    return t.length > 0 && t.length <= 48 && /IP属地[：:]/.test(t);
+                });
+                for (const n of ipNodes) {
+                    const got = extractIpFromText(n.innerText || '');
+                    if (got) { ipLocation = got; break; }
+                }
+            }
+        }
         const sigEl = info
             ? info.querySelector('[data-e2e="user-signature"], [class*="signature"]')
             : null;
@@ -1921,7 +2071,7 @@ def _read_profile_dom_info(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             nickname: nameEl ? safe((nameEl.innerText || '').trim(), 60) : titleClean,
             sec_uid: secUid,
             unique_id: uidMatch ? uidMatch[1] : '',
-            ip_location: ipMatch ? ipMatch[1] : '',
+            ip_location: ipLocation,
             signature: sigEl ? safe((sigEl.innerText || '').trim(), 200) : '',
             follow_btn_text: followText,
             public_aweme_count: publicAwemeCount,
@@ -2261,6 +2411,7 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
         works = xhr_works if xhr_works else dom_works
         source_used = "xhr" if xhr_works else "dom"
+        works = backfill_profile_works_author_unique_id(works, profile, tab=tab)
         for idx, w in enumerate(works, 1):
             w["index"] = idx
 
@@ -2841,18 +2992,135 @@ def _read_notifications_dom_fallback(
 
 
 def _read_notifications_dom_online_map(cdp: cdpmod.CDPClient) -> Dict[str, str]:
-    """Best-effort, non-throwing scan of visible notification cards for DOM-only online tags ('1小时前在线' etc.)."""
+    """
+    Best-effort, non-throwing scan of leaf nodes inside the visible notifications panel for
+    async DOM-only online tags (e.g. <div class="dGX2pCQi">1小时前在线</div>, '5分钟前活跃', '刚刚在线').
+    Walks up from each matched badge to its enclosing notification card and extracts the clean sibling nickname.
+    """
     try:
         res = cdp.eval_js("""(() => {
             const out = {};
-            const nameCards = [...document.querySelectorAll('[data-e2e="user-name-card"]')];
-            for (const nc of nameCards) {
-                const nick = (nc.innerText || '').trim();
-                if (!nick) continue;
-                const card = nc.closest('li') || (nc.parentElement && nc.parentElement.parentElement) || nc.parentElement || nc;
-                const txt = (card.innerText || '').trim().replace(/\\s+/g, ' ');
-                const m = txt.match(/(?:\\d+\\s*(?:分钟|小时|天)前在线|刚刚在线|刚刚活跃|在线)/);
-                if (m && !out[nick]) out[nick] = m[0].replace(/\\s+/g, '');
+            const isVis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const findPanelRoot = () => {
+                const anchor =
+                    [...document.querySelectorAll('[data-e2e="cur-filter"]')].find(isVis)
+                    || [...document.querySelectorAll('[data-e2e="user-name-card"]')].find(isVis)
+                    || [...document.querySelectorAll('[data-e2e="notice-list"], [class*="notice-list"], [class*="NoticeList"]')].find(isVis);
+                if (!anchor) return null;
+                let best = anchor.closest('[data-e2e="notice-list"], [class*="popover"], [role="dialog"]');
+                if (best && isVis(best)) {
+                    const br = best.getBoundingClientRect();
+                    if (br.width <= 820) return best;
+                }
+                let cur = anchor.parentElement;
+                let chosen = anchor.parentElement || anchor;
+                for (let i = 0; i < 8 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+                    const r = cur.getBoundingClientRect();
+                    if (r.width >= 220 && r.width <= 760 && r.height >= 120 && r.height <= window.innerHeight) {
+                        chosen = cur;
+                    }
+                    if (r.width > 820) break;
+                    cur = cur.parentElement;
+                }
+                return chosen;
+            };
+
+            const panelRoot = findPanelRoot();
+            if (!panelRoot) return out;
+
+            const ONLINE_EXACT_RE = /^(?:刚刚在线|刚刚活跃|\\d+(?:分钟|小时|天)前(?:在线|活跃)|当前在线|在线)$/;
+            const ONLINE_STRIP_RE = /(?:刚刚在线|刚刚活跃|\\d+\\s*(?:分钟|小时|天)前(?:在线|活跃)|当前在线)/g;
+            const BADGE_ONLY_RE = /^(?:朋友|互相关注|相互关注|粉丝|作者|刚刚在线|刚刚活跃|\\d+(?:分钟|小时|天)前(?:在线|活跃)|当前在线|在线|回关|已关注|关注)$/;
+
+            const cleanNick = (raw) => {
+                if (!raw) return '';
+                const lines = String(raw).split(/[\\r\\n]+/).map(s => s.trim()).filter(Boolean);
+                for (const ln of lines) {
+                    let s = ln
+                        .replace(ONLINE_STRIP_RE, '')
+                        .replace(/(?:\\s+(?:朋友|互相关注|相互关注|粉丝|作者))+$/g, '')
+                        .trim();
+                    if (s && !BADGE_ONLY_RE.test(s)) return s.slice(0, 60);
+                }
+                return '';
+            };
+
+            const extractCleanText = (rootEl, skipEl) => {
+                const parts = [];
+                const walk = (node) => {
+                    if (!node || node === skipEl) return;
+                    if (node.nodeType === 3) {
+                        const t = (node.nodeValue || '').trim();
+                        if (t) parts.push(t);
+                        return;
+                    }
+                    if (node.nodeType === 1) {
+                        if (node.classList && node.classList.contains('dGX2pCQi')) return;
+                        for (const ch of node.childNodes) walk(ch);
+                    }
+                };
+                walk(rootEl);
+                return cleanNick(parts.join('\\n'));
+            };
+
+            const seenEls = new Set();
+            const cands = [...panelRoot.querySelectorAll('div.dGX2pCQi, div, span, p, em, i')].filter(el => {
+                if (seenEls.has(el)) return false;
+                seenEls.add(el);
+                if (!isVis(el)) return false;
+                const hasTextChild = [...el.children].some(ch => (ch.innerText || '').trim().length > 0);
+                if (hasTextChild) return false;
+                const rawT = (el.innerText || '').trim().replace(/^[\\s·•・]+|[\\s·•・]+$/g, '').replace(/\\s+/g, '');
+                if (!rawT || rawT.length > 24) return false;
+                return ONLINE_EXACT_RE.test(rawT);
+            });
+
+            for (const badge of cands) {
+                const rawT = (badge.innerText || '').trim().replace(/^[\\s·•・]+|[\\s·•・]+$/g, '').replace(/\\s+/g, '');
+                const m = rawT.match(ONLINE_EXACT_RE);
+                if (!m) continue;
+                const status = m[0];
+
+                let child = badge;
+                let cur = badge.parentElement;
+                let nick = '';
+                for (let depth = 0; depth < 7 && cur && cur !== panelRoot && cur !== document.body; depth++) {
+                    const cr = cur.getBoundingClientRect();
+                    if (cr.height > 220) break;
+
+                    const ncs = [...cur.querySelectorAll('[data-e2e="user-name-card"]')];
+                    if (ncs.length === 1) {
+                        nick = extractCleanText(ncs[0], badge);
+                        if (nick) break;
+                    } else if (ncs.length > 1) {
+                        break;
+                    }
+
+                    const userLinks = [...cur.querySelectorAll('a[href*="/user/"]')].filter(a => !a.contains(badge));
+                    if (userLinks.length >= 1) {
+                        for (const a of userLinks) {
+                            const cand = extractCleanText(a, badge);
+                            if (cand) { nick = cand; break; }
+                        }
+                        if (nick) break;
+                    }
+
+                    let prev = child.previousElementSibling;
+                    while (prev && !nick) {
+                        const cand = extractCleanText(prev, badge);
+                        if (cand) { nick = cand; break; }
+                        prev = prev.previousElementSibling;
+                    }
+                    if (nick) break;
+
+                    child = cur;
+                    cur = cur.parentElement;
+                }
+                if (nick && !out[nick]) out[nick] = status;
             }
             return out;
         })()""", timeout=3.0)
@@ -2985,7 +3253,9 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 unread_only=unread_only,
             )
             source_used = "xhr"
-            if trigger.get("panel_opened") and extracted.get("items"):
+            if (trigger.get("panel_opened") or trigger.get("found")) and extracted.get("items"):
+                # Wait briefly for async DOM online-status tags ('1小时前在线' etc.) to finish hydrating
+                cdp.pump_events(0.60)
                 online_map = _read_notifications_dom_online_map(cdp)
                 enrich_notifications_with_online_status(extracted["items"], online_map)
         else:
@@ -3985,9 +4255,20 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
 def _wrap_handler(owner: str, fn):
     def _h(args: argparse.Namespace) -> None:
-        if not getattr(args, "no_lock", False):
-            cdpmod.ensure_locked(owner=owner, lock_wait=60.0, lock_timeout=240.0)
-        res, code = fn(args)
+        try:
+            if not getattr(args, "no_lock", False):
+                cdpmod.ensure_locked(owner=owner, lock_wait=60.0, lock_timeout=240.0)
+            res, code = fn(args)
+        except Exception as e:
+            cdpmod.out_json(
+                {
+                    "ok": False,
+                    "error": "runtime_error",
+                    "detail": str(e)[:240],
+                },
+                cdpmod.EXIT_RUNTIME_ERR,
+            )
+            return
         cdpmod.out_json(res, code)
     return _h
 
@@ -4004,6 +4285,7 @@ def _follow_handler(args: argparse.Namespace) -> None:
             "clicked": False,
             "sent": False,
         }, cdpmod.EXIT_INVALID_ARG)
+        return
     if getattr(args, "send", False) and not (getattr(args, "task_id", "") or "").strip():
         cdpmod.out_json({
             "ok": False,
@@ -4012,9 +4294,22 @@ def _follow_handler(args: argparse.Namespace) -> None:
             "clicked": False,
             "sent": False,
         }, cdpmod.EXIT_INVALID_ARG)
-    if not getattr(args, "no_lock", False):
-        cdpmod.ensure_locked(owner=action_type, lock_wait=60.0, lock_timeout=180.0)
-    res, code = run_follow(args)
+        return
+    try:
+        if not getattr(args, "no_lock", False):
+            cdpmod.ensure_locked(owner=action_type, lock_wait=60.0, lock_timeout=180.0)
+        res, code = run_follow(args)
+    except Exception as e:
+        cdpmod.out_json(
+            {
+                "ok": False,
+                "action": action_type,
+                "error": "runtime_error",
+                "detail": str(e)[:240],
+            },
+            cdpmod.EXIT_RUNTIME_ERR,
+        )
+        return
     cdpmod.out_json(res, code)
 
 

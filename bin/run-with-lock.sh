@@ -180,6 +180,11 @@ else
   fi
 fi
 
+WAIT_JSON="null"
+[[ -n "${WAIT_SEC}" ]] && WAIT_JSON="${WAIT_SEC}"
+TIMEOUT_JSON="null"
+[[ -n "${TIMEOUT_SEC}" ]] && TIMEOUT_JSON="${TIMEOUT_SEC}"
+
 if [[ "${LOCK_OK}" -ne 1 ]]; then
   HOLDER="unknown"
   if [[ -r "${METAFILE}" ]]; then
@@ -188,24 +193,30 @@ if [[ "${LOCK_OK}" -ne 1 ]]; then
   fi
   NOW="$(date -Iseconds)"
   if [[ "${MODE}" == "wait" ]]; then
+    ERR_NAME="lock_wait_timeout"
     MSG="[seestars-lock] 等待锁超时 (${WAIT_SEC}s)，放弃执行 (now=${NOW}, holder=${HOLDER})"
   else
+    ERR_NAME="lock_busy"
     MSG="[seestars-lock] 上一轮任务仍在运行，跳过本次触发 (now=${NOW}, holder=${HOLDER})"
   fi
   if [[ "${BUSY_EXIT}" -eq 0 ]]; then
     echo "${MSG}"
   else
     echo "${MSG}" >&2
+    printf '{"ok":false,"error":"%s","exit_code":%s,"owner":"%s","mode":"%s","wait_sec":%s,"holder":"%s","detail":"%s"}\n' \
+      "${ERR_NAME}" \
+      "${BUSY_EXIT}" \
+      "$(json_escape "${OWNER}")" \
+      "$(json_escape "${MODE}")" \
+      "${WAIT_JSON}" \
+      "$(json_escape "${HOLDER}")" \
+      "$(json_escape "${MSG}")"
   fi
   exit "${BUSY_EXIT}"
 fi
 
 LOCK_HELD=1
 STARTED_AT="$(date -Iseconds)"
-WAIT_JSON="null"
-[[ -n "${WAIT_SEC}" ]] && WAIT_JSON="${WAIT_SEC}"
-TIMEOUT_JSON="null"
-[[ -n "${TIMEOUT_SEC}" ]] && TIMEOUT_JSON="${TIMEOUT_SEC}"
 
 META_TMP="${METAFILE}.tmp.$$"
 (
@@ -230,4 +241,14 @@ else
   RC=$?
 fi
 set -e
+if [[ -n "${TIMEOUT_SEC}" && "${RC}" -eq 124 ]]; then
+  NOW="$(date -Iseconds)"
+  MSG="[seestars-lock] 命令执行超时 (${TIMEOUT_SEC}s)，已终止 (now=${NOW}, owner=${OWNER})"
+  echo "${MSG}" >&2
+  printf '{"ok":false,"error":"command_timeout","exit_code":%s,"owner":"%s","timeout_sec":%s,"detail":"%s"}\n' \
+    "${RC}" \
+    "$(json_escape "${OWNER}")" \
+    "${TIMEOUT_JSON}" \
+    "$(json_escape "${MSG}")"
+fi
 exit "${RC}"

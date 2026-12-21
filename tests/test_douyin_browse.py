@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -1016,6 +1017,9 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertEqual(res["aweme_count"], 19)
         self.assertTrue(res["has_more"])
         self.assertGreaterEqual(collect_ticks[0], 3)
+        # Compact /aweme/post/ author lacks unique_id -> backfilled from profile.unique_id on tab="posts"
+        self.assertEqual(res["works"][0]["author_unique_id"], "delayed_u1")
+        self.assertEqual(res["works"][1]["author_unique_id"], "delayed_u1")
 
     def test_run_profile_self_likes_ignores_owner_lock_icon(self):
         prof_url = "https://www.douyin.com/user/self"
@@ -1061,6 +1065,8 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertFalse(res["tab_private"])
         self.assertEqual(res["count"], 1)
         self.assertEqual(res["works"][0]["aweme_id"], "7000000000000000061")
+        # tab="likes" MUST NOT backfill profile.unique_id onto other creators' works
+        self.assertEqual(res["works"][0]["author_unique_id"], "")
 
     def test_run_profile_favorites_tab_with_inertial_scroll(self):
         prof_url = "https://www.douyin.com/user/self"
@@ -1523,6 +1529,263 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         ns7 = parser.parse_args(["engage", "7000000000000000001", "--type", "article", "--like"])
         self.assertEqual(ns7.type, "article")
         self.assertTrue(ns7.like)
+
+    def test_profile_location_fields_and_self_ip_location_fallback(self):
+        # 1. /user/profile/self/ omits ip_location but provides province/city/district/location
+        prof_self = dbrowse.parse_profile_detail(
+            [{
+                "status_code": 0,
+                "user": {
+                    "nickname": "自测账号A",
+                    "sec_uid": "MS4wLjAB_self_loc1",
+                    "location": "北京",
+                    "province": "北京",
+                    "city": "北京",
+                    "district": "海淀",
+                },
+            }],
+            is_self=True,
+        )
+        self.assertEqual(prof_self["ip_location"], "北京·海淀")
+        self.assertEqual(prof_self["location"], "北京")
+        self.assertEqual(prof_self["province"], "北京")
+        self.assertEqual(prof_self["city"], "北京")
+        self.assertEqual(prof_self["district"], "海淀")
+
+        # 2. Duplicate province/city without district -> never "北京·北京"
+        prof_dedup = dbrowse.parse_profile_detail(
+            [{
+                "status_code": 0,
+                "user": {
+                    "nickname": "自测账号B",
+                    "sec_uid": "MS4wLjAB_self_loc2",
+                    "province": "北京",
+                    "city": "北京",
+                    "district": "",
+                    "location": "",
+                },
+            }],
+            is_self=True,
+        )
+        self.assertEqual(prof_dedup["ip_location"], "北京")
+
+        # 3. Province with "市" suffix deduplicates against city ("北京市" + "北京" + "朝阳区")
+        prof_suffix = dbrowse.parse_profile_detail(
+            [{
+                "status_code": 0,
+                "user": {
+                    "nickname": "自测账号C",
+                    "sec_uid": "MS4wLjAB_self_loc3",
+                    "province": "北京市",
+                    "city": "北京",
+                    "district": "朝阳区",
+                },
+            }],
+            is_self=True,
+        )
+        self.assertEqual(prof_suffix["ip_location"], "北京市·朝阳区")
+
+        # 4. location-only fallback ("上海·浦东")
+        prof_loc_only = dbrowse.parse_profile_detail(
+            [{
+                "status_code": 0,
+                "user": {
+                    "nickname": "自测账号D",
+                    "sec_uid": "MS4wLjAB_self_loc4",
+                    "location": "上海·浦东",
+                },
+            }],
+            is_self=True,
+        )
+        self.assertEqual(prof_loc_only["ip_location"], "上海·浦东")
+
+        # 5. Explicit XHR ip_location on /user/profile/other/ is NEVER overwritten by fallback
+        prof_other = dbrowse.parse_profile_detail(
+            [{
+                "status_code": 0,
+                "user": {
+                    "nickname": "他人账号E",
+                    "sec_uid": "MS4wLjAB_other_loc5",
+                    "ip_location": "IP属地：广东",
+                    "province": "北京",
+                    "city": "北京",
+                    "district": "海淀",
+                },
+            }],
+            is_self=False,
+        )
+        self.assertEqual(prof_other["ip_location"], "IP属地：广东")
+        self.assertEqual(prof_other["city"], "北京")
+        self.assertEqual(prof_other["district"], "海淀")
+
+        # 6. DOM ip_location fallback preserved when XHR ip_location is absent
+        prof_dom_ip = dbrowse.parse_profile_detail(
+            [{"status_code": 0, "user": {"nickname": "他人账号F", "sec_uid": "MS4wLjAB_other_loc6"}}],
+            dom_profile={"ip_location": "深圳 南山"},
+            is_self=False,
+        )
+        self.assertEqual(prof_dom_ip["ip_location"], "深圳 南山")
+
+    def test_backfill_profile_works_author_unique_id(self):
+        profile = {"sec_uid": "MS4wLjAB_owner_1", "unique_id": "owner_uid_1"}
+        works = [
+            {"aweme_id": "7000000000000000101", "author_sec_uid": "MS4wLjAB_owner_1", "author_unique_id": ""},
+            {"aweme_id": "7000000000000000102", "author_sec_uid": "", "author_unique_id": ""},
+            {"aweme_id": "7000000000000000103", "author_sec_uid": "MS4wLjAB_coauthor_2", "author_unique_id": ""},
+            {"aweme_id": "7000000000000000104", "author_sec_uid": "MS4wLjAB_owner_1", "author_unique_id": "existing_uid"},
+        ]
+        # likes/favorites tabs MUST NOT backfill
+        likes_copy = [dict(w) for w in works]
+        dbrowse.backfill_profile_works_author_unique_id(likes_copy, profile, tab="likes")
+        self.assertEqual(likes_copy[0]["author_unique_id"], "")
+        self.assertEqual(likes_copy[1]["author_unique_id"], "")
+
+        fav_copy = [dict(w) for w in works]
+        dbrowse.backfill_profile_works_author_unique_id(fav_copy, profile, tab="favorites")
+        self.assertEqual(fav_copy[0]["author_unique_id"], "")
+
+        # posts tab backfills matching/empty sec_uid, leaves co-author and existing unique_id untouched
+        posts_copy = [dict(w) for w in works]
+        dbrowse.backfill_profile_works_author_unique_id(posts_copy, profile, tab="posts")
+        self.assertEqual(posts_copy[0]["author_unique_id"], "owner_uid_1")
+        self.assertEqual(posts_copy[1]["author_unique_id"], "owner_uid_1")
+        self.assertEqual(posts_copy[2]["author_unique_id"], "")
+        self.assertEqual(posts_copy[3]["author_unique_id"], "existing_uid")
+
+    def test_notifications_online_status_hydration_and_nickname_cleanup(self):
+        # 1. Pure nickname cleaning & enrichment (strips badges/newlines without mutilating real names like '老朋友')
+        self.assertEqual(dbrowse.clean_notification_dom_nickname("示例用户A\n朋友\n1小时前在线"), "示例用户A")
+        self.assertEqual(dbrowse.clean_notification_dom_nickname("示例用户B 朋友"), "示例用户B")
+        self.assertEqual(dbrowse.clean_notification_dom_nickname("老朋友"), "老朋友")
+
+        items = [
+            {"notice_id": "n1", "online_status": "", "from_user": {"nickname": "示例用户A"}},
+            {"notice_id": "n2", "online_status": "", "from_user": {"nickname": "示例用户B"}},
+            {"notice_id": "n3", "online_status": "", "from_user": {"nickname": "老朋友"}},
+        ]
+        dbrowse.enrich_notifications_with_online_status(
+            items,
+            {
+                "示例用户A\n朋友": "1小时前在线",
+                "示例用户B 朋友": "5分钟前活跃",
+                "老朋友": "刚刚在线",
+            },
+        )
+        self.assertEqual(items[0]["online_status"], "1小时前在线")
+        self.assertEqual(items[1]["online_status"], "5分钟前活跃")
+        self.assertEqual(items[2]["online_status"], "刚刚在线")
+
+        # 2. _read_notifications_dom_online_map scans div.dGX2pCQi / active regex & returns dict safely
+        captured_exprs = []
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/user/self")
+        pump_log = []
+
+        def _rec_pump(duration=0.25):
+            pump_log.append(duration)
+
+        def _fake_eval(expr, **kw):
+            captured_exprs.append(expr)
+            if "dGX2pCQi" in expr:
+                return {"互动用户A": "1小时前在线", "互动用户B": "12分钟前活跃"}
+            return True
+
+        fake_cdp.pump_events = _rec_pump
+        fake_cdp.eval_js = _fake_eval
+
+        class _FakeNotifOnlineNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["notice"]:
+                    self.payloads["notice"].append({
+                        "status_code": 0,
+                        "total_unread": 1,
+                        "notice_list_v2": [
+                            {
+                                "nid_str": "nid_on_1",
+                                "type": 31,
+                                "create_time": 1700002000,
+                                "has_read": False,
+                                "comment": {
+                                    "from_user": {"nickname": "互动用户A", "sec_uid": "MS4wLjAB_a1"},
+                                    "comment": {"cid": "7000000000000000601", "text": "不错", "aweme_id": "7000000000000000008"},
+                                    "aweme": {"aweme_id": "7000000000000000008", "aweme_type": 0},
+                                },
+                            },
+                            {
+                                "nid_str": "nid_on_2",
+                                "type": 41,
+                                "create_time": 1700002100,
+                                "has_read": True,
+                                "digg": {
+                                    "from_user": [{"nickname": "互动用户B", "sec_uid": "MS4wLjAB_b1"}],
+                                    "aweme": {"aweme_id": "7000000000000000008", "aweme_type": 0},
+                                },
+                            },
+                        ],
+                    })
+
+        ns = argparse.Namespace(category="all", limit=20, unread_only=False, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeNotifOnlineNet), \
+             mock.patch.object(dbrowse, "_trigger_notifications_panel", return_value={"found": True, "panel_opened": True, "attempts": 1}), \
+             mock.patch.object(dbrowse.time, "sleep", return_value=None):
+            res, code = dbrowse.run_notifications(ns)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertIn(0.60, pump_log)
+        self.assertTrue(any("dGX2pCQi" in e and "前(?:在线|活跃)" in e for e in captured_exprs))
+        self.assertEqual(res["items"][0]["online_status"], "1小时前在线")
+        self.assertEqual(res["items"][1]["online_status"], "12分钟前活跃")
+
+    def test_wrap_handler_and_follow_handler_emit_json_on_unhandled_exception(self):
+        # 1. _wrap_handler catches unhandled fn() exception -> valid JSON on stdout + EXIT_RUNTIME_ERR
+        def _boom(_args):
+            raise RuntimeError("cdp websocket reset by peer")
+
+        handler = dbrowse._wrap_handler("feed", _boom)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            handler(argparse.Namespace(no_lock=True))
+        self.assertEqual(cm.exception.code, cdpmod.EXIT_RUNTIME_ERR)
+        payload = json.loads(buf.getvalue().strip())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], "runtime_error")
+        self.assertIn("cdp websocket reset by peer", payload["detail"])
+
+        # 2. _wrap_handler catches ensure_locked exception too
+        buf_lock = io.StringIO()
+        with mock.patch.object(dbrowse.cdpmod, "ensure_locked", side_effect=OSError("lock exec failed")), \
+             contextlib.redirect_stdout(buf_lock), \
+             self.assertRaises(SystemExit) as cm_lock:
+            handler(argparse.Namespace(no_lock=False))
+        self.assertEqual(cm_lock.exception.code, cdpmod.EXIT_RUNTIME_ERR)
+        payload_lock = json.loads(buf_lock.getvalue().strip())
+        self.assertFalse(payload_lock["ok"])
+        self.assertEqual(payload_lock["error"], "runtime_error")
+        self.assertIn("lock exec failed", payload_lock["detail"])
+
+        # 3. _follow_handler catches unhandled run_follow exception -> valid JSON on stdout + EXIT_RUNTIME_ERR
+        buf_f = io.StringIO()
+        f_args = argparse.Namespace(
+            target="MS4wLjABAAAA_target_01",
+            unfollow=False,
+            send=False,
+            task_id="",
+            no_lock=True,
+        )
+        with mock.patch.object(dbrowse, "run_follow", side_effect=TimeoutError("cdp eval timeout")), \
+             contextlib.redirect_stdout(buf_f), \
+             self.assertRaises(SystemExit) as cm_f:
+            dbrowse._follow_handler(f_args)
+        self.assertEqual(cm_f.exception.code, cdpmod.EXIT_RUNTIME_ERR)
+        payload_f = json.loads(buf_f.getvalue().strip())
+        self.assertFalse(payload_f["ok"])
+        self.assertEqual(payload_f["action"], "follow")
+        self.assertEqual(payload_f["error"], "runtime_error")
+        self.assertIn("cdp eval timeout", payload_f["detail"])
 
 
 if __name__ == "__main__":

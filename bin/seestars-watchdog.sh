@@ -70,7 +70,7 @@ print(f"{has_chat}|{work_url}")
     fi
 
     if [ "${HAS_CHAT}" = "0" ]; then
-      if /opt/seestars/bin/run-with-lock.sh --busy-exit --owner watchdog-chat /opt/seestars/bin/douyin-ctl.py ensure-chat >/dev/null 2>&1; then
+      if /opt/seestars/bin/run-with-lock.sh --busy-exit 75 --owner watchdog-chat /opt/seestars/bin/douyin-ctl.py ensure-chat >/dev/null 2>&1; then
         echo "${TS} INFO auto_restored_chat_tab" >> "${LOG}"
         sqlite3 "${DB}" "INSERT INTO events(level, action, detail) VALUES('INFO', 'auto_restored_chat_tab', 'watchdog restored missing /chat tab');" 2>/dev/null || true
       fi
@@ -82,10 +82,11 @@ print(f"{has_chat}|{work_url}")
         SINCE="$(cat "${UNPARK_STAMP}" 2>/dev/null || echo "${NOW_EPOCH}")"
         AGE=$(( NOW_EPOCH - SINCE ))
         if [ "${AGE}" -ge "${IDLE_PARK_SEC}" ]; then
-          /opt/seestars/bin/run-with-lock.sh --busy-exit --owner watchdog-park /opt/seestars/bin/douyin-ctl.py park-work >/dev/null 2>&1 || true
-          rm -f "${UNPARK_STAMP}"
-          echo "${TS} INFO auto_parked_idle_work_tab age=${AGE}s url=${WORK_URL}" >> "${LOG}"
-          sqlite3 "${DB}" "INSERT INTO events(level, action, detail) VALUES('INFO', 'watchdog_auto_park', 'age=${AGE}s');" 2>/dev/null || true
+          if /opt/seestars/bin/run-with-lock.sh --busy-exit 75 --owner watchdog-park /opt/seestars/bin/douyin-ctl.py park-work >/dev/null 2>&1; then
+            rm -f "${UNPARK_STAMP}"
+            echo "${TS} INFO auto_parked_idle_work_tab age=${AGE}s url=${WORK_URL}" >> "${LOG}"
+            sqlite3 "${DB}" "INSERT INTO events(level, action, detail) VALUES('INFO', 'watchdog_auto_park', 'age=${AGE}s');" 2>/dev/null || true
+          fi
         fi
       else
         echo "${NOW_EPOCH}" > "${UNPARK_STAMP}"

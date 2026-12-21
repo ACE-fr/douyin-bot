@@ -8,7 +8,7 @@
 - **双 Tab 硬隔离与 `/chat` 自愈**：
   - `chat` Tab：Chromium 启动直落 `/chat`（`config/chromium-flags.txt`），代码级拦截 `Page.navigate` 偏航，提供 `ensure-chat` / `status --ensure-chat` 水合恢复与 watchdog 缺失自愈。
   - `work` Tab：专职刷流、搜索、通知、看作品、点赞/收藏/评论/关注，任务完成后自动停播静音并停泊至 `about:blank` 释放内存与 CPU。
-- **并发防死锁互斥锁**：`run-with-lock.sh` 基于 `flock` + 祖先 PID 重入检测，支持 `--wait` / `--busy-exit` / `--timeout` / `--owner`。
+- **并发防死锁互斥锁**：`run-with-lock.sh` 基于 `flock` + 祖先 PID 重入检测，支持 `--wait` / `--busy-exit <code>` / `--timeout` / `--owner`，忙锁或等锁超时向 `stdout` 输出结构化 JSON（如 `{"ok":false,"error":"lock_busy",...}`）。
 - **5 态 SQLite 幂等账本（`douyin_actions.py`）**：`PENDING` / `SENDING` / `CONFIRMED` / `UNKNOWN_NEED_AUDIT` / `FAILED_DEFINITE`，覆盖评论、楼中楼回复、作品赞/藏、评论点赞与关注/取关，杜绝重复提交或盲目重试（全链路无 SQLite `ResourceWarning`）。
 - **精准命中、拟人交互与错误可解释性（`douyin_cdp.py`）**：
   - 语义优先锚点 + 几何过滤 + 一次性 DOM 临时标记（防虚拟列表下标漂移）+ 严格 `elementFromPoint` 遮挡校验 + 顶栏精确像素位移补偿。
@@ -35,8 +35,8 @@ douyin-bot/
 │   ├── douyin_react.py        # 作品点赞/收藏 + 评论点赞 comment-like（三信号读态防误取消 + XHR 验真）
 │   ├── video-digest.py        # 轻量视频文案/热评与抽帧摘要
 │   ├── healthcheck.py         # 纯 CDP 综合体检（<0.2s，含 chat_tab_missing 与 --ensure-chat）
-│   ├── run-with-lock.sh       # 多模式 flock 防并发封装
-│   ├── seestars-watchdog.sh   # 本地巡检 + /chat 缺失自愈 + work Tab 空闲 10 分钟自动停泊
+│   ├── run-with-lock.sh       # 多模式 flock 防并发封装（忙锁/超时输出结构化 JSON）
+│   ├── seestars-watchdog.sh   # 本地巡检 + /chat 缺失自愈（--busy-exit 75）+ work Tab 空闲 10 分钟自动停泊
 │   ├── seestars-backup.sh     # 本地脱敏归档脚本（不含 Cookie/凭据）
 │   ├── vnc-qr-helper.sh       # 按需一次性密码临时 wayvnc（仅绑 127.0.0.1:5900）
 │   └── xdg-open               # 外部协议探测拦截 shim
@@ -91,15 +91,15 @@ chmod 600 /var/lib/seestars/send.env
 | **仅演练私聊 / 发图（dry-run 绝不自动上传）** | `./bin/douyin-ctl.py reply --chat "示例群聊" --quote last_other --text "演练"`<br>`./bin/douyin-ctl.py reply --chat "示例好友" --image /tmp/demo.png` |
 | **私聊/群聊消息表情回应与撤回本人消息（默认 dry-run）** | `./bin/douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 [--send]`<br>`./bin/douyin-ctl.py chat-recall "示例好友" --target last_me [--send]`（`finally` 自动校验并收起右键浮窗） |
 | **从创作者主页发起私信（不破坏双 Tab 隔离）** | `./bin/douyin-ctl.py dm-user <sec_uid或主页URL> [--no-park]` |
-| **互动通知（区分 4 类子事件与关系标签）** | `./bin/douyin-ctl.py notifications [--category all\|like\|comment\|at\|follow] [--limit 20] [--unread-only]`<br>透出 `subtype`（`comment_work`/`reply_comment`/`like_work`/`like_comment`）、`action_label`、`relation_label` |
+| **互动通知（区分 4 类子事件与关系/在线标签）** | `./bin/douyin-ctl.py notifications [--category all\|like\|comment\|at\|follow] [--limit 20] [--unread-only]`<br>透出 `subtype`（`comment_work`/`reply_comment`/`like_work`/`like_comment`）、`action_label`、`relation_label` 与 `online_status` |
 | **搜索找人（精确匹配校验）与搜索作品** | `./bin/douyin-ctl.py search "关键词" --type user --limit 5`（含 `total_favorited`/`is_private`）<br>`./bin/douyin-ctl.py search "关键词" --limit 10`（含 `author_sec_uid`/`author_unique_id`） |
-| **主页详情与多 Tab（作品 / 喜欢 / 收藏）** | `./bin/douyin-ctl.py profile self --limit 10`（含总 `aweme_count` 与 `public_aweme_count`/`private_aweme_count`）<br>`./bin/douyin-ctl.py profile <sec_uid> --tab posts\|likes\|favorites --limit 10` |
+| **主页详情与多 Tab（作品 / 喜欢 / 收藏）** | `./bin/douyin-ctl.py profile self --limit 10`（含 `ip_location`、`aweme_count`/`public_aweme_count`/`private_aweme_count` 与 `works[].author_unique_id`）<br>`./bin/douyin-ctl.py profile <sec_uid> --tab posts\|likes\|favorites --limit 10` |
 | **关注 / 取消关注博主（幂等防误切，默认 dry-run）** | `./bin/douyin-ctl.py follow <sec_uid或URL> --task-id f1 [--unfollow] [--send]` |
 | **刷信息流（Fiber 精确整数计数 + 前后切换水合等待）** | `./bin/douyin-ctl.py feed --source recommend`<br>`./bin/douyin-ctl.py feed --next 1 --skip-live` / `--prev 1` |
 | **全量只读看作品（紧凑 JSON + 完整互动统计与发布时间）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--type auto\|note\|video\|article] [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]`<br>顶层透出 `digg_count`/`comment_count`/`collect_count`/`share_count`/`create_time`/`author_follower_count` |
 | **极速评论巡检与楼中楼子回复（紧凑 JSON、零翻图/零抽帧）** | `./bin/douyin-ctl.py comments <aweme_id或URL> --limit 20 [--with-replies] [--replies-of <cid>]`<br>明确区分 `comment_count`/`xhr_total`/`returned_top_level`/`has_more`/`reply_threads_attached`（网页端无按时间排序时返回 `sort_not_supported_on_web`） |
 | **作品评论 / 楼中楼回复（含限评预检与错误码翻译）** | `./bin/douyin-ctl.py comment <ID> "文案" --task-id t1 [--type auto\|note\|video\|article] [--reply-to <cid\|作者\|片段>] [--timeout 45] [--heartbeat 5] [--send]` |
-| **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`（自动过滤 `OPTIONS` 预检并精准识别风控空 200 响应） |
+| **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--verify-persist\|--no-verify-persist] [--timeout 35] [--heartbeat 5] [--send]`（默认开启 `--verify-persist` 重载核验防服务端静默吞赞假确认，自动过滤 `OPTIONS` 预检并精准识别风控空 200 响应） |
 | **同作品一次加载串行赞/藏/评（透出可读错误原因）** | `./bin/douyin-ctl.py engage <ID> --like --favorite --comment "文案" --task-id t1 [--type auto\|note\|video\|article] [--reuse-if-loaded] [--send]` |
 | **拟人分段惯性滚动** | `./bin/douyin-ctl.py scroll down 420 [--target CSS/@eN] [--at x,y]` |
 | **停泊 work Tab 释放资源** | `./bin/douyin-ctl.py park-work` |
@@ -112,7 +112,7 @@ chmod 600 /var/lib/seestars/send.env
 - `4`：明确失败（作品不可见、URL 漂移、节点遮挡、状态 `unclear`、接口拒发；若 `rate_limited=true` 应暂缓）
 - `5`：被安全闸或幂等账本拦截
 - `6`：`UNKNOWN_NEED_AUDIT`（严禁盲目自动重试，须先只读审计确认远端状态后再显式 `--audit-retry`）
-- `75`：`run-with-lock.sh --wait` 等待锁超时
+- `75`：`run-with-lock.sh` 忙锁（`--busy-exit 75`）或 `--wait` 等待锁超时（同时向 `stdout` 输出结构化 JSON）
 
 ---
 

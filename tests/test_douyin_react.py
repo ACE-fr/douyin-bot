@@ -1708,6 +1708,258 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
         self.assertGreaterEqual(poll_b["ticks"], 3)
         self.assertEqual(da.get_action("t-i2-b", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_FAILED_DEFINITE)
 
+    def test_p0_comment_like_request_param_capture_and_validation(self):
+        aweme_id = "7000000000000000003"
+        cid = "7000000000000000201"
+        net = dr.ReactNetworkCapture("comment_like")
+        fake_cdp = mock.MagicMock()
+        resp_body = json.dumps({"status_code": 0, "status_msg": "", "log_pb": {"impr_id": "20260101000000MOCK"}})
+        fake_cdp.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": "req_p0",
+                    "type": "XHR",
+                    "request": {
+                        "method": "POST",
+                        "url": f"https://www.douyin.com/aweme/v1/web/comment/digg?cid={cid}&aweme_id={aweme_id}&digg_type=1&channel_id=0",
+                        "postData": "",
+                    },
+                },
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "req_p0",
+                    "type": "XHR",
+                    "response": {"url": f"https://www.douyin.com/aweme/v1/web/comment/digg?cid={cid}&aweme_id={aweme_id}&digg_type=1", "status": 200},
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "req_p0"}},
+        ]
+        fake_cdp.call.return_value = {"body": resp_body, "base64Encoded": False}
+        net.collect(fake_cdp)
+
+        self.assertEqual(len(net.submit_requests), 1)
+        self.assertEqual(net.submit_requests[0]["params"]["cid"], cid)
+        self.assertEqual(net.submit_requests[0]["params"]["aweme_id"], aweme_id)
+        self.assertEqual(net.submit_requests[0]["params"]["digg_type"], "1")
+        self.assertEqual(net.submit_responses[0]["log_pb"]["impr_id"], "20260101000000MOCK")
+
+        # Also parses postData (form-encoded and JSON)
+        p_form = dr.extract_submit_request_params("https://www.douyin.com/aweme/v1/web/comment/digg", f"cid={cid}&digg_type=1&aweme_id={aweme_id}")
+        self.assertEqual(p_form["cid"], cid)
+        self.assertEqual(p_form["digg_type"], "1")
+        p_json = dr.extract_submit_request_params("https://www.douyin.com/aweme/v1/web/comment/digg", json.dumps({"cid": cid, "digg_type": 2}))
+        self.assertEqual(p_json["digg_type"], "2")
+
+        # Request validation: ok / digg_type=2 (unlike) / cid mismatch / aweme_id mismatch
+        self.assertTrue(dr.validate_comment_like_submit_request(net.submit_requests, target_cid=cid, aweme_id=aweme_id)["ok"])
+        v_unlike = dr.validate_comment_like_submit_request([{"params": {"cid": cid, "aweme_id": aweme_id, "digg_type": "2"}}], target_cid=cid, aweme_id=aweme_id)
+        self.assertFalse(v_unlike["ok"])
+        self.assertEqual(v_unlike["reason"], "comment_like_request_digg_type_unlike")
+        v_cid = dr.validate_comment_like_submit_request([{"params": {"cid": "7000000000000000999", "aweme_id": aweme_id, "digg_type": "1"}}], target_cid=cid, aweme_id=aweme_id)
+        self.assertFalse(v_cid["ok"])
+        self.assertIn("cid_mismatch", v_cid["reason"])
+
+        # classify_react_outcome refuses CONFIRMED when request_validation fails even on status_code=0
+        ok_res = dr.parse_submit_payload("comment_like", {"status_code": 0}, 200)
+        out_bad_req = dr.classify_react_outcome(
+            "comment_like", ok_res, [], {"state": "active"}, {"increased": True}, request_validation=v_unlike
+        )
+        self.assertFalse(out_bad_req["ok"])
+        self.assertEqual(out_bad_req["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(out_bad_req["exit_code"], dr.EXIT_FAILED_DEFINITE)
+        self.assertEqual(out_bad_req["error_category"], "request_param_mismatch")
+
+    def test_p0_comment_like_never_confirms_dom_flipped_without_xhr(self):
+        # comment_like MUST NEVER mark CONFIRMED on optimistic DOM flip without an XHR receipt!
+        out_cl = dr.classify_react_outcome("comment_like", None, [], {"state": "active"}, {"increased": True})
+        self.assertFalse(out_cl["ok"])
+        self.assertEqual(out_cl["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(out_cl["exit_code"], dr.EXIT_UNKNOWN_AUDIT)
+        self.assertIn("no_submit_xhr", out_cl["reason"])
+
+    def test_p0_classify_comment_like_persistence_all_three_outcomes(self):
+        # 1a. Confirmed via fresh XHR user_digged == 1
+        c_xhr = dr.classify_comment_like_persistence({"cid": "7000000000000000201", "user_digged": 1, "digg_count": 363}, None)
+        self.assertTrue(c_xhr["ok"])
+        self.assertTrue(c_xhr["persistence_verified"])
+        self.assertEqual(c_xhr["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(c_xhr["exit_code"], dr.EXIT_OK)
+
+        # 1b. Confirmed via reliable post-reload DOM active when XHR absent
+        c_dom = dr.classify_comment_like_persistence(None, {"state": "active", "reliable": True, "count": {"value": 363}})
+        self.assertTrue(c_dom["ok"])
+        self.assertTrue(c_dom["persistence_verified"])
+        self.assertEqual(c_dom["ledger_status"], da.STATUS_CONFIRMED)
+
+        # 2a. Shadow-dropped via fresh XHR user_digged == 0 -> FAILED_DEFINITE (exit 4)
+        s_xhr = dr.classify_comment_like_persistence({"cid": "7000000000000000201", "user_digged": 0, "digg_count": 362}, None)
+        self.assertFalse(s_xhr["ok"])
+        self.assertFalse(s_xhr["persistence_verified"])
+        self.assertEqual(s_xhr["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(s_xhr["exit_code"], dr.EXIT_FAILED_DEFINITE)
+        self.assertEqual(s_xhr["error_category"], "risk_shadow_drop")
+        self.assertEqual(s_xhr["reason"], "comment_like_shadow_dropped_after_status_0")
+        self.assertIn("静默丢弃", s_xhr["human_message"])
+        self.assertFalse(s_xhr["retryable"])
+
+        # 2b. Shadow-dropped via reliable post-reload DOM inactive -> FAILED_DEFINITE (exit 4)
+        s_dom = dr.classify_comment_like_persistence(None, {"state": "inactive", "reliable": True, "count": {"value": 362}})
+        self.assertFalse(s_dom["ok"])
+        self.assertFalse(s_dom["persistence_verified"])
+        self.assertEqual(s_dom["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(s_dom["exit_code"], dr.EXIT_FAILED_DEFINITE)
+        self.assertEqual(s_dom["error_category"], "risk_shadow_drop")
+
+        # 3. Inconclusive (not found after reload / unclear DOM) -> UNKNOWN_NEED_AUDIT (exit 6)
+        inc = dr.classify_comment_like_persistence(None, None, found_comment=False, reload_error="comment_item_not_found")
+        self.assertFalse(inc["ok"])
+        self.assertIsNone(inc["persistence_verified"])
+        self.assertEqual(inc["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(inc["exit_code"], dr.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(inc["reason"], "comment_like_persist_check_inconclusive")
+
+    def test_p0_run_comment_like_persistence_confirmed_shadow_drop_inconclusive_and_cli(self):
+        # Verify CLI flags (--verify-persist default True, --no-verify-persist False, mutually exclusive)
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="cmd", required=True)
+        dr.register_react_subparsers(sub)
+        p_def = parser.parse_args(["comment-like", "7000000000000000003", "--cid", "7000000000000000201"])
+        self.assertTrue(p_def.verify_persist)
+        p_no = parser.parse_args(["comment-like", "7000000000000000003", "--cid", "7000000000000000201", "--no-verify-persist"])
+        self.assertFalse(p_no.verify_persist)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["comment-like", "7000000000000000003", "--cid", "7000000000000000201", "--verify-persist", "--no-verify-persist"])
+
+        aweme_id = "7000000000000000003"
+        cid = "7000000000000000201"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+
+        def _run_case(task_id: str, reload_xhr_ud, reload_found: bool = True, verify_persist: bool = True):
+            st = {"clicked": False, "reloaded": False}
+
+            class FakeCDPPersist:
+                def __init__(self, ws_url, role="work", target_id="T_P", **kw):
+                    self.events = []
+                    self.target_id = target_id
+                def call(self, method, params=None, timeout=15.0):
+                    if method == "Page.reload":
+                        st["reloaded"] = True
+                    return {}
+                def bring_to_front(self):
+                    pass
+                def pump_events(self, duration=0.25):
+                    pass
+                def eval_js(self, expr, **kw):
+                    return url if "location.href" in expr else True
+                def human_click(self, x, y):
+                    st["clicked"] = True
+                def close(self):
+                    pass
+
+            def _collect_p(self_net, cdp, include_unfinished_submit=False):
+                if st["reloaded"]:
+                    if reload_xhr_ud is not None and not self_net.comment_lists:
+                        self_net.comment_lists.append({
+                            "status_code": 0,
+                            "comments": [{"cid": cid, "aweme_id": aweme_id, "user_digged": reload_xhr_ud, "digg_count": 363 if reload_xhr_ud == 1 else 362, "user": {"nickname": "测试用户"}, "text": "测试评论"}],
+                        })
+                elif st["clicked"] and not self_net.submit_responses:
+                    self_net.submit_requests.append({
+                        "request_id": "r_p0", "method": "POST", "url": "/aweme/v1/web/comment/digg",
+                        "params": {"cid": cid, "aweme_id": aweme_id, "digg_type": "1"},
+                    })
+                    self_net.submit_responses.append(
+                        dr.parse_submit_payload("comment_like", {"status_code": 0, "log_pb": {"impr_id": "MOCK"}}, 200, raw_body_len=40)
+                    )
+
+            def _read_cl_p(cdp, net, btn_nonce, target_cid="", aweme_id="", check_xhr=True):
+                act = st["clicked"] and not st["reloaded"]
+                dom_btn = {
+                    "active_signal": True if act else None,
+                    "inactive_signal": None if act else True,
+                    "svg_fills": ["rgb(254, 44, 85)" if act else "rgba(255, 255, 255, 0.6)"],
+                    "text": "363" if act else "362",
+                    "fiber_cid": cid,
+                    "rect": {"x": 200.0, "y": 400.0, "width": 40.0, "height": 24.0},
+                }
+                return dr.evaluate_comment_like_state(dom_btn, xhr_comment=None, check_xhr=False), dom_btn
+
+            def _find_p(cdp, net, aweme_id="", query="", budget=None, page_type=""):
+                if st["reloaded"] and not reload_found:
+                    return {"found": False, "timed_out": False, "reason": "comment_item_not_found"}
+                return {
+                    "found": True,
+                    "target_comment": {"cid": cid, "author": "测试用户", "text": "测试评论", "dom_idx": 0, "source": "dom_fiber"},
+                    "item_nonce": "titem_p0",
+                    "scroll_steps": 0,
+                    "checked_count": 1,
+                }
+
+            loc_ok = {
+                "found": True, "source": "comment-item-like-p", "scrolled": False,
+                "click_point": {"x": 212.0, "y": 412.0},
+                "occlusion": {"ok": True, "inside": True, "in_header": False, "hit_is_login_or_captcha": False},
+            }
+            with mock.patch.object(dc, "get_work_tab", return_value={"id": "T_P", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}), \
+                 mock.patch.object(dc, "CDPClient", FakeCDPPersist), \
+                 mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url}), \
+                 mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+                 mock.patch.object(dc, "detect_page_type", return_value="video"), \
+                 mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+                 mock.patch.object(dc, "scroll_and_find_comment_item", side_effect=_find_p), \
+                 mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+                 mock.patch.object(dr, "tag_comment_like_button", return_value="tbtn_p0"), \
+                 mock.patch.object(dr, "read_comment_like_state", side_effect=_read_cl_p), \
+                 mock.patch.object(dr, "prepare_comment_like_button", return_value=loc_ok), \
+                 mock.patch.object(dr.ReactNetworkCapture, "collect", _collect_p), \
+                 mock.patch.object(dr.cdpmod, "capture_visible_toast", return_value=""), \
+                 mock.patch.object(dr.cdpmod, "clear_element_tag", return_value=None), \
+                 mock.patch.object(dr.time, "sleep", return_value=None):
+                res, code = dr.run_react(
+                    "comment_like",
+                    _make_args("comment_like", target_opt=url, cid=cid, task_id=task_id, send=True, verify_persist=verify_persist),
+                    db_path=self.db_path, send_env_file=self.env_file,
+                )
+            return res, code, st
+
+        # Case 1: Reload fresh XHR user_digged=1 -> CONFIRMED (exit 0)
+        res1, code1, st1 = _run_case("t-p0-ok", reload_xhr_ud=1)
+        self.assertTrue(st1["reloaded"])
+        self.assertEqual(code1, dr.EXIT_OK)
+        self.assertTrue(res1["ok"] and res1["persistence_verified"])
+        self.assertEqual(da.get_action("t-p0-ok", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_CONFIRMED)
+
+        # Case 2: Server shadow-drop (initial status_code=0, reload fresh XHR user_digged=0) -> FAILED_DEFINITE (exit 4)!
+        res2, code2, st2 = _run_case("t-p0-drop", reload_xhr_ud=0)
+        self.assertTrue(st2["reloaded"])
+        self.assertEqual(code2, dr.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res2["ok"])
+        self.assertFalse(res2["persistence_verified"])
+        self.assertEqual(res2["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(res2["error_category"], "risk_shadow_drop")
+        self.assertEqual(res2["reason"], "comment_like_shadow_dropped_after_status_0")
+        self.assertIn("静默丢弃", res2["human_message"])
+        self.assertEqual(da.get_action("t-p0-drop", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_FAILED_DEFINITE)
+
+        # Case 3: Reload inconclusive (comment not found after reload, no XHR) -> UNKNOWN_NEED_AUDIT (exit 6)
+        res3, code3, st3 = _run_case("t-p0-inc", reload_xhr_ud=None, reload_found=False)
+        self.assertTrue(st3["reloaded"])
+        self.assertEqual(code3, dr.EXIT_UNKNOWN_AUDIT)
+        self.assertFalse(res3["ok"])
+        self.assertIsNone(res3["persistence_verified"])
+        self.assertEqual(res3["reason"], "comment_like_persist_check_inconclusive")
+        self.assertEqual(da.get_action("t-p0-inc", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+
+        # Case 4: --no-verify-persist skips reload and confirms immediately on status_code=0
+        res4, code4, st4 = _run_case("t-p0-skip", reload_xhr_ud=0, verify_persist=False)
+        self.assertFalse(st4["reloaded"])
+        self.assertEqual(code4, dr.EXIT_OK)
+        self.assertTrue(res4["ok"])
+        self.assertTrue(res4["persistence_check"]["skipped"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,7 @@ import random
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -79,6 +80,7 @@ EXIT_UNKNOWN_AUDIT = dc.EXIT_UNKNOWN_AUDIT
 HEADER_SAFE_TOP = dc.HEADER_SAFE_TOP
 BUTTON_MIN_SIZE = 16.0
 DEFAULT_REACT_TIMEOUT = 35.0
+DEFAULT_COMMENT_LIKE_TIMEOUT = 50.0
 DEFAULT_HEARTBEAT_INTERVAL = dc.DEFAULT_HEARTBEAT_INTERVAL
 
 DIGG_SUBMIT_URL_RE = re.compile(r"/aweme/v1/web/commit/item/digg/?(?:\?|$)")
@@ -866,6 +868,200 @@ def select_click_target(
     }
 
 
+def extract_submit_request_params(url: str, post_data: str = "") -> Dict[str, str]:
+    """
+    Extract safe, compact diagnostic parameters (cid, aweme_id, digg_type, item_type, level,
+    action_type) from outgoing submit XHR URL query string and/or POST body.
+    """
+    keep_keys = ("cid", "aweme_id", "digg_type", "item_type", "level", "action_type")
+    out: Dict[str, str] = {}
+    if url:
+        try:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query, keep_blank_values=False)
+            for k in keep_keys:
+                vals = q.get(k)
+                if vals:
+                    out[k] = str(vals[-1]).strip()
+        except Exception:
+            pass
+    if post_data:
+        raw_pd = str(post_data).strip()
+        if raw_pd.startswith("{"):
+            try:
+                obj = json.loads(raw_pd)
+                if isinstance(obj, dict):
+                    for k in keep_keys:
+                        if k in obj and obj[k] is not None and str(obj[k]).strip() != "":
+                            out[k] = str(obj[k]).strip()
+            except Exception:
+                pass
+        else:
+            try:
+                pq = urllib.parse.parse_qs(raw_pd, keep_blank_values=False)
+                for k in keep_keys:
+                    vals = pq.get(k)
+                    if vals:
+                        out[k] = str(vals[-1]).strip()
+            except Exception:
+                pass
+    return out
+
+
+def validate_comment_like_submit_request(
+    submit_requests: List[Dict[str, Any]],
+    target_cid: str = "",
+    aweme_id: str = "",
+) -> Dict[str, Any]:
+    """
+    Validate captured outgoing /aweme/v1/web/comment/digg request parameters when present:
+    reject explicit unlike (digg_type == '2'), unexpected digg_type, or cid/aweme_id mismatch.
+    """
+    params: Optional[Dict[str, Any]] = None
+    for req in reversed(submit_requests or []):
+        if isinstance(req, dict) and isinstance(req.get("params"), dict) and req["params"]:
+            params = req["params"]
+            break
+    if not params:
+        return {"ok": True, "checked": False, "reason": "no_request_params_captured"}
+
+    digg_type = str(params.get("digg_type") or "").strip()
+    if digg_type == "2":
+        return {
+            "ok": False,
+            "checked": True,
+            "reason": "comment_like_request_digg_type_unlike",
+            "digg_type": digg_type,
+            "params": params,
+        }
+    if digg_type and digg_type != "1":
+        return {
+            "ok": False,
+            "checked": True,
+            "reason": f"comment_like_request_unexpected_digg_type:{digg_type}",
+            "digg_type": digg_type,
+            "params": params,
+        }
+
+    req_cid = str(params.get("cid") or "").strip()
+    if target_cid and req_cid and req_cid != str(target_cid).strip():
+        return {
+            "ok": False,
+            "checked": True,
+            "reason": f"comment_like_request_cid_mismatch:{req_cid}!={target_cid}",
+            "params": params,
+        }
+
+    req_aweme = str(params.get("aweme_id") or "").strip()
+    if aweme_id and req_aweme and req_aweme != str(aweme_id).strip():
+        return {
+            "ok": False,
+            "checked": True,
+            "reason": f"comment_like_request_aweme_mismatch:{req_aweme}!={aweme_id}",
+            "params": params,
+        }
+
+    return {"ok": True, "checked": True, "reason": "ok", "params": params}
+
+
+def classify_comment_like_persistence(
+    xhr_comment: Optional[Dict[str, Any]],
+    dom_state: Optional[Dict[str, Any]],
+    found_comment: bool = True,
+    reload_error: str = "",
+) -> Dict[str, Any]:
+    """
+    Evaluate post-reload persistence verification for comment-like after an initial status_code=0 receipt:
+      - Fresh server XHR user_digged == 1 (or reliable post-reload DOM active when XHR absent) -> CONFIRMED (exit 0)
+      - Fresh server XHR user_digged == 0 (or reliable post-reload DOM inactive) -> FAILED_DEFINITE risk_shadow_drop (exit 4)
+      - Target not found / reload inconclusive -> UNKNOWN_NEED_AUDIT (exit 6)
+    """
+    xhr_ud: Optional[int] = None
+    xhr_digg_count: Any = None
+    if isinstance(xhr_comment, dict):
+        raw_ud = xhr_comment.get("user_digged")
+        if raw_ud in (1, True, "1"):
+            xhr_ud = 1
+        elif raw_ud in (0, False, "0"):
+            xhr_ud = 0
+        xhr_digg_count = xhr_comment.get("digg_count")
+
+    dom_st = str((dom_state or {}).get("state") or "unclear")
+    dom_rel = bool((dom_state or {}).get("reliable"))
+
+    if xhr_ud == 1:
+        return {
+            "ok": True,
+            "persistence_verified": True,
+            "ledger_status": da.STATUS_CONFIRMED,
+            "exit_code": EXIT_OK,
+            "reason": "comment_like_persistence_confirmed_xhr",
+            "error_category": None,
+            "human_message": "",
+            "retryable": False,
+            "source": "xhr",
+            "post_reload_user_digged": 1,
+            "post_reload_digg_count": xhr_digg_count,
+        }
+
+    if xhr_ud == 0:
+        return {
+            "ok": False,
+            "persistence_verified": False,
+            "ledger_status": da.STATUS_FAILED_DEFINITE,
+            "exit_code": EXIT_FAILED_DEFINITE,
+            "reason": "comment_like_shadow_dropped_after_status_0",
+            "error_category": "risk_shadow_drop",
+            "human_message": "抖音接口虽返回 status_code=0，但刷新回读确认点赞未落盘（疑似网页版评论点赞触发服务端静默丢弃），未记为成功",
+            "retryable": False,
+            "source": "xhr",
+            "post_reload_user_digged": 0,
+            "post_reload_digg_count": xhr_digg_count,
+        }
+
+    if found_comment and dom_rel and dom_st == "active":
+        return {
+            "ok": True,
+            "persistence_verified": True,
+            "ledger_status": da.STATUS_CONFIRMED,
+            "exit_code": EXIT_OK,
+            "reason": "comment_like_persistence_confirmed_dom",
+            "error_category": None,
+            "human_message": "",
+            "retryable": False,
+            "source": "dom",
+            "post_reload_user_digged": None,
+            "post_reload_digg_count": ((dom_state or {}).get("count") or {}).get("value"),
+        }
+
+    if found_comment and dom_rel and dom_st == "inactive":
+        return {
+            "ok": False,
+            "persistence_verified": False,
+            "ledger_status": da.STATUS_FAILED_DEFINITE,
+            "exit_code": EXIT_FAILED_DEFINITE,
+            "reason": "comment_like_shadow_dropped_after_status_0",
+            "error_category": "risk_shadow_drop",
+            "human_message": "抖音接口虽返回 status_code=0，但刷新回读确认点赞未落盘（疑似网页版评论点赞触发服务端静默丢弃），未记为成功",
+            "retryable": False,
+            "source": "dom",
+            "post_reload_user_digged": None,
+            "post_reload_digg_count": ((dom_state or {}).get("count") or {}).get("value"),
+        }
+
+    return {
+        "ok": False,
+        "persistence_verified": None,
+        "ledger_status": da.STATUS_UNKNOWN_NEED_AUDIT,
+        "exit_code": EXIT_UNKNOWN_AUDIT,
+        "reason": "comment_like_persist_check_inconclusive",
+        "error_category": "persist_check_inconclusive",
+        "human_message": "评论点赞接口返回 status_code=0，但刷新回读未能定位或确认目标评论状态，已标记待审计（未记为成功）",
+        "retryable": False,
+        "source": "none",
+        "detail": reload_error or ("comment_not_found_after_reload" if not found_comment else f"dom_state_{dom_st}"),
+    }
+
+
 def parse_submit_payload(
     action_type: str,
     payload: Any,
@@ -878,6 +1074,7 @@ def parse_submit_payload(
     Parse Douyin digg or collect response JSON following exact live frontend checks:
       - like (/aweme/v1/web/commit/item/digg/): status_code === 0 && is_digg !== undefined
       - favorite (/aweme/v1/web/aweme/collect/): status_code === 0
+      - comment_like (/aweme/v1/web/comment/digg): status_code === 0 (also records log_pb)
     """
     get_action_spec(action_type)
     extra_meta: Dict[str, Any] = {}
@@ -909,6 +1106,9 @@ def parse_submit_payload(
             pass
     status_msg = str(payload.get("status_msg") or payload.get("message") or "").strip()
     is_digg = payload.get("is_digg") if "is_digg" in payload else None
+    raw_log_pb = payload.get("log_pb")
+    if isinstance(raw_log_pb, dict):
+        extra_meta["log_pb"] = {str(k): str(v)[:80] for k, v in list(raw_log_pb.items())[:4]}
 
     effective_status_code = status_code
     if action_type == "like" and status_code == 0 and is_digg is None:
@@ -948,6 +1148,7 @@ def classify_react_outcome(
     post_login_expired: bool = False,
     post_drifted: bool = False,
     toast_text: str = "",
+    request_validation: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Combine submit XHR receipt + DOM state flip + count comparison + post-click safety/drift
@@ -1015,6 +1216,29 @@ def classify_react_outcome(
 
     # 2. XHR confirmed (status_code == 0, valid receipt)
     if xhr_confirmed:
+        # Refuse CONFIRMED if outgoing /comment/digg request params explicitly mismatched (e.g. unlike digg_type=2 or wrong cid)
+        if (
+            action_type == "comment_like"
+            and isinstance(request_validation, dict)
+            and request_validation.get("ok") is False
+        ):
+            return {
+                "ok": False,
+                "ledger_status": da.STATUS_FAILED_DEFINITE,
+                "exit_code": EXIT_FAILED_DEFINITE,
+                "xhr_confirmed": False,
+                "dom_flipped": dom_flipped,
+                "dual_verified": False,
+                "count_increased": count_increased,
+                "rate_limited": False,
+                "pause_for_human": False,
+                "reason": str(request_validation.get("reason") or "comment_like_request_param_mismatch"),
+                "error_code": None,
+                "error_category": "request_param_mismatch",
+                "human_message": "评论点赞请求参数校验异常（疑似取消赞或目标评论不匹配），拒绝记为成功",
+                "retryable": False,
+                "toast_text": toast_text or "",
+            }
         pause = bool(post_captcha or post_login_expired)
         dual = bool(dom_flipped)
         reason = "dual_verified_xhr_and_dom" if dual else "xhr_confirmed_dom_unflipped"
@@ -1124,8 +1348,9 @@ def classify_react_outcome(
             "toast_text": (tr.get("toast_text") if tr else "") or (toast_text or ""),
         }
 
-    # 4. DOM reliably flipped without XHR capture (ONLY if no HTTP error and no network failure!)
-    if dom_flipped and submit_res is None and not submit_failures:
+    # 4. DOM reliably flipped without XHR capture (ONLY if no HTTP error and no network failure!
+    # NEVER confirm comment_like on optimistic DOM alone without an XHR receipt!)
+    if dom_flipped and submit_res is None and not submit_failures and action_type != "comment_like":
         return {
             "ok": True,
             "ledger_status": da.STATUS_CONFIRMED,
@@ -1214,6 +1439,16 @@ class ReactNetworkCapture:
             self.finished.discard(rid)
             self.fetched.discard(rid)
 
+    def reset_for_reload(self) -> None:
+        """Reset page/comment XHR caches before a persistence reload while preserving original submit diagnostics."""
+        self.details.clear()
+        self.comment_lists.clear()
+        self.reply_lists.clear()
+        self.pending.clear()
+        self.finished.clear()
+        self.fetched.clear()
+        self.ignored_rids.clear()
+
     def pick_best_submit_response(self) -> Optional[Dict[str, Any]]:
         """
         Choose the most authoritative submit response: prefer the latest parsed JSON receipt
@@ -1242,12 +1477,14 @@ class ReactNetworkCapture:
                     if method == "OPTIONS" or req_type.lower() == "preflight":
                         self.ignored_rids.add(rid)
                         continue
+                    req_params = extract_submit_request_params(url, str(req.get("postData") or ""))
                     self.submit_requests.append({
                         "request_id": rid,
                         "method": method,
                         "url": url.split("?")[0],
+                        "params": req_params,
                     })
-                    self.pending[rid] = {"kind": "submit", "url": url, "status": 0, "method": method}
+                    self.pending[rid] = {"kind": "submit", "url": url, "status": 0, "method": method, "params": req_params}
             elif m == "Network.responseReceived":
                 rid = params.get("requestId")
                 resp = params.get("response") or {}
@@ -1889,6 +2126,147 @@ def prepare_comment_like_button(
     }
 
 
+def verify_comment_like_persistence(
+    cdp: dc.CDPClient,
+    net: ReactNetworkCapture,
+    aweme_id: str,
+    target_cid: str,
+    query: str,
+    page_type: str = "video",
+    budget: Optional[dc.ActionBudget] = None,
+    settle_sec: float = 1.2,
+) -> Dict[str, Any]:
+    """
+    Post-reload server persistence check for comment-like:
+    Waits briefly, reloads the work page, re-opens comments, captures fresh /aweme/v1/web/comment/list/
+    XHR and/or post-reload DOM state for target_cid, and classifies via classify_comment_like_persistence().
+    """
+    if budget is not None:
+        budget.beat("comment_like_verify_persist", f"cid={target_cid or query}")
+        if budget.expired():
+            return classify_comment_like_persistence(None, None, found_comment=False, reload_error="budget_expired_before_persist_check")
+
+    if settle_sec > 0:
+        time.sleep(settle_sec)
+
+    reload_item_nonce: Optional[str] = None
+    reload_btn_nonce: Optional[str] = None
+    try:
+        net.reset_for_reload()
+        cdp.events.clear()
+        cdp.call("Page.reload", {"ignoreCache": True}, timeout=20.0)
+
+        hydrate_wait = 12.0
+        if budget is not None:
+            rem = budget.remaining()
+            hydrate_wait = min(hydrate_wait, max(1.0, rem - 1.0))
+        hydrate_dl = time.time() + hydrate_wait
+        while time.time() < hydrate_dl and (budget is None or not budget.expired()):
+            if budget is not None:
+                budget.beat("comment_like_verify_hydrate", f"aweme={aweme_id}")
+            cdp.pump_events(0.25)
+            net.drain(cdp)
+            try:
+                ready = cdp.eval_js("""(() => {
+                    const p = location.pathname || '';
+                    const isNotePath = p.startsWith('/note/') || p.startsWith('/slides/');
+                    const noteDetail = document.querySelector('[data-e2e="note-detail"]');
+                    if (isNotePath || noteDetail) {
+                        if (!noteDetail) return false;
+                        const pc = document.querySelector('[data-e2e="player-container"]');
+                        const hasCtrl = Boolean(pc && (pc.querySelector('xg-icon.xgplayer-play') || [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100)));
+                        const hasVisList = [...document.querySelectorAll('[data-e2e="comment-list"]')].some(el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 50 && r.height > 30;
+                        });
+                        return hasCtrl || hasVisList;
+                    }
+                    const vi = document.querySelector('[data-e2e="detail-video-info"]');
+                    const hasList = Boolean(document.querySelector('[data-e2e="comment-list"]'));
+                    return Boolean((vi && vi.getBoundingClientRect().height > 0) || hasList);
+                })()""")
+            except RuntimeError as exc:
+                if dc._is_transient_nav_error(exc):
+                    time.sleep(0.30)
+                    continue
+                raise
+            if ready:
+                break
+
+        time.sleep(0.4)
+        net.collect(cdp)
+
+        reload_safety: Dict[str, Any] = {}
+        for _att in range(3):
+            try:
+                reload_safety = dc.check_safety(cdp)
+                break
+            except RuntimeError as exc:
+                if dc._is_transient_nav_error(exc) and _att < 2:
+                    time.sleep(0.4)
+                    cdp.pump_events(0.25)
+                    net.collect(cdp)
+                    continue
+                raise
+        if reload_safety.get("captcha_detected") or reload_safety.get("login_expired") or reload_safety.get("unavailable"):
+            err_tag = (
+                "reload_captcha" if reload_safety.get("captcha_detected")
+                else ("reload_login_expired" if reload_safety.get("login_expired") else "reload_unavailable")
+            )
+            return classify_comment_like_persistence(None, None, found_comment=False, reload_error=err_tag)
+
+        dc.read_and_stop_playback(cdp)
+        reload_page_type = dc.detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id)) or page_type
+        dc.expand_comment_section(cdp, net, reload_page_type, budget=budget)
+        net.collect(cdp)
+
+        xhr_comment = net.get_comment_by_cid(target_cid, aweme_id=aweme_id) if target_cid else None
+        if isinstance(xhr_comment, dict) and xhr_comment.get("user_digged") in (0, 1, True, False, "0", "1"):
+            return classify_comment_like_persistence(xhr_comment, None, found_comment=True)
+
+        find_res = dc.scroll_and_find_comment_item(
+            cdp,
+            net,
+            aweme_id=aweme_id,
+            query=target_cid or query,
+            budget=budget,
+            page_type=reload_page_type,
+        )
+        net.collect(cdp)
+        if not target_cid and isinstance(find_res.get("target_comment"), dict):
+            target_cid = str(find_res["target_comment"].get("cid") or "").strip()
+        xhr_comment = net.get_comment_by_cid(target_cid, aweme_id=aweme_id) if target_cid else None
+        if not find_res.get("found"):
+            return classify_comment_like_persistence(
+                xhr_comment,
+                None,
+                found_comment=bool(xhr_comment),
+                reload_error=str(find_res.get("reason") or "comment_not_found_after_reload"),
+            )
+
+        reload_item_nonce = find_res.get("item_nonce")
+        reload_btn_nonce = tag_comment_like_button(cdp, reload_item_nonce or "")
+        dom_state: Optional[Dict[str, Any]] = None
+        if reload_btn_nonce:
+            dom_state, _ = read_comment_like_state(
+                cdp, net, reload_btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=True
+            )
+            if xhr_comment is None and target_cid:
+                xhr_comment = net.get_comment_by_cid(target_cid, aweme_id=aweme_id)
+        return classify_comment_like_persistence(xhr_comment, dom_state, found_comment=True)
+    except Exception as exc:
+        return classify_comment_like_persistence(
+            None,
+            None,
+            found_comment=False,
+            reload_error=f"persist_reload_exception:{repr(exc)[:140]}",
+        )
+    finally:
+        for _n in (reload_btn_nonce, reload_item_nonce):
+            if _n:
+                cdpmod.clear_element_tag(cdp, _n)
+
+
 def run_comment_like(
     args: argparse.Namespace,
     db_path: Path = STATE_DB,
@@ -2035,7 +2413,7 @@ def run_comment_like(
     cdp = dc.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = ReactNetworkCapture(action_type)
     budget = dc.ActionBudget(
-        timeout_s=float(getattr(args, "timeout", DEFAULT_REACT_TIMEOUT)),
+        timeout_s=float(getattr(args, "timeout", DEFAULT_COMMENT_LIKE_TIMEOUT)),
         heartbeat_s=float(getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)),
     )
     park_info: Dict[str, Any] = {"parked": False, "skipped": bool(args.no_park)}
@@ -2723,6 +3101,11 @@ def run_comment_like(
         post_url = post_safety["url"] or str(cdp.eval_js("location.href") or "")
         post_drifted = (dc.extract_aweme_id(post_url) != aweme_id)
 
+        req_validation = validate_comment_like_submit_request(
+            net.submit_requests,
+            target_cid=target_cid,
+            aweme_id=aweme_id,
+        )
         outcome = classify_react_outcome(
             action_type=action_type,
             submit_res=submit_res,
@@ -2733,7 +3116,47 @@ def run_comment_like(
             post_login_expired=bool(post_safety.get("login_expired")),
             post_drifted=post_drifted,
             toast_text=toast_text,
+            request_validation=req_validation,
         )
+
+        # Post-reload persistence verification (default ON for real --send comment-like)
+        verify_persist_enabled = bool(getattr(args, "verify_persist", True))
+        persistence_check: Optional[Dict[str, Any]] = None
+        persistence_verified: Optional[bool] = None
+        if outcome["ok"] and outcome["ledger_status"] == da.STATUS_CONFIRMED:
+            if verify_persist_enabled:
+                # Clear pre-reload element tags cleanly before page reload
+                for _nonce in (btn_nonce, item_nonce):
+                    if _nonce:
+                        cdpmod.clear_element_tag(cdp, _nonce)
+                btn_nonce = None
+                item_nonce = None
+                persistence_check = verify_comment_like_persistence(
+                    cdp,
+                    net,
+                    aweme_id=aweme_id,
+                    target_cid=target_cid,
+                    query=query,
+                    page_type=page_type,
+                    budget=budget,
+                )
+                persistence_verified = persistence_check.get("persistence_verified")
+                if persistence_verified is True:
+                    outcome["reason"] = f"{outcome['reason']}+{persistence_check['reason']}"
+                else:
+                    outcome = {
+                        **outcome,
+                        "ok": False,
+                        "ledger_status": persistence_check["ledger_status"],
+                        "exit_code": persistence_check["exit_code"],
+                        "dual_verified": False,
+                        "reason": persistence_check["reason"],
+                        "error_category": persistence_check.get("error_category"),
+                        "human_message": persistence_check.get("human_message", ""),
+                        "retryable": bool(persistence_check.get("retryable", False)),
+                    }
+            else:
+                persistence_check = {"skipped": True, "reason": "disabled_by_--no-verify-persist"}
 
         da.mark(
             task_id,
@@ -2784,6 +3207,9 @@ def run_comment_like(
             "xhr_confirmed": outcome["xhr_confirmed"],
             "dom_flipped": outcome["dom_flipped"],
             "dual_verified": outcome["dual_verified"],
+            "persistence_verified": persistence_verified,
+            "persistence_check": persistence_check,
+            "request_validation": req_validation,
             "rate_limited": bool(outcome.get("rate_limited", False)),
             "count_change": count_cmp,
             "reason": outcome["reason"],
@@ -2985,7 +3411,7 @@ def run_react(
     cdp = dc.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = ReactNetworkCapture(action_type)
     budget = dc.ActionBudget(
-        timeout_s=float(getattr(args, "timeout", DEFAULT_REACT_TIMEOUT)),
+        timeout_s=float(getattr(args, "timeout", DEFAULT_COMMENT_LIKE_TIMEOUT)),
         heartbeat_s=float(getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)),
     )
     park_info: Dict[str, Any] = {"parked": False, "skipped": bool(args.no_park)}
@@ -3742,6 +4168,20 @@ def add_react_arguments(parser: argparse.ArgumentParser, action_type: str) -> No
     if action_type == "comment_like":
         parser.add_argument("--cid", default="", help="目标评论 cid（15-22 位数字，与 --match 二选一）")
         parser.add_argument("--match", default="", help="按 '作者:片段'、作者昵称或评论文本片段匹配目标评论（与 --cid 二选一）")
+        persist_group = parser.add_mutually_exclusive_group()
+        persist_group.add_argument(
+            "--verify-persist",
+            dest="verify_persist",
+            action="store_true",
+            default=True,
+            help="真执行返回 status_code=0 后刷新回读评论列表确认落盘（默认开启，防静默风控丢弃误报成功）",
+        )
+        persist_group.add_argument(
+            "--no-verify-persist",
+            dest="verify_persist",
+            action="store_false",
+            help="跳过点赞后刷新回读落盘校验（不推荐，仅用于排查）",
+        )
     parser.add_argument("--task-id", default="", help=f"幂等账本 task_id（action_type={action_type}；--send 时必填，dry-run 仅只读预检）")
     parser.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto", help="作品页类型提示（默认 auto）")
 
@@ -3763,7 +4203,8 @@ def add_react_arguments(parser: argparse.ArgumentParser, action_type: str) -> No
     )
     parser.add_argument("--no-park", action="store_true", default=False, help="结束后不停泊 work Tab（批量连跑时使用）")
     parser.add_argument("--reuse-if-loaded", action="store_true", default=False, help="若 work Tab 已在目标作品页上则跳过重新导航")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_REACT_TIMEOUT, help=f"总超时秒数（默认 {int(DEFAULT_REACT_TIMEOUT)}，0=不限）")
+    default_to = DEFAULT_COMMENT_LIKE_TIMEOUT if action_type == "comment_like" else DEFAULT_REACT_TIMEOUT
+    parser.add_argument("--timeout", type=float, default=default_to, help=f"总超时秒数（默认 {int(default_to)}，0=不限）")
     parser.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_INTERVAL, help=f"stderr 心跳间隔秒数（默认 {int(DEFAULT_HEARTBEAT_INTERVAL)}，0=关闭）")
     parser.add_argument("--lock-wait", type=float, default=60.0, help="自动套锁等待秒数（默认 60）")
     parser.add_argument("--lock-timeout", type=float, default=180.0, help="自动套锁超时秒数（默认 180）")

@@ -3,6 +3,11 @@
 import contextlib
 import gc
 import io
+import json
+import os
+import re
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -449,6 +454,114 @@ class TestDouyinActionsCleanClose(unittest.TestCase):
                 gc.collect()
             self.assertTrue(res["ok"])
             self.assertEqual(res["remaining_test_rows"], 0)
+
+
+class TestWatchdogAndLockWrapper(unittest.TestCase):
+    BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
+
+    def _write_stub(self, stub_dir: Path, name: str, body: str) -> None:
+        p = stub_dir / name
+        p.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+    def test_watchdog_passes_numeric_busy_exit_75(self):
+        script = (self.BIN_DIR / "seestars-watchdog.sh").read_text(encoding="utf-8")
+        self.assertIn("--busy-exit 75 --owner watchdog-chat", script)
+        self.assertIn("--busy-exit 75 --owner watchdog-park", script)
+        # Ensure no bare `--busy-exit --<flag>` invocation remains anywhere
+        self.assertIsNone(re.search(r"--busy-exit\s+--", script))
+
+    def test_run_with_lock_wait_timeout_emits_json_stdout_and_exits_75(self):
+        lock_script = self.BIN_DIR / "run-with-lock.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            lockfile = tmp / "patrol.lock"
+            metafile = tmp / "patrol.lock.meta"
+            metafile.write_text('{"pid":99999,"owner":"patrol-10m"}\n', encoding="utf-8")
+            stub_dir = tmp / "stubs"
+            stub_dir.mkdir()
+            self._write_stub(stub_dir, "flock", "exit 1")
+
+            env = os.environ.copy()
+            env["SEESTARS_LOCKFILE"] = str(lockfile)
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+            proc = subprocess.run(
+                ["bash", str(lock_script), "--wait", "2", "--owner", "feed-test", "--", "true"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 75)
+            self.assertIn("[seestars-lock]", proc.stderr)
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            payload = json.loads(lines[0])
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"], "lock_wait_timeout")
+            self.assertEqual(payload["exit_code"], 75)
+            self.assertEqual(payload["owner"], "feed-test")
+            self.assertEqual(payload["wait_sec"], 2)
+            self.assertIn("patrol-10m", payload["holder"])
+
+    def test_run_with_lock_nonblock_busy_exit_75_emits_json_stdout(self):
+        lock_script = self.BIN_DIR / "run-with-lock.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            lockfile = tmp / "patrol.lock"
+            stub_dir = tmp / "stubs"
+            stub_dir.mkdir()
+            self._write_stub(stub_dir, "flock", "exit 1")
+
+            env = os.environ.copy()
+            env["SEESTARS_LOCKFILE"] = str(lockfile)
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+            proc = subprocess.run(
+                ["bash", str(lock_script), "--busy-exit", "75", "--owner", "watchdog-chat", "--", "true"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 75)
+            self.assertIn("[seestars-lock]", proc.stderr)
+            payload = json.loads(proc.stdout.strip())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"], "lock_busy")
+            self.assertEqual(payload["exit_code"], 75)
+            self.assertEqual(payload["owner"], "watchdog-chat")
+
+    def test_run_with_lock_command_timeout_124_emits_json_stdout(self):
+        lock_script = self.BIN_DIR / "run-with-lock.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            lockfile = tmp / "patrol.lock"
+            stub_dir = tmp / "stubs"
+            stub_dir.mkdir()
+            self._write_stub(stub_dir, "flock", "exit 0")
+            self._write_stub(stub_dir, "timeout", "exit 124")
+
+            env = os.environ.copy()
+            env["SEESTARS_LOCKFILE"] = str(lockfile)
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+            proc = subprocess.run(
+                ["bash", str(lock_script), "--wait", "5", "--timeout", "10", "--owner", "feed-hung", "--", "true"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 124)
+            self.assertIn("[seestars-lock]", proc.stderr)
+            payload = json.loads(proc.stdout.strip())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"], "command_timeout")
+            self.assertEqual(payload["exit_code"], 124)
+            self.assertEqual(payload["owner"], "feed-hung")
+            self.assertEqual(payload["timeout_sec"], 10)
 
 
 if __name__ == "__main__":
