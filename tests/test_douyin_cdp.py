@@ -804,10 +804,149 @@ class TestPhase1FoundationConsolidation(unittest.TestCase):
                 # Tiny sleep / distinct mtime bump so ordering is deterministic
                 os.utime(shots[-1], (1700000000 + idx, 1700000000 + idx))
 
-            self.assertEqual(fake.qualities, [55] * 5)
+            self.assertEqual(fake.qualities, [45] * 5)
             remaining = sorted(out_dir.glob("diag_*.jpg"))
             self.assertEqual(len(remaining), 3)
             self.assertTrue(keep_other.exists())
+
+    def test_capture_jpeg_quality_clamp_allows_low_diag_quality(self):
+        import base64
+
+        c_stub = cdpmod.CDPClient.__new__(cdpmod.CDPClient)
+        c_stub.role = "work"
+        seen_params = []
+
+        def fake_call(method, params=None, timeout=15.0):
+            if method == "Page.captureScreenshot":
+                seen_params.append(dict(params or {}))
+                return {"data": base64.b64encode(b"\xff\xd8\xff\xe0OK").decode("ascii")}
+            return {}
+
+        c_stub.call = fake_call
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "q.jpg"
+            c_stub.capture_jpeg(p)
+            c_stub.capture_jpeg(p, quality=30)
+            c_stub.capture_jpeg(p, quality=20)
+            c_stub.capture_jpeg(p, quality=5)
+            c_stub.capture_jpeg(p, quality=120)
+        self.assertEqual([x["quality"] for x in seen_params], [75, 30, 20, 15, 95])
+
+    def test_capture_failure_diag_adaptive_quality_and_clip_downgrade(self):
+        import base64
+
+        # 1. Real CDPClient.capture_jpeg path: q=45 (86KB) -> q=30 (71KB) -> q=20 (48KB <= 65KB)
+        c_stub = cdpmod.CDPClient.__new__(cdpmod.CDPClient)
+        c_stub.role = "work"
+        attempts = []
+
+        def fake_call_quality(method, params=None, timeout=15.0):
+            if method == "Page.captureScreenshot":
+                q = (params or {}).get("quality")
+                attempts.append((q, (params or {}).get("clip")))
+                sizes = {45: 86272, 30: 71000, 20: 48000}
+                payload = b"\xff\xd8\xff\xe0" + b"A" * (sizes[q] - 4)
+                return {"data": base64.b64encode(payload).decode("ascii")}
+            return {}
+
+        c_stub.call = fake_call_quality
+        with tempfile.TemporaryDirectory() as td:
+            res = cdpmod.capture_failure_diag(c_stub, "live_video", out_dir=td, max_bytes=65000)
+            self.assertEqual(attempts, [(45, None), (30, None), (20, None)])
+            self.assertEqual(res["diag_bytes"], 48000)
+            self.assertLessEqual(res["diag_bytes"], 65000)
+            shot_p = Path(res["diag_screenshot"])
+            self.assertTrue(shot_p.exists())
+            self.assertEqual(shot_p.stat().st_size, 48000)
+
+        # 2. High-entropy frame still >65KB at q=20 triggers viewport clip scale=0.75 downgrade
+        c_clip = cdpmod.CDPClient.__new__(cdpmod.CDPClient)
+        c_clip.role = "work"
+        clip_attempts = []
+
+        def fake_call_clip(method, params=None, timeout=15.0):
+            if method == "Page.getLayoutMetrics":
+                return {"cssLayoutViewport": {"pageX": 0, "pageY": 120, "clientWidth": 1280, "clientHeight": 720}}
+            if method == "Page.captureScreenshot":
+                q = (params or {}).get("quality")
+                clip = (params or {}).get("clip")
+                clip_attempts.append((q, clip))
+                size = 39000 if (clip and clip.get("scale") == 0.75) else 72000
+                payload = b"\xff\xd8\xff\xe0" + b"B" * (size - 4)
+                return {"data": base64.b64encode(payload).decode("ascii")}
+            return {}
+
+        c_clip.call = fake_call_clip
+        with tempfile.TemporaryDirectory() as td:
+            res2 = cdpmod.capture_failure_diag(c_clip, "dense_frame", out_dir=td, max_bytes=65000)
+            self.assertEqual(len(clip_attempts), 4)
+            self.assertEqual([a[0] for a in clip_attempts], [45, 30, 20, 20])
+            self.assertIsNone(clip_attempts[2][1])
+            self.assertEqual(
+                clip_attempts[3][1],
+                {"x": 0.0, "y": 120.0, "width": 1280.0, "height": 720.0, "scale": 0.75},
+            )
+            self.assertEqual(res2["diag_bytes"], 39000)
+            self.assertLessEqual(res2["diag_bytes"], 65000)
+            self.assertEqual(Path(res2["diag_screenshot"]).stat().st_size, 39000)
+
+        # 3. CallOnlyCDP adaptive downgrade writes compact JPEG <= max_bytes
+        class AdaptiveCallOnlyCDP:
+            def __init__(self):
+                self.seen = []
+
+            def call(self, method, params=None, timeout=15.0):
+                if method == "Page.captureScreenshot":
+                    q = (params or {}).get("quality")
+                    self.seen.append(q)
+                    size = 82000 if q >= 45 else 44000
+                    return {"data": base64.b64encode(b"C" * size).decode("ascii")}
+                return {}
+
+        with tempfile.TemporaryDirectory() as td:
+            c_only = AdaptiveCallOnlyCDP()
+            res3 = cdpmod.capture_failure_diag(c_only, "call_only", out_dir=td, max_bytes=65000)
+            self.assertEqual(c_only.seen, [45, 30])
+            self.assertEqual(res3["diag_bytes"], 44000)
+            self.assertEqual(Path(res3["diag_screenshot"]).stat().st_size, 44000)
+
+        # 4. Simple mock whose capture_jpeg(out_path, quality=75) does NOT accept clip kwarg stays mock-safe
+        class NoClipKwargCDP:
+            def __init__(self):
+                self.qualities = []
+
+            def eval_js(self, expr, timeout=2.0):
+                return {"x": 0, "y": 0, "width": 1280, "height": 720}
+
+            def capture_jpeg(self, out_path, quality=75):
+                self.qualities.append(quality)
+                size = 51000 if quality <= 15 else 75000
+                p = Path(out_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"D" * size)
+                return {"path": str(p), "bytes": size}
+
+        with tempfile.TemporaryDirectory() as td:
+            c_noclip = NoClipKwargCDP()
+            res4 = cdpmod.capture_failure_diag(c_noclip, "no_clip_mock", out_dir=td, max_bytes=65000)
+            self.assertEqual(c_noclip.qualities, [45, 30, 20, 15])
+            self.assertEqual(res4["diag_bytes"], 51000)
+            self.assertLessEqual(res4["diag_bytes"], 65000)
+
+        # 5. Retry exception keeps the earlier valid capture instead of throwing or dropping diag
+        class FlakyRetryCDP:
+            def capture_jpeg(self, out_path, quality=75):
+                if quality == 45:
+                    p = Path(out_path)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"E" * 70000)
+                    return {"path": str(p), "bytes": 70000}
+                raise RuntimeError("transient cdp drop")
+
+        with tempfile.TemporaryDirectory() as td:
+            res5 = cdpmod.capture_failure_diag(FlakyRetryCDP(), "flaky_retry", out_dir=td, max_bytes=65000)
+            self.assertEqual(res5["diag_bytes"], 70000)
+            self.assertTrue(Path(res5["diag_screenshot"]).exists())
 
 
 class TestPhase2WriteSafetyGuards(unittest.TestCase):

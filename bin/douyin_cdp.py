@@ -1199,17 +1199,75 @@ def log_info_event(action: str, detail: str, db_path: Optional[Union[Path, str]]
 # Phase 1: Zero-Overhead Failure Diagnostic Screenshot Hook
 # ---------------------------------------------------------------------------
 
+def _probe_viewport_rect(cdp: Any) -> Optional[Dict[str, float]]:
+    """Best-effort, non-throwing viewport rect probe for scaled diagnostic captures."""
+    def _valid_rect(x: Any, y: Any, w: Any, h: Any) -> Optional[Dict[str, float]]:
+        for v in (w, h):
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+                return None
+        wf, hf = float(w), float(h)
+        if wf < 100.0 or hf < 100.0 or wf > 8192.0 or hf > 8192.0:
+            return None
+        xf = float(x) if (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0) else 0.0
+        yf = float(y) if (isinstance(y, (int, float)) and not isinstance(y, bool) and math.isfinite(y) and y >= 0) else 0.0
+        return {"x": xf, "y": yf, "width": wf, "height": hf}
+
+    call_fn = getattr(cdp, "call", None)
+    if callable(call_fn):
+        try:
+            metrics = call_fn("Page.getLayoutMetrics", {}, timeout=3.0)
+            if isinstance(metrics, dict):
+                for key in ("cssLayoutViewport", "cssVisualViewport", "layoutViewport", "visualViewport"):
+                    vp = metrics.get(key)
+                    if isinstance(vp, dict):
+                        rect = _valid_rect(
+                            vp.get("pageX", 0.0),
+                            vp.get("pageY", 0.0),
+                            vp.get("clientWidth"),
+                            vp.get("clientHeight"),
+                        )
+                        if rect is not None:
+                            return rect
+        except Exception:
+            pass
+
+    eval_fn = getattr(cdp, "eval_js", None)
+    if callable(eval_fn):
+        try:
+            vp = eval_fn(
+                "(() => ({x: window.scrollX || 0, y: window.scrollY || 0, "
+                "width: window.innerWidth || 0, height: window.innerHeight || 0}))()",
+                timeout=2.0,
+            )
+            if isinstance(vp, dict):
+                rect = _valid_rect(
+                    vp.get("x", 0.0),
+                    vp.get("y", 0.0),
+                    vp.get("width") if "width" in vp else vp.get("w"),
+                    vp.get("height") if "height" in vp else vp.get("h"),
+                )
+                if rect is not None:
+                    return rect
+        except Exception:
+            pass
+
+    return None
+
+
 def capture_failure_diag(
     cdp: Any,
     tag: str,
     out_dir: Optional[Union[Path, str]] = None,
     hint: Optional[Dict[str, Any]] = None,
     keep_latest: int = 3,
+    max_bytes: int = 65000,
 ) -> Dict[str, Any]:
     """
     Non-throwing diagnostic screenshot helper for DOM-locator / occlusion / unclear-state failures.
-    Captures a small JPEG (quality=55) to <SEESTARS_TMP_DIR>/diag_<tag>_<ts>.jpg, prunes older
-    diag_*.jpg beyond keep_latest, and returns {"diag_screenshot", "diag_bytes", "diag_hint"}.
+    Captures a compact JPEG starting at quality=45 to <SEESTARS_TMP_DIR>/diag_<tag>_<ts>.jpg,
+    adaptively downgrading quality (45 -> 30 -> 20, plus viewport-scaled clip if dims known, or 15)
+    when output exceeds max_bytes (default 65KB), prunes older diag_*.jpg beyond keep_latest,
+    and returns {"diag_screenshot", "diag_bytes", "diag_hint"}.
     Returns {} safely if cdp is None or mock lacks real screenshot support.
     """
     if cdp is None:
@@ -1221,12 +1279,38 @@ def capture_failure_diag(
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + f"_{int((now % 1.0) * 1000):03d}"
         out_path = base_dir / f"diag_{safe_tag}_{ts}.jpg"
 
-        shot_path = ""
-        shot_bytes = 0
+        try:
+            byte_limit = int(max_bytes) if max_bytes is not None else 0
+        except (ValueError, TypeError):
+            byte_limit = 65000
 
         capture_fn = getattr(cdp, "capture_jpeg", None)
-        if callable(capture_fn):
-            res = capture_fn(out_path, quality=55)
+        if not callable(capture_fn):
+            capture_fn = None
+        call_fn = getattr(cdp, "call", None)
+        if not callable(call_fn):
+            call_fn = None
+
+        if capture_fn is None and call_fn is None:
+            return {}
+
+        def _try_capture_jpeg(
+            quality: int,
+            clip: Optional[Dict[str, float]] = None,
+        ) -> Tuple[str, int, bool]:
+            if capture_fn is None:
+                return "", 0, False
+            try:
+                if clip is not None:
+                    res = capture_fn(out_path, quality=quality, clip=clip)
+                else:
+                    res = capture_fn(out_path, quality=quality)
+            except TypeError:
+                if clip is not None:
+                    return "", 0, True
+                return "", 0, False
+            except Exception:
+                return "", 0, False
             if isinstance(res, dict):
                 cand_path = res.get("path") or res.get("screenshot_path")
                 cand_bytes = res.get("bytes")
@@ -1237,21 +1321,129 @@ def capture_failure_diag(
                     and not isinstance(cand_bytes, bool)
                     and cand_bytes > 0
                 ):
-                    shot_path = cand_path
-                    shot_bytes = cand_bytes
-        if not shot_path:
-            call_fn = getattr(cdp, "call", None)
-            if callable(call_fn):
-                res = call_fn("Page.captureScreenshot", {"format": "jpeg", "quality": 55}, timeout=8.0)
-                if isinstance(res, dict) and isinstance(res.get("data"), str) and res["data"]:
-                    data = base64.b64decode(res["data"])
-                    if data:
-                        base_dir.mkdir(parents=True, exist_ok=True)
-                        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-                        tmp.write_bytes(data)
-                        tmp.replace(out_path)
-                        shot_path = str(out_path)
-                        shot_bytes = len(data)
+                    return cand_path, cand_bytes, False
+            return "", 0, False
+
+        def _try_call_screenshot(
+            quality: int,
+            clip: Optional[Dict[str, float]] = None,
+        ) -> bytes:
+            if call_fn is None:
+                return b""
+            params: Dict[str, Any] = {"format": "jpeg", "quality": max(15, min(95, int(quality)))}
+            if clip is not None:
+                params["clip"] = {
+                    "x": float(clip["x"]),
+                    "y": float(clip["y"]),
+                    "width": float(clip["width"]),
+                    "height": float(clip["height"]),
+                    "scale": float(clip.get("scale", 1.0)),
+                }
+            try:
+                res = call_fn("Page.captureScreenshot", params, timeout=8.0)
+            except TypeError:
+                try:
+                    res = call_fn("Page.captureScreenshot", params)
+                except Exception:
+                    return b""
+            except Exception:
+                return b""
+            if isinstance(res, dict) and isinstance(res.get("data"), str) and res["data"]:
+                try:
+                    return base64.b64decode(res["data"])
+                except Exception:
+                    return b""
+            return b""
+
+        def _write_atomic(data: bytes) -> Tuple[str, int]:
+            base_dir.mkdir(parents=True, exist_ok=True)
+            tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(out_path)
+            return str(out_path), len(data)
+
+        shot_path = ""
+        shot_bytes = 0
+        best_call_data = b""
+        backend = ""
+
+        # Attempt 1: quality=45
+        p1, b1, _ = _try_capture_jpeg(45)
+        if p1 and b1 > 0:
+            shot_path, shot_bytes = p1, b1
+            backend = "capture_jpeg"
+        else:
+            d1 = _try_call_screenshot(45)
+            if d1:
+                best_call_data = d1
+                shot_bytes = len(d1)
+                backend = "call"
+            else:
+                return {}
+
+        # Adaptive downgrade when initial JPEG exceeds max_bytes
+        if byte_limit > 0 and shot_bytes > byte_limit:
+            for q in (30, 20):
+                if backend == "capture_jpeg":
+                    p, b, _ = _try_capture_jpeg(q)
+                    if p and b > 0:
+                        shot_path, shot_bytes = p, b
+                else:
+                    d = _try_call_screenshot(q)
+                    if d and len(d) < len(best_call_data):
+                        best_call_data = d
+                        shot_bytes = len(d)
+                if shot_bytes <= byte_limit:
+                    break
+
+        if byte_limit > 0 and shot_bytes > byte_limit:
+            vp = _probe_viewport_rect(cdp)
+            if vp is not None:
+                scaled_steps: List[Tuple[int, Dict[str, float]]] = [
+                    (20, {**vp, "scale": 0.75}),
+                    (15, {**vp, "scale": 0.5}),
+                ]
+                clip_unsupported = False
+                for q, clip in scaled_steps:
+                    if backend == "capture_jpeg" and not clip_unsupported:
+                        p, b, no_clip = _try_capture_jpeg(q, clip=clip)
+                        if no_clip:
+                            clip_unsupported = True
+                            d = _try_call_screenshot(q, clip=clip)
+                            if d and len(d) < shot_bytes:
+                                shot_path, shot_bytes = _write_atomic(d)
+                        elif p and b > 0:
+                            shot_path, shot_bytes = p, b
+                    elif backend == "capture_jpeg" and clip_unsupported:
+                        d = _try_call_screenshot(q, clip=clip)
+                        if d and len(d) < shot_bytes:
+                            shot_path, shot_bytes = _write_atomic(d)
+                    else:
+                        d = _try_call_screenshot(q, clip=clip)
+                        if d and len(d) < len(best_call_data):
+                            best_call_data = d
+                            shot_bytes = len(d)
+                    if shot_bytes <= byte_limit:
+                        break
+                if clip_unsupported and shot_bytes > byte_limit:
+                    p, b, _ = _try_capture_jpeg(15)
+                    if p and b > 0:
+                        shot_path, shot_bytes = p, b
+            else:
+                if backend == "capture_jpeg":
+                    p, b, _ = _try_capture_jpeg(15)
+                    if p and b > 0:
+                        shot_path, shot_bytes = p, b
+                else:
+                    d = _try_call_screenshot(15)
+                    if d and len(d) < len(best_call_data):
+                        best_call_data = d
+                        shot_bytes = len(d)
+
+        if backend == "call":
+            if not best_call_data:
+                return {}
+            shot_path, shot_bytes = _write_atomic(best_call_data)
 
         if not shot_path or shot_bytes <= 0:
             return {}
@@ -2199,7 +2391,7 @@ class CDPClient:
         clip: Optional[Dict[str, float]] = None,
     ) -> Dict[str, Any]:
         out_p = Path(out_path)
-        params: Dict[str, Any] = {"format": "jpeg", "quality": max(40, min(95, quality))}
+        params: Dict[str, Any] = {"format": "jpeg", "quality": max(15, min(95, int(quality)))}
         if clip:
             params["clip"] = {
                 "x": float(clip["x"]),
