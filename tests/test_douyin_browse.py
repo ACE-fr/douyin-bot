@@ -1,5 +1,5 @@
 #!/opt/seestars/venv/bin/python
-"""Offline unit tests for douyin_browse.py (feed/profile/search/notifications/follow/engage)."""
+"""Offline unit tests for douyin_browse.py (feed/hotboard/profile/search/notifications/follow/engage)."""
 import argparse
 import contextlib
 import io
@@ -1530,6 +1530,47 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertEqual(ns7.type, "article")
         self.assertTrue(ns7.like)
 
+        # feed --browse / --dwell / --timeout / --heartbeat defaults and overrides
+        ns_feed_def = parser.parse_args(["feed"])
+        self.assertEqual(ns_feed_def.browse, 0)
+        self.assertEqual(ns_feed_def.dwell, "1.8,4.0")
+        self.assertEqual(ns_feed_def.timeout, 90.0)
+        self.assertEqual(ns_feed_def.heartbeat, 5.0)
+        self.assertTrue(ns_feed_def.skip_live)
+
+        ns_feed_b = parser.parse_args([
+            "feed", "--source", "follow", "--browse", "5", "--dwell", "1.5,3.2",
+            "--timeout", "60", "--heartbeat", "3.5", "--no-skip-live", "--park", "--no-lock",
+        ])
+        self.assertEqual(ns_feed_b.source, "follow")
+        self.assertEqual(ns_feed_b.browse, 5)
+        self.assertEqual(ns_feed_b.dwell, "1.5,3.2")
+        self.assertEqual(ns_feed_b.timeout, 60.0)
+        self.assertEqual(ns_feed_b.heartbeat, 3.5)
+        self.assertFalse(ns_feed_b.skip_live)
+        self.assertTrue(ns_feed_b.park)
+        self.assertTrue(ns_feed_b.no_lock)
+
+        # hotboard defaults and overrides
+        ns_hot_def = parser.parse_args(["hotboard"])
+        self.assertEqual(ns_hot_def.limit, 20)
+        self.assertFalse(ns_hot_def.include_trending)
+        self.assertFalse(ns_hot_def.no_park)
+        self.assertEqual(ns_hot_def.timeout, 25.0)
+        self.assertEqual(ns_hot_def.heartbeat, 5.0)
+        self.assertFalse(ns_hot_def.no_lock)
+
+        ns_hot_opt = parser.parse_args([
+            "hotboard", "--limit", "30", "--include-trending", "--no-park",
+            "--timeout", "18", "--heartbeat", "4", "--no-lock",
+        ])
+        self.assertEqual(ns_hot_opt.limit, 30)
+        self.assertTrue(ns_hot_opt.include_trending)
+        self.assertTrue(ns_hot_opt.no_park)
+        self.assertEqual(ns_hot_opt.timeout, 18.0)
+        self.assertEqual(ns_hot_opt.heartbeat, 4.0)
+        self.assertTrue(ns_hot_opt.no_lock)
+
     def test_profile_location_fields_and_self_ip_location_fallback(self):
         # 1. /user/profile/self/ omits ip_location but provides province/city/district/location
         prof_self = dbrowse.parse_profile_detail(
@@ -1786,6 +1827,779 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertEqual(payload_f["action"], "follow")
         self.assertEqual(payload_f["error"], "runtime_error")
         self.assertIn("cdp eval timeout", payload_f["detail"])
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, dt: float) -> None:
+        self.now += max(0.0, float(dt))
+
+
+class TestFeedBrowseAndHotboard(unittest.TestCase):
+    def _make_feed_item(
+        self,
+        aid: str,
+        *,
+        author: str = "测试博主",
+        title: str = "示例视频",
+        is_live: bool = False,
+        duration: float = 18.5,
+        digg: int = 1200,
+        comment: int = 88,
+        collect: int = 340,
+        kind: str = "video",
+    ):
+        return {
+            "found": True,
+            "source": "fiber",
+            "aweme_id": aid,
+            "type": "live" if is_live else kind,
+            "is_live": is_live,
+            "url": f"https://www.douyin.com/{kind}/{aid}" if not is_live else "https://live.douyin.com/123",
+            "author": author,
+            "author_sec_uid": f"MS4wLjAB_{aid[-4:]}",
+            "title": title,
+            "duration": None if is_live else duration,
+            "digg_count": digg,
+            "comment_count": comment,
+            "collect_count": collect,
+            "share_count": 50,
+            "is_liked": False,
+            "is_collected": False,
+            "follow_status": 0,
+        }
+
+    def test_parse_dwell_range_and_duration_normalization(self):
+        # Default / empty / None
+        self.assertEqual(dbrowse.parse_dwell_range(None), (1.8, 4.0))
+        self.assertEqual(dbrowse.parse_dwell_range(""), (1.8, 4.0))
+        self.assertEqual(dbrowse.parse_dwell_range("  "), (1.8, 4.0))
+
+        # Standard ranges, single value, tilde, tuple, reversed swap
+        self.assertEqual(dbrowse.parse_dwell_range("1.8,4.0"), (1.8, 4.0))
+        self.assertEqual(dbrowse.parse_dwell_range(" 2.0 , 5.5 "), (2.0, 5.5))
+        self.assertEqual(dbrowse.parse_dwell_range("2.5"), (2.5, 2.5))
+        self.assertEqual(dbrowse.parse_dwell_range("1.5~3.5"), (1.5, 3.5))
+        self.assertEqual(dbrowse.parse_dwell_range((1.2, 3.0)), (1.2, 3.0))
+        self.assertEqual(dbrowse.parse_dwell_range("5.0,1.5"), (1.5, 5.0))
+
+        # Safety clamping floor (0.5s) and ceiling (15.0s)
+        self.assertEqual(dbrowse.parse_dwell_range("0.1,0.2"), (0.5, 0.5))
+        self.assertEqual(dbrowse.parse_dwell_range("1.0,99.0"), (1.0, 15.0))
+
+        # Malformed / negative / non-finite / bool inputs raise ValueError
+        for bad in ("abc", "1,2,3", "-1,2", "1,-2", "nan,3", "inf,2", "1,", ",2", True):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                dbrowse.parse_dwell_range(bad)
+
+        # parse_feed_item_snapshot normalizes duration from DOM seconds and Fiber duration_ms
+        snap_dom = dbrowse.parse_feed_item_snapshot({
+            "found": True,
+            "aweme_id": "7000000000000000201",
+            "duration": 23.456,
+            "fiber": {"aweme_id": "7000000000000000201", "duration_ms": 23400, "author": "作者甲"},
+        })
+        self.assertEqual(snap_dom["duration"], 23.46)
+
+        snap_ms = dbrowse.parse_feed_item_snapshot({
+            "found": True,
+            "aweme_id": "7000000000000000202",
+            "duration": None,
+            "fiber": {"aweme_id": "7000000000000000202", "duration_ms": 15230, "author": "作者乙"},
+        })
+        self.assertEqual(snap_ms["duration"], 15.23)
+
+    def test_feed_browse_multi_step_dedupe_skip_live_heartbeat_and_park(self):
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/?recommend=1")
+        pause_calls = []
+        fake_cdp.pause_media = lambda: (pause_calls.append(1) or 0)
+
+        item_live = self._make_feed_item("7000000000000000300", author="直播间主播", title="正在直播", is_live=True)
+        item_1 = self._make_feed_item("7000000000000000301", author="作者1", title="第一条视频", duration=12.4, digg=501)
+        item_2_dup = self._make_feed_item("7000000000000000301", author="作者1", title="第一条视频", duration=12.4, digg=501)
+        item_2_live = self._make_feed_item("7000000000000000302", author="直播间2", title="点击进入直播间", is_live=True)
+        item_2 = self._make_feed_item("7000000000000000303", author="作者2", title="第二条图文", kind="note", duration=None, digg=820)
+        item_3 = self._make_feed_item("7000000000000000304", author="作者3", title="第三条视频", duration=45.0, digg=3300)
+
+        # Item 1 starts on live room -> skipped -> item_1;
+        # Next advance -> duplicate item_1 (skipped by dedupe) -> live room (skipped) -> item_2;
+        # Next advance -> item_3.
+        advance_seq = iter([
+            (True, "key_ArrowDown", item_1),
+            (True, "key_ArrowDown", item_2_dup),
+            (True, "key_ArrowDown", item_2_live),
+            (True, "key_ArrowDown", item_2),
+            (True, "key_ArrowDown", item_3),
+        ])
+        advance_calls = []
+
+        def fake_advance(_cdp, direction="next"):
+            advance_calls.append(direction)
+            return next(advance_seq)
+
+        clk = _FakeClock(1000.0)
+        budget = cdpmod.TaskBudget(timeout_s=90.0, heartbeat_s=5.0, clock=clk)
+        sleep_calls = []
+
+        def fake_sleep(sec):
+            sleep_calls.append(sec)
+            clk.advance(sec)
+
+        ns = argparse.Namespace(
+            source="recommend",
+            next=0,
+            prev=0,
+            browse=3,
+            dwell="1.8,3.2",
+            timeout=90.0,
+            heartbeat=5.0,
+            skip_live=True,
+            park=True,
+            no_lock=True,
+        )
+        err_buf = io.StringIO()
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": fake_cdp.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}) as mock_park, \
+             mock.patch.object(dbrowse, "read_active_feed_item", return_value=item_live), \
+             mock.patch.object(dbrowse, "_advance_one_feed_item", side_effect=fake_advance), \
+             mock.patch.object(dbrowse.time, "sleep", side_effect=fake_sleep), \
+             contextlib.redirect_stderr(err_buf):
+            res, code = dbrowse.run_feed(ns, budget=budget)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "browse")
+        self.assertEqual(res["requested"], 3)
+        self.assertEqual(res["returned"], 3)
+        self.assertEqual([it["aweme_id"] for it in res["items"]], [
+            "7000000000000000301",
+            "7000000000000000303",
+            "7000000000000000304",
+        ])
+        self.assertEqual(res["item"], res["items"][-1])
+        self.assertEqual(res["skipped_lives"], 2)
+        self.assertFalse(res["timed_out"])
+        self.assertTrue(res["park"]["parked"])
+        mock_park.assert_called_once()
+        # Strictly sequential UI advancing (zero Network.enable / passive harvesting!)
+        self.assertFalse(any(m == "Network.enable" for m, _ in fake_cdp.calls))
+        self.assertEqual(advance_calls, ["next", "next", "next", "next", "next"])
+        self.assertGreaterEqual(len(pause_calls), 4)
+        # Verify compact item fields and randomized dwell bounds
+        required_keys = {
+            "aweme_id", "type", "url", "title", "author", "author_sec_uid",
+            "duration", "digg_count", "comment_count", "collect_count", "is_live", "dwell_sec",
+        }
+        for it in res["items"]:
+            self.assertTrue(required_keys.issubset(it.keys()))
+            self.assertGreaterEqual(it["dwell_sec"], 1.8)
+            self.assertLessEqual(it["dwell_sec"], 3.2)
+            self.assertFalse(it["is_live"])
+        # Heartbeat emitted to stderr per item
+        stderr_out = err_buf.getvalue()
+        self.assertIn("item=1/3", stderr_out)
+        self.assertIn("item=2/3", stderr_out)
+        self.assertIn("item=3/3", stderr_out)
+
+    def test_feed_browse_timeout_graceful_stop_and_clamp(self):
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/?recommend=1")
+        clk = _FakeClock(2000.0)
+        # 7.0s budget with 2.0s cleanup buffer -> 5.25s effective deadline
+        budget = cdpmod.TaskBudget(timeout_s=7.0, heartbeat_s=2.0, clock=clk)
+        items_pool = [
+            self._make_feed_item(f"700000000000000040{i}", author=f"作者{i}", title=f"视频{i}")
+            for i in range(1, 15)
+        ]
+        idx = [0]
+
+        def fake_advance(_cdp, direction="next"):
+            idx[0] += 1
+            return True, "key_ArrowDown", items_pool[idx[0]]
+
+        def fake_sleep(sec):
+            clk.advance(sec)
+
+        # Request 25 -> must clamp to BROWSE_MAX_ITEMS (12) and stop gracefully on timeout
+        ns = argparse.Namespace(
+            source="recommend",
+            browse=25,
+            dwell="3.0,3.0",
+            timeout=7.0,
+            heartbeat=2.0,
+            skip_live=True,
+            park=False,
+        )
+        err_buf = io.StringIO()
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": fake_cdp.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
+             mock.patch.object(dbrowse, "read_active_feed_item", return_value=items_pool[0]), \
+             mock.patch.object(dbrowse, "_advance_one_feed_item", side_effect=fake_advance), \
+             mock.patch.object(dbrowse.time, "sleep", side_effect=fake_sleep), \
+             contextlib.redirect_stderr(err_buf):
+            res, code = dbrowse.run_feed(ns, budget=budget)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["requested"], 12)
+        self.assertTrue(res["timed_out"])
+        self.assertGreaterEqual(res["returned"], 1)
+        self.assertLess(res["returned"], 12)
+        self.assertIn("[douyin-ctl]", err_buf.getvalue())
+
+    def test_feed_browse_safety_abort_returns_collected_items_and_parks(self):
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/?recommend=1")
+        item_1 = self._make_feed_item("7000000000000000501", author="首条作者", title="正常视频")
+        item_2 = self._make_feed_item("7000000000000000502", author="次条作者", title="触发验证页")
+
+        safety_seq = iter([
+            {"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url},
+            {"captcha_detected": True, "login_expired": False, "unavailable": False, "url": fake_cdp.url},
+        ])
+        ns = argparse.Namespace(
+            source="recommend",
+            browse=4,
+            dwell="1.5,2.0",
+            timeout=60.0,
+            heartbeat=0.0,
+            skip_live=True,
+            park=True,
+        )
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": fake_cdp.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", side_effect=lambda _c: next(safety_seq)), \
+             mock.patch.object(dbrowse.cdpmod, "log_safety_pause") as mock_pause, \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park, \
+             mock.patch.object(dbrowse, "read_active_feed_item", return_value=item_1), \
+             mock.patch.object(dbrowse, "_advance_one_feed_item", return_value=(True, "key_ArrowDown", item_2)), \
+             mock.patch.object(dbrowse.time, "sleep", return_value=None):
+            res, code = dbrowse.run_feed(ns)
+
+        self.assertEqual(code, cdpmod.EXIT_CAPTCHA_OR_AUTH)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["mode"], "browse")
+        self.assertEqual(res["error"], "captcha_detected")
+        self.assertEqual(res["returned"], 1)
+        self.assertEqual([it["aweme_id"] for it in res["items"]], ["7000000000000000501"])
+        self.assertEqual(res["item"]["aweme_id"], "7000000000000000501")
+        self.assertTrue(res["park"]["parked"])
+        mock_pause.assert_called_once()
+        mock_park.assert_called_once()
+
+        # Invalid --browse / --dwell fail fast with EXIT_INVALID_ARG
+        res_bad_n, code_bad_n = dbrowse.run_feed(argparse.Namespace(source="recommend", browse=-2))
+        self.assertEqual(code_bad_n, cdpmod.EXIT_INVALID_ARG)
+        self.assertFalse(res_bad_n["ok"])
+
+        res_bad_d, code_bad_d = dbrowse.run_feed(argparse.Namespace(source="recommend", browse=2, dwell="oops"))
+        self.assertEqual(code_bad_d, cdpmod.EXIT_INVALID_ARG)
+        self.assertFalse(res_bad_d["ok"])
+
+    def test_parse_hotboard_payloads_pinned_ranked_trending_and_secondary_ignore(self):
+        secondary_5_payload = {
+            "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?main_billboard_count=5",
+            "payload": {
+                "status_code": 0,
+                "data": {
+                    "word_list": [
+                        {"position": i, "word": f"精简热搜{i}", "hot_value": 100000 * i, "sentence_id": f"900{i}"}
+                        for i in range(1, 6)
+                    ],
+                },
+            },
+        }
+        full_payload = {
+            "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?detail_list=1&source=6",
+            "payload": {
+                "status_code": 0,
+                "data": {
+                    "active_time": "2026-12-22 00:05:00",
+                    "trending_desc": "实时上升热点",
+                    "word_list": [
+                        {
+                            "is_n1": True,
+                            "position": None,
+                            "word_type": 14,
+                            "word": "置顶头条主题",
+                            "hot_value": 0,
+                            "label": 0,
+                            "sentence_id": "1000001",
+                            "group_id": "7000000000000000600",
+                            "video_count": 42,
+                            "event_time": 1766330000,
+                        },
+                        {
+                            "position": 1,
+                            "word_type": 1,
+                            "word": "人工智能新进展",
+                            "hot_value": 11495830,
+                            "view_count": 32000000,
+                            "label": 3,
+                            "sentence_id": "1000002",
+                            "group_id": "7000000000000000601",
+                            "video_count": 128,
+                            "event_time": 1766330100,
+                        },
+                        {
+                            "position": 2,
+                            "word_type": 1,
+                            "word": "航天发射成功",
+                            "hot_value": 9820000,
+                            "view_count": 19000000,
+                            "label": 1,
+                            "sentence_id": "1000003",
+                            "group_id": "7000000000000000602",
+                            "video_count": 64,
+                            "event_time": 1766330200,
+                        },
+                        {
+                            "position": 3,
+                            "word_type": 1,
+                            "word": "权威辟谣示例",
+                            "hot_value": 7650000,
+                            "view_count": 8500000,
+                            "label": 9,
+                            "sentence_id": "1000004",
+                            "group_id": "7000000000000000603",
+                            "video_count": 18,
+                            "event_time": 1766330300,
+                        },
+                        {
+                            "position": 4,
+                            "word_type": 1,
+                            "word": "冬季美食指南",
+                            "hot_value": 6400000,
+                            "label": 999,
+                            "sentence_id": "1000005",
+                            "group_id": "7000000000000000604",
+                            "video_count": 25,
+                            "event_time": 1766330400,
+                        },
+                        {
+                            "position": 5,
+                            "word_type": 1,
+                            "word": "城市马拉松开跑",
+                            "hot_value": 5100000,
+                            "label": 4,
+                            "sentence_id": "1000006",
+                            "group_id": "7000000000000000605",
+                            "video_count": 30,
+                            "event_time": 1766330500,
+                        },
+                        {
+                            "position": 6,
+                            "word_type": 1,
+                            "word": "科技展新品亮相",
+                            "hot_value": 4200000,
+                            "label": 5,
+                            "sentence_id": "1000007",
+                            "group_id": "7000000000000000606",
+                            "video_count": 19,
+                            "event_time": 1766330600,
+                        },
+                    ],
+                    "trending_list": [
+                        {
+                            "word": "实时上升话题A",
+                            "hot_value": 3100000,
+                            "label": 1,
+                            "word_type": 3,
+                            "sentence_id": "2000001",
+                            "group_id": "7000000000000000701",
+                            "video_count": 12,
+                            "event_time": 1766330700,
+                        },
+                    ],
+                },
+            },
+        }
+
+        # Regardless of payload arrival order, full detail_list=1 payload wins over secondary 5-item payload
+        for order in ([secondary_5_payload, full_payload], [full_payload, secondary_5_payload]):
+            parsed = dbrowse.parse_hotboard_payloads(order, limit=5, include_trending=True)
+            self.assertEqual(parsed["active_time"], "2026-12-22 00:05:00")
+            self.assertEqual(parsed["total_available"], 7)
+            self.assertEqual(len(parsed["items"]), 5)
+
+            # Pinned top item
+            pinned = parsed["items"][0]
+            self.assertTrue(pinned["is_pinned"])
+            self.assertEqual(pinned["rank"], 0)
+            self.assertEqual(pinned["word"], "置顶头条主题")
+            self.assertEqual(pinned["sentence_id"], "1000001")
+            self.assertIn("/hot/1000001/", pinned["url"])
+
+            # Ranked items & label mapping
+            r1 = parsed["items"][1]
+            self.assertFalse(r1["is_pinned"])
+            self.assertEqual(r1["rank"], 1)
+            self.assertEqual(r1["hot_value"], 11495830)
+            self.assertEqual(r1["view_count"], 32000000)
+            self.assertEqual(r1["label"], 3)
+            self.assertEqual(r1["label_text"], "热")
+            self.assertEqual(r1["group_id"], "7000000000000000601")
+            self.assertEqual(
+                r1["url"],
+                "https://www.douyin.com/hot/1000002/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD%E6%96%B0%E8%BF%9B%E5%B1%95",
+            )
+
+            self.assertEqual(parsed["items"][2]["label_text"], "新")
+            self.assertEqual(parsed["items"][3]["label_text"], "辟谣")
+            self.assertEqual(parsed["items"][4]["label_text"], "")  # unknown label safely empty
+
+            # Trending list included
+            self.assertEqual(len(parsed["trending"]), 1)
+            self.assertEqual(parsed["trending"][0]["word"], "实时上升话题A")
+            self.assertEqual(parsed["trending"][0]["rank"], 1)
+            self.assertFalse(parsed["trending"][0]["is_pinned"])
+
+        # include_trending=False omits trending entries
+        parsed_no_trend = dbrowse.parse_hotboard_payloads([full_payload], limit=20, include_trending=False)
+        self.assertEqual(parsed_no_trend["trending"], [])
+        self.assertEqual(len(parsed_no_trend["items"]), 7)
+        self.assertEqual(parsed_no_trend["items"][5]["label_text"], "爆")
+        self.assertEqual(parsed_no_trend["items"][6]["label_text"], "首发")
+
+    def test_hotboard_immediate_xhr_capture_and_regex(self):
+        # Regex matches /aweme/v1/web/hot/search/list with/without trailing slash & query, rejects subpaths
+        self.assertIsNotNone(dbrowse.HOT_SEARCH_LIST_URL_RE.search(
+            "https://www.douyin.com/aweme/v1/web/hot/search/list/?detail_list=1&source=6"
+        ))
+        self.assertIsNotNone(dbrowse.HOT_SEARCH_LIST_URL_RE.search(
+            "https://www.douyin.com/aweme/v1/web/hot/search/list?main_billboard_count=5"
+        ))
+        self.assertIsNone(dbrowse.HOT_SEARCH_LIST_URL_RE.search(
+            "https://www.douyin.com/aweme/v1/web/hot/search/list/extra/"
+        ))
+
+        fake = _FakeCDPClient("https://www.douyin.com/hot")
+        body_calls = []
+        sample_json = json.dumps({
+            "status_code": 0,
+            "data": {
+                "active_time": "2026-12-22 00:10:00",
+                "word_list": [
+                    {"position": i, "word": f"即时热榜{i}", "hot_value": 5000000 - i * 1000, "sentence_id": f"880{i}"}
+                    for i in range(1, 13)
+                ],
+            },
+        }, ensure_ascii=False)
+
+        def fake_call(method, params=None, timeout=15.0):
+            fake.calls.append((method, params))
+            if method == "Network.getResponseBody":
+                rid = (params or {}).get("requestId")
+                body_calls.append(rid)
+                if rid == "hot_1":
+                    return {"body": sample_json, "base64Encoded": False}
+            return {}
+
+        fake.call = fake_call
+        # Simulate hot XHR finishing BEFORE subsequent video segment events in the SAME event batch!
+        fake.events = [
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "hot_1",
+                    "response": {
+                        "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?detail_list=1&source=6",
+                        "status": 200,
+                    },
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "hot_1"}},
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "vid_seg_1",
+                    "response": {"url": "https://v26-web.douyinvod.com/seg1.mp4", "status": 200},
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "vid_seg_1"}},
+        ]
+
+        cap = dbrowse.HotboardNetworkCapture()
+        n = cap.drain_and_fetch(fake)
+        self.assertEqual(n, 1)
+        self.assertEqual(body_calls, ["hot_1"])
+        self.assertEqual(fake.events, [])
+        self.assertTrue(cap.has_full_payload(min_items=10))
+        self.assertEqual(len(cap.records), 1)
+        self.assertTrue(cap.records[0]["is_detail"])
+
+    def test_run_hotboard_xhr_primary_dom_fallback_safety_and_empty_diag(self):
+        # 1. Primary XHR flow on https://www.douyin.com/hot (NEVER /discover)
+        fake_cdp = _FakeCDPClient("about:blank")
+        pause_count = [0]
+        fake_cdp.pause_media = lambda: (pause_count.__setitem__(0, pause_count[0] + 1) or 0)
+        clk = _FakeClock(3000.0)
+
+        full_body = json.dumps({
+            "status_code": 0,
+            "data": {
+                "active_time": "2026-12-22 00:15:00",
+                "trending_desc": "实时上升热点",
+                "word_list": [
+                    {"is_n1": True, "position": None, "word_type": 14, "word": "置顶新闻", "hot_value": 0, "sentence_id": "30001"},
+                    *[
+                        {"position": i, "word": f"热榜话题{i}", "hot_value": 9000000 - i * 10000, "label": 3 if i == 1 else 1, "sentence_id": f"300{i + 1}"}
+                        for i in range(1, 15)
+                    ],
+                ],
+                "trending_list": [
+                    {"word": "上升黑马", "hot_value": 2100000, "label": 1, "sentence_id": "40001"},
+                ],
+            },
+        }, ensure_ascii=False)
+
+        orig_call = fake_cdp.call
+        def cdp_call_xhr(method, params=None, timeout=15.0):
+            if method == "Network.getResponseBody" and (params or {}).get("requestId") == "req_hot_full":
+                return {"body": full_body, "base64Encoded": False}
+            return orig_call(method, params=params, timeout=timeout)
+
+        fake_cdp.call = cdp_call_xhr
+        pumped = [0]
+        def fake_pump_xhr(duration=0.15):
+            clk.advance(duration)
+            pumped[0] += 1
+            if pumped[0] == 1:
+                fake_cdp.events.extend([
+                    {
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "req_hot_full",
+                            "response": {
+                                "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?detail_list=1&source=6",
+                                "status": 200,
+                            },
+                        },
+                    },
+                    {"method": "Network.loadingFinished", "params": {"requestId": "req_hot_full"}},
+                ])
+
+        fake_cdp.pump_events = fake_pump_xhr
+        ns = argparse.Namespace(limit=5, include_trending=True, no_park=False, timeout=25.0, heartbeat=5.0)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": dbrowse.HOTBOARD_URL}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}) as mock_park:
+            res, code = dbrowse.run_hotboard(ns, budget=cdpmod.TaskBudget(timeout_s=25.0, heartbeat_s=5.0, clock=clk))
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "xhr")
+        self.assertEqual(res["url"], "https://www.douyin.com/hot")
+        self.assertEqual(res["count"], 5)
+        self.assertEqual(res["total_available"], 15)
+        self.assertTrue(res["items"][0]["is_pinned"])
+        self.assertEqual(res["items"][0]["rank"], 0)
+        self.assertEqual(res["items"][1]["rank"], 1)
+        self.assertEqual(res["items"][1]["label_text"], "热")
+        self.assertEqual(len(res["trending"]), 1)
+        self.assertEqual(res["trending"][0]["word"], "上升黑马")
+        self.assertIn(("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS), fake_cdp.calls)
+        self.assertIn(("Page.navigate", {"url": "https://www.douyin.com/hot"}), fake_cdp.calls)
+        self.assertGreaterEqual(pause_count[0], 2)
+        self.assertTrue(res["park"]["parked"])
+        mock_park.assert_called_once()
+
+        # 2. DOM fallback when XHR is unavailable/evicted
+        fake_cdp_dom = _FakeCDPClient("https://www.douyin.com/hot")
+        clk_dom = _FakeClock(4000.0)
+        fake_cdp_dom.pump_events = lambda duration=0.15: clk_dom.advance(2.0)
+        def eval_dom(expr, **kw):
+            if expr.strip() == "location.href":
+                return "https://www.douyin.com/hot"
+            if expr.strip().endswith(".length"):
+                return 3
+            return [
+                {"dom_index": 0, "href": "/hot/50001/%E7%BD%AE%E9%A1%B6%E5%A4%B4%E6%9D%A1", "text": "置顶头条", "row_text": "置顶 置顶头条"},
+                {"dom_index": 1, "href": "/hot/50002/%E7%83%AD%E6%90%9C%E7%AC%AC%E4%B8%80", "text": "热搜第一", "row_text": "1 热搜第一 1200.5万热度"},
+                {"dom_index": 2, "href": "/hot/50003/%E7%83%AD%E6%90%9C%E7%AC%AC%E4%BA%8C", "text": "热搜第二", "row_text": "2 热搜第二 980万热度"},
+            ]
+        fake_cdp_dom.eval_js = eval_dom
+
+        ns_dom = argparse.Namespace(limit=10, include_trending=False, no_park=False, timeout=25.0, heartbeat=0.0)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp_dom), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": dbrowse.HOTBOARD_URL}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park_dom:
+            res_dom, code_dom = dbrowse.run_hotboard(ns_dom, budget=cdpmod.TaskBudget(timeout_s=25.0, heartbeat_s=0.0, clock=clk_dom))
+
+        self.assertEqual(code_dom, cdpmod.EXIT_OK)
+        self.assertTrue(res_dom["ok"])
+        self.assertEqual(res_dom["source"], "dom")
+        self.assertEqual(res_dom["count"], 3)
+        self.assertTrue(res_dom["items"][0]["is_pinned"])
+        self.assertEqual(res_dom["items"][0]["rank"], 0)
+        self.assertEqual(res_dom["items"][0]["word"], "置顶头条")
+        self.assertEqual(res_dom["items"][1]["rank"], 1)
+        self.assertEqual(res_dom["items"][1]["word"], "热搜第一")
+        self.assertEqual(res_dom["items"][1]["hot_value"], 12005000)
+        self.assertEqual(res_dom["items"][1]["sentence_id"], "50002")
+        mock_park_dom.assert_called_once()
+
+        # 3. Safety abort -> EXIT_CAPTCHA_OR_AUTH (3) + log_safety_pause + park
+        fake_cdp_cap = _FakeCDPClient("https://www.douyin.com/hot")
+        clk_cap = _FakeClock(5000.0)
+        fake_cdp_cap.pump_events = lambda duration=0.15: clk_cap.advance(10.0)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp_cap), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": True, "login_expired": False, "unavailable": False, "url": dbrowse.HOTBOARD_URL}), \
+             mock.patch.object(dbrowse.cdpmod, "log_safety_pause") as mock_hot_pause, \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park_cap:
+            res_cap, code_cap = dbrowse.run_hotboard(ns_dom, budget=cdpmod.TaskBudget(timeout_s=10.0, heartbeat_s=0.0, clock=clk_cap))
+        self.assertEqual(code_cap, cdpmod.EXIT_CAPTCHA_OR_AUTH)
+        self.assertFalse(res_cap["ok"])
+        self.assertEqual(res_cap["error"], "captcha_detected")
+        mock_hot_pause.assert_called_once()
+        mock_park_cap.assert_called_once()
+
+        # 4. Empty XHR + empty DOM -> capture_failure_diag + EXIT_FAILED_DEFINITE (4) + park
+        fake_cdp_empty = _FakeCDPClient("https://www.douyin.com/hot")
+        clk_empty = _FakeClock(6000.0)
+        fake_cdp_empty.pump_events = lambda duration=0.15: clk_empty.advance(10.0)
+        fake_cdp_empty.eval_js = lambda expr, **kw: ("https://www.douyin.com/hot" if expr.strip() == "location.href" else ([] if "raw_links" in expr or "out = []" in expr else 0))
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp_empty), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": dbrowse.HOTBOARD_URL}), \
+             mock.patch.object(dbrowse.cdpmod, "capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag_hotboard_empty.jpg", "diag_bytes": 4321, "diag_hint": {}}) as mock_diag, \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park_empty:
+            res_empty, code_empty = dbrowse.run_hotboard(ns_dom, budget=cdpmod.TaskBudget(timeout_s=10.0, heartbeat_s=0.0, clock=clk_empty))
+        self.assertEqual(code_empty, cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res_empty["ok"])
+        self.assertEqual(res_empty["error"], "hotboard_items_empty")
+        self.assertEqual(res_empty["diag_screenshot"], "/tmp/diag_hotboard_empty.jpg")
+        mock_diag.assert_called_once()
+        mock_park_empty.assert_called_once()
+
+    def test_hotboard_waits_for_detail_payload_after_secondary_and_honors_no_park(self):
+        fake_cdp = _FakeCDPClient("about:blank")
+        clk = _FakeClock(7000.0)
+        secondary_body = json.dumps({
+            "status_code": 0,
+            "data": {
+                "word_list": [
+                    {"position": i, "word": f"精简热榜{i}", "hot_value": 1000 * i, "sentence_id": f"610{i}"}
+                    for i in range(1, 6)
+                ]
+            },
+        }, ensure_ascii=False)
+        full_body = json.dumps({
+            "status_code": 0,
+            "data": {
+                "active_time": "2026-12-22 00:20:00",
+                "word_list": [
+                    {"position": i, "word": f"完整热榜{i}", "hot_value": 8000000 - i * 1000, "sentence_id": f"620{i}"}
+                    for i in range(1, 16)
+                ],
+            },
+        }, ensure_ascii=False)
+        full_b64 = dbrowse.base64.b64encode(full_body.encode("utf-8")).decode("ascii")
+
+        orig_call = fake_cdp.call
+        def cdp_call(method, params=None, timeout=15.0):
+            if method == "Network.getResponseBody":
+                rid = (params or {}).get("requestId")
+                if rid == "sec_5":
+                    return {"body": secondary_body, "base64Encoded": False}
+                if rid == "full_15":
+                    return {"body": full_b64, "base64Encoded": True}
+            return orig_call(method, params=params, timeout=timeout)
+
+        fake_cdp.call = cdp_call
+        tick = [0]
+        def fake_pump(duration=0.15):
+            clk.advance(duration)
+            tick[0] += 1
+            if tick[0] == 1:
+                fake_cdp.events.extend([
+                    {
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "sec_5",
+                            "response": {
+                                "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?main_billboard_count=5",
+                                "status": 200,
+                            },
+                        },
+                    },
+                    {"method": "Network.loadingFinished", "params": {"requestId": "sec_5"}},
+                ])
+            elif tick[0] == 2:
+                fake_cdp.events.extend([
+                    {
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "full_15",
+                            "response": {
+                                "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?detail_list=1&source=6",
+                                "status": 200,
+                            },
+                        },
+                    },
+                    {"method": "Network.loadingFinished", "params": {"requestId": "full_15"}},
+                ])
+
+        fake_cdp.pump_events = fake_pump
+        ns = argparse.Namespace(limit=3, include_trending=False, no_park=True, timeout=25.0, heartbeat=0.0)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": dbrowse.HOTBOARD_URL}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat") as mock_park:
+            res, code = dbrowse.run_hotboard(ns, budget=cdpmod.TaskBudget(timeout_s=25.0, heartbeat_s=0.0, clock=clk))
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "xhr")
+        self.assertEqual(res["total_available"], 15)
+        self.assertEqual(res["count"], 3)
+        self.assertEqual(res["items"][0]["word"], "完整热榜1")
+        self.assertTrue(res["park"]["skipped"])
+        mock_park.assert_not_called()
+
+    def test_feed_legacy_mode_and_no_skip_live_browse(self):
+        # 1. Legacy single-item feed (--browse omitted / 0) preserves exact legacy response keys
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/?recommend=1")
+        item_a = self._make_feed_item("7000000000000000801", author="老接口作者", title="老接口视频")
+        item_b = self._make_feed_item("7000000000000000802", author="下一条作者", title="下一条视频")
+        ns_legacy = argparse.Namespace(source="recommend", next=1, prev=0, skip_live=True, park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": fake_cdp.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0), \
+             mock.patch.object(dbrowse, "read_active_feed_item", return_value=item_a), \
+             mock.patch.object(dbrowse, "_advance_one_feed_item", return_value=(True, "key_ArrowDown", item_b)):
+            res_l, code_l = dbrowse.run_feed(ns_legacy)
+        self.assertEqual(code_l, cdpmod.EXIT_OK)
+        self.assertTrue(res_l["ok"])
+        self.assertNotIn("mode", res_l)
+        self.assertEqual(res_l["item"]["aweme_id"], "7000000000000000802")
+        self.assertEqual(len(res_l["moves"]), 1)
+
+        # 2. Browse mode with --no-skip-live retains live item cleanly
+        fake_cdp2 = _FakeCDPClient("https://www.douyin.com/?recommend=1")
+        item_live = self._make_feed_item("7000000000000000803", author="直播博主", title="正在直播", is_live=True)
+        ns_live = argparse.Namespace(source="recommend", browse=1, dwell="1.0,1.5", timeout=30.0, heartbeat=0.0, skip_live=False, park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": fake_cdp2.url, "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp2), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp2.url}), \
+             mock.patch.object(dbrowse, "read_active_feed_item", return_value=item_live), \
+             mock.patch.object(dbrowse.time, "sleep", return_value=None):
+            res_lv, code_lv = dbrowse.run_feed(ns_live)
+        self.assertEqual(code_lv, cdpmod.EXIT_OK)
+        self.assertEqual(res_lv["returned"], 1)
+        self.assertTrue(res_lv["items"][0]["is_live"])
+        self.assertEqual(res_lv["items"][0]["type"], "live")
+        self.assertEqual(res_lv["skipped_lives"], 0)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 #!/opt/seestars/venv/bin/python
 """
-douyin_browse.py — 抖音网页版浏览发现、用户搜索、主页多 Tab、通知与关注模块
-（挂载到 douyin-ctl.py: feed / profile / search / notifications / follow / engage）
+douyin_browse.py — 抖音网页版浏览发现、热榜、用户搜索、主页多 Tab、通知与关注模块
+（挂载到 douyin-ctl.py: feed / hotboard / profile / search / notifications / follow / engage）
 
 设计原则：
   1. 模拟真人自然刷抖音逻辑：不设僵硬配额墙，靠单页复用、自然节奏停顿、拟人滚动和精准锚点一次成功。
@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import random
 import re
 import sys
@@ -51,6 +52,32 @@ NOTIFICATIONS_URL_RE = re.compile(
     r"/aweme/v1/web/(?:notice|im/notice|social/notice)/?(?:\?|$)"
 )
 FOLLOW_COMMIT_URL_RE = re.compile(r"/aweme/v1/web/commit/follow/user/?(?:\?|$)")
+HOT_SEARCH_LIST_URL_RE = re.compile(r"/aweme/v1/web/hot/search/list/?(?:\?|$)")
+
+HOTBOARD_URL = "https://www.douyin.com/hot"
+BROWSE_MAX_ITEMS = 12
+DWELL_MIN_FLOOR = 0.5
+DWELL_MAX_CEIL = 15.0
+DEFAULT_BROWSE_DWELL = "1.8,4.0"
+DEFAULT_BROWSE_TIMEOUT = 90.0
+DEFAULT_BROWSE_HEARTBEAT = 5.0
+DEFAULT_HOTBOARD_LIMIT = 20
+HOTBOARD_MAX_LIMIT = 60
+DEFAULT_HOTBOARD_TIMEOUT = 25.0
+DEFAULT_HOTBOARD_HEARTBEAT = 5.0
+
+HOTBOARD_LABEL_MAP: Dict[int, str] = {
+    0: "",
+    1: "新",
+    2: "荐",
+    3: "热",
+    4: "爆",
+    5: "首发",
+    8: "独家",
+    9: "辟谣",
+    16: "挑战",
+    17: "热点",
+}
 
 PRIVATE_TAB_MSG_RE = re.compile(
     r"私密|隐藏|不可见|仅自己可见|未公开|没有权限|隐私设置|暂不可见|无法查看",
@@ -700,6 +727,373 @@ def is_feed_item_live(raw: Dict[str, Any]) -> bool:
     if re.search(r"进入直播间|点击进入直播间|正在直播|直播中", txt):
         return True
     return False
+
+
+def parse_dwell_range(
+    raw: Any,
+    default: Tuple[float, float] = (1.8, 4.0),
+) -> Tuple[float, float]:
+    """
+    Parse --dwell range (e.g. '1.8,4.0', '2.5', '1.5~3.5', or (1.8, 4.0)) into safe
+    clamped (min_s, max_s) seconds within [DWELL_MIN_FLOOR, DWELL_MAX_CEIL].
+    Raises ValueError on malformed, non-finite, or negative inputs.
+    """
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid_dwell_range:{raw!r}")
+
+    def _to_safe_float(v: Any) -> float:
+        if isinstance(v, bool):
+            raise ValueError(f"invalid_dwell_value:{v!r}")
+        try:
+            f = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid_dwell_value:{v!r}") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"non_finite_dwell_value:{v!r}")
+        if f < 0.0:
+            raise ValueError(f"negative_dwell_value:{v!r}")
+        return max(DWELL_MIN_FLOOR, min(DWELL_MAX_CEIL, f))
+
+    if isinstance(raw, (int, float)):
+        val = round(_to_safe_float(raw), 3)
+        return (val, val)
+
+    if isinstance(raw, (tuple, list)):
+        if len(raw) == 0:
+            return default
+        if len(raw) == 1:
+            val = round(_to_safe_float(raw[0]), 3)
+            return (val, val)
+        if len(raw) == 2:
+            a, b = _to_safe_float(raw[0]), _to_safe_float(raw[1])
+            lo, hi = (a, b) if a <= b else (b, a)
+            return (round(lo, 3), round(hi, 3))
+        raise ValueError(f"invalid_dwell_range:{raw!r}")
+
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default
+        if "," in s:
+            parts = [p.strip() for p in s.split(",")]
+        elif "~" in s:
+            parts = [p.strip() for p in s.split("~")]
+        else:
+            parts = [s]
+        if len(parts) not in (1, 2) or any(not p for p in parts):
+            raise ValueError(f"invalid_dwell_range:{raw!r}")
+        if len(parts) == 1:
+            val = round(_to_safe_float(parts[0]), 3)
+            return (val, val)
+        a, b = _to_safe_float(parts[0]), _to_safe_float(parts[1])
+        lo, hi = (a, b) if a <= b else (b, a)
+        return (round(lo, 3), round(hi, 3))
+
+    raise ValueError(f"invalid_dwell_range:{raw!r}")
+
+
+# ---------------------------------------------------------------------------
+# Hotboard Pure Parsers (Offline Testable)
+# ---------------------------------------------------------------------------
+
+
+def _safe_int_or_default(val: Any, default: Optional[int] = None) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_cn_hot_value(text: str) -> int:
+    s = str(text or "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([万亿wW])", s)
+    if m:
+        num = float(m.group(1))
+        unit = m.group(2)
+        if unit == "亿":
+            return int(round(num * 100_000_000))
+        return int(round(num * 10_000))
+    m2 = re.search(r"(\d{4,})\s*热度", s)
+    if m2:
+        return int(m2.group(1))
+    return 0
+
+
+def _parse_hotboard_entry(
+    raw: Any,
+    is_trending: bool = False,
+    trending_rank: int = 0,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    word = str(raw.get("word") or "").strip()
+    if not word:
+        return None
+    sentence_id = str(raw.get("sentence_id") or "").strip()
+    group_id = str(raw.get("group_id") or "").strip()
+    pos_int = _safe_int_or_default(raw.get("position"), default=None)
+    word_type = _safe_int_or_default(raw.get("word_type"), default=None)
+
+    if is_trending:
+        is_pinned = False
+        rank = trending_rank if trending_rank > 0 else (pos_int or 0)
+    else:
+        is_pinned = (
+            bool(raw.get("is_n1"))
+            or (pos_int is None)
+            or (pos_int <= 0)
+            or (word_type == 14)
+        )
+        rank = 0 if is_pinned else int(pos_int or 0)
+
+    hot_value = _safe_int_or_default(raw.get("hot_value"), default=0)
+    if hot_value is None:
+        hot_value = 0
+    view_count = _safe_int_or_default(raw.get("view_count"), default=None)
+    label = _safe_int_or_default(raw.get("label"), default=0)
+    if label is None:
+        label = 0
+    explicit_label = str(raw.get("label_text") or "").strip()
+    label_text = explicit_label if explicit_label else HOTBOARD_LABEL_MAP.get(label, "")
+    video_count = _safe_int_or_default(raw.get("video_count"), default=None)
+    event_time = _safe_int_or_default(raw.get("event_time"), default=None)
+
+    encoded_word = urllib.parse.quote(word, safe="")
+    if sentence_id:
+        url = f"https://www.douyin.com/hot/{sentence_id}/{encoded_word}"
+    else:
+        url = f"https://www.douyin.com/hot/{encoded_word}"
+
+    return {
+        "rank": rank,
+        "is_pinned": is_pinned,
+        "word": word,
+        "hot_value": hot_value,
+        "view_count": view_count,
+        "label": label,
+        "label_text": label_text,
+        "sentence_id": sentence_id,
+        "group_id": group_id,
+        "video_count": video_count,
+        "event_time": event_time,
+        "url": url,
+    }
+
+
+def parse_hotboard_payloads(
+    payloads: Any,
+    limit: int = DEFAULT_HOTBOARD_LIMIT,
+    include_trending: bool = True,
+) -> Dict[str, Any]:
+    """
+    Parse captured /aweme/v1/web/hot/search/list/ XHR payloads into normalized hotboard output.
+    Prefers the full ~50-item payload (detail_list=1 / largest word_list) over secondary
+    5-item main_billboard_count=5 payloads. Handles pinned top item (is_n1 / position None /
+    word_type==14 -> is_pinned=True, rank=0), ranked items, optional trending_list, and active_time.
+    """
+    eff_limit = max(1, min(HOTBOARD_MAX_LIMIT, int(limit or DEFAULT_HOTBOARD_LIMIT)))
+    raw_list = [payloads] if isinstance(payloads, dict) else list(payloads or [])
+
+    candidates: List[Dict[str, Any]] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("payload"), dict):
+            pl = entry["payload"]
+            req_url = str(entry.get("url") or "")
+        else:
+            pl = entry
+            req_url = str(entry.get("_url") or "")
+
+        sc = pl.get("status_code")
+        if sc not in (None, 0):
+            continue
+        data = pl.get("data") if isinstance(pl.get("data"), dict) else pl
+        wlist = data.get("word_list") if isinstance(data.get("word_list"), list) else []
+        tlist = data.get("trending_list") if isinstance(data.get("trending_list"), list) else []
+        active_time = str(data.get("active_time") or "").strip()
+        trending_desc = str(data.get("trending_desc") or "").strip()
+        if not wlist and not tlist:
+            continue
+
+        is_detail = "detail_list=1" in req_url
+        is_small_billboard = ("main_billboard_count=" in req_url) and not is_detail
+        score = (
+            len(wlist),
+            1 if is_detail else 0,
+            0 if is_small_billboard else 1,
+            len(tlist),
+            1 if active_time else 0,
+        )
+        candidates.append({
+            "score": score,
+            "wlist": wlist,
+            "tlist": tlist,
+            "active_time": active_time,
+            "trending_desc": trending_desc,
+        })
+
+    if not candidates:
+        return {
+            "active_time": "",
+            "items": [],
+            "trending": [],
+            "trending_desc": "",
+            "total_available": 0,
+        }
+
+    best = max(candidates, key=lambda c: c["score"])
+    active_time = best["active_time"]
+    trending_desc = best["trending_desc"]
+    raw_tlist = best["tlist"]
+    if not active_time:
+        for c in candidates:
+            if c["active_time"]:
+                active_time = c["active_time"]
+                break
+    if not raw_tlist:
+        t_cands = [c for c in candidates if c["tlist"]]
+        if t_cands:
+            best_t = max(t_cands, key=lambda c: len(c["tlist"]))
+            raw_tlist = best_t["tlist"]
+            if not trending_desc:
+                trending_desc = best_t["trending_desc"]
+
+    all_items: List[Dict[str, Any]] = []
+    seen_words = set()
+    for raw_item in best["wlist"]:
+        parsed = _parse_hotboard_entry(raw_item, is_trending=False)
+        if not parsed:
+            continue
+        dedup_key = parsed["sentence_id"] or parsed["word"]
+        if dedup_key in seen_words:
+            continue
+        seen_words.add(dedup_key)
+        all_items.append(parsed)
+
+    trending: List[Dict[str, Any]] = []
+    if include_trending:
+        seen_trending = set()
+        for raw_t in raw_tlist:
+            parsed_t = _parse_hotboard_entry(
+                raw_t,
+                is_trending=True,
+                trending_rank=len(trending) + 1,
+            )
+            if not parsed_t:
+                continue
+            dedup_key = parsed_t["sentence_id"] or parsed_t["word"]
+            if dedup_key in seen_trending:
+                continue
+            seen_trending.add(dedup_key)
+            trending.append(parsed_t)
+
+    return {
+        "active_time": active_time,
+        "items": all_items[:eff_limit],
+        "trending": trending,
+        "trending_desc": trending_desc,
+        "total_available": len(all_items),
+    }
+
+
+def parse_hotboard_dom_links(
+    raw_links: List[Dict[str, Any]],
+    limit: int = DEFAULT_HOTBOARD_LIMIT,
+) -> List[Dict[str, Any]]:
+    """
+    Parse DOM fallback links extracted from `[data-e2e="feed-right-list-container"] li a[href*="/hot/"]`
+    into the same normalized item schema as XHR hotboard items.
+    """
+    eff_limit = max(1, min(HOTBOARD_MAX_LIMIT, int(limit or DEFAULT_HOTBOARD_LIMIT)))
+    rows = [r for r in (raw_links or []) if isinstance(r, dict)]
+    if not rows:
+        return []
+
+    first_row_txt = str(rows[0].get("row_text") or "").strip()
+    second_row_txt = str(rows[1].get("row_text") or "").strip() if len(rows) > 1 else ""
+    first_is_pinned = (
+        bool(rows[0].get("is_pinned"))
+        or ("置顶" in first_row_txt)
+        or (
+            bool(second_row_txt)
+            and bool(re.match(r"^1(?:\s|$)", second_row_txt))
+            and not bool(re.match(r"^1(?:\s|$)", first_row_txt))
+        )
+    )
+
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    next_rank = 1
+    for idx, row in enumerate(rows):
+        href = str(row.get("href") or "").strip()
+        text = str(row.get("text") or "").strip()
+        row_text = str(row.get("row_text") or text).strip()
+
+        sentence_id = ""
+        word = ""
+        m = re.search(r"/hot/([^/?#]+)(?:/([^?#]+))?", href)
+        if m:
+            seg1 = urllib.parse.unquote(m.group(1) or "").strip()
+            seg2 = urllib.parse.unquote(m.group(2) or "").strip() if m.group(2) else ""
+            if seg2:
+                sentence_id = seg1
+                word = seg2
+            elif seg1.isdigit():
+                sentence_id = seg1
+                word = text
+            else:
+                word = seg1
+        else:
+            word = text
+
+        word = str(word or "").strip()
+        if not word:
+            continue
+        dedup_key = sentence_id or word
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        is_pinned = (idx == 0 and first_is_pinned) or bool(row.get("is_pinned"))
+        if is_pinned:
+            rank = 0
+        else:
+            rank_m = re.match(r"^(\d{1,2})(?:\s|$)", row_text)
+            rank = int(rank_m.group(1)) if rank_m else next_rank
+            next_rank = max(next_rank + 1, rank + 1)
+
+        encoded_word = urllib.parse.quote(word, safe="")
+        if sentence_id:
+            url = f"https://www.douyin.com/hot/{sentence_id}/{encoded_word}"
+        elif href.startswith(("http://", "https://")):
+            url = href
+        elif href.startswith("/"):
+            url = f"https://www.douyin.com{href}"
+        else:
+            url = f"https://www.douyin.com/hot/{encoded_word}"
+
+        out.append({
+            "rank": rank,
+            "is_pinned": is_pinned,
+            "word": word,
+            "hot_value": _parse_cn_hot_value(row_text),
+            "view_count": None,
+            "label": 0,
+            "label_text": "",
+            "sentence_id": sentence_id,
+            "group_id": "",
+            "video_count": None,
+            "event_time": None,
+            "url": url,
+        })
+        if len(out) >= eff_limit:
+            break
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1604,6 +1998,101 @@ class MultiNetworkCapture:
         return self.raw_records.get(key, [])
 
 
+class HotboardNetworkCapture:
+    """
+    Immediate-fetch passive XHR collector for `/aweme/v1/web/hot/search/list/`.
+    CRITICAL: On `/hot`, Douyin auto-plays a feed video stream that rapidly evicts early
+    XHR response bodies from the 8MB CDP buffer. This collector invokes
+    `Network.getResponseBody` IMMEDIATELY upon `Network.loadingFinished` inside the poll
+    loop before subsequent media segments can evict it.
+    """
+
+    def __init__(self, url_re: re.Pattern = HOT_SEARCH_LIST_URL_RE) -> None:
+        self.url_re = url_re
+        self.pending: Dict[str, Dict[str, Any]] = {}
+        self.fetched: set = set()
+        self.records: List[Dict[str, Any]] = []
+        self.payloads: List[Dict[str, Any]] = []
+
+    def _fetch_body_now(self, cdp: cdpmod.CDPClient, rid: str, url: str, status: int) -> int:
+        captured = 0
+        try:
+            res = cdp.call("Network.getResponseBody", {"requestId": rid}, timeout=4.0)
+            raw = (res or {}).get("body") or ""
+            if (res or {}).get("base64Encoded"):
+                raw = base64.b64decode(raw).decode("utf-8", errors="replace")
+            for pl in parse_json_or_chunked_stream(raw):
+                data = pl.get("data") if isinstance(pl.get("data"), dict) else pl
+                wlist = data.get("word_list") if isinstance(data.get("word_list"), list) else []
+                is_detail = "detail_list=1" in url
+                is_secondary = ("main_billboard_count=" in url) and not is_detail
+                self.payloads.append(pl)
+                self.records.append({
+                    "request_id": rid,
+                    "url": url,
+                    "status": status,
+                    "word_count": len(wlist),
+                    "is_detail": is_detail,
+                    "is_secondary": is_secondary,
+                    "payload": pl,
+                })
+                captured += 1
+        except Exception:
+            pass
+        return captured
+
+    def drain_and_fetch(self, cdp: cdpmod.CDPClient) -> int:
+        batch, cdp.events = cdp.events, []
+        newly_captured = 0
+        for ev in batch:
+            m = ev.get("method")
+            params = ev.get("params") or {}
+            if m == "Network.responseReceived":
+                rid = params.get("requestId")
+                resp = params.get("response") or {}
+                url = resp.get("url") or ""
+                status = int(resp.get("status") or 0)
+                if rid and status == 200 and self.url_re.search(url):
+                    self.pending[rid] = {"url": url, "status": status}
+            elif m == "Network.loadingFinished":
+                rid = params.get("requestId")
+                if rid and rid in self.pending and rid not in self.fetched:
+                    self.fetched.add(rid)
+                    meta = self.pending[rid]
+                    newly_captured += self._fetch_body_now(
+                        cdp,
+                        rid,
+                        meta["url"],
+                        int(meta.get("status") or 200),
+                    )
+        return newly_captured
+
+    def has_full_payload(self, min_items: int = 10) -> bool:
+        for rec in self.records:
+            wc = int(rec.get("word_count") or 0)
+            if rec.get("is_detail") and wc > 0:
+                return True
+            if not rec.get("is_secondary") and wc >= min_items:
+                return True
+        if not self.records:
+            for pl in self.payloads:
+                data = pl.get("data") if isinstance(pl.get("data"), dict) else pl
+                wlist = data.get("word_list") if isinstance(data.get("word_list"), list) else []
+                if len(wlist) >= min_items:
+                    return True
+        return False
+
+    def has_any_payload(self) -> bool:
+        if any(int(r.get("word_count") or 0) > 0 for r in self.records):
+            return True
+        for pl in self.payloads:
+            data = pl.get("data") if isinstance(pl.get("data"), dict) else pl
+            wlist = data.get("word_list") if isinstance(data.get("word_list"), list) else []
+            if wlist:
+                return True
+        return False
+
+
 # ---------------------------------------------------------------------------
 # 1. Feed Browsing (`douyin-ctl.py feed`)
 # ---------------------------------------------------------------------------
@@ -1618,6 +2107,40 @@ def _coerce_bool_flag(val: Any) -> Optional[bool]:
         return int(val) == 1
     except (TypeError, ValueError):
         return None
+
+
+def _normalize_duration_sec(
+    dom_duration: Any = None,
+    fiber: Optional[Dict[str, Any]] = None,
+) -> Optional[float]:
+    """Normalize feed video duration into seconds (float rounded to 2 decimals) or None."""
+    if dom_duration is not None and not isinstance(dom_duration, bool):
+        try:
+            d = float(dom_duration)
+            if math.isfinite(d) and d > 0.0:
+                return round(d, 2)
+        except (TypeError, ValueError):
+            pass
+    f = fiber if isinstance(fiber, dict) else {}
+    raw_f_dur = f.get("duration")
+    if raw_f_dur is not None and not isinstance(raw_f_dur, bool):
+        try:
+            d = float(raw_f_dur)
+            if math.isfinite(d) and d > 0.0:
+                if isinstance(raw_f_dur, int) and d > 3600.0:
+                    return round(d / 1000.0, 2)
+                return round(d, 2)
+        except (TypeError, ValueError):
+            pass
+    raw_f_ms = f.get("duration_ms")
+    if raw_f_ms is not None and not isinstance(raw_f_ms, bool):
+        try:
+            dms = float(raw_f_ms)
+            if math.isfinite(dms) and dms > 0.0:
+                return round(dms / 1000.0, 2)
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def parse_feed_item_snapshot(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -1657,6 +2180,7 @@ def parse_feed_item_snapshot(raw: Dict[str, Any]) -> Dict[str, Any]:
     author = str(fiber.get("author") or raw.get("author") or "").strip()[:60]
     author_sec_uid = str(fiber.get("author_sec_uid") or raw.get("author_sec_uid") or "").strip()
     title = str(fiber.get("title") or raw.get("title") or "").strip()[:200]
+    duration = _normalize_duration_sec(raw.get("duration"), fiber=fiber)
 
     digg_count = (
         fiber["digg_count"]
@@ -1706,6 +2230,7 @@ def parse_feed_item_snapshot(raw: Dict[str, Any]) -> Dict[str, Any]:
         "author": author,
         "author_sec_uid": author_sec_uid,
         "title": title,
+        "duration": duration,
         "is_liked": is_liked,
         "digg_count": digg_count,
         "is_collected": is_collected,
@@ -1768,6 +2293,10 @@ def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
                 if (it && typeof it === 'object' && (it.awemeId || it.aweme_id || it.stats || it.authorInfo)) {
                     const stats = it.stats || it.statistics || {};
                     const auth = it.authorInfo || it.author || {};
+                    const vidObj = it.video || {};
+                    const rawDur = it.duration !== undefined
+                        ? it.duration
+                        : (vidObj.duration !== undefined ? vidObj.duration : null);
                     return {
                         aweme_id: String(it.awemeId || it.aweme_id || '').trim(),
                         aweme_type: it.awemeType !== undefined ? it.awemeType : it.aweme_type,
@@ -1775,6 +2304,7 @@ def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
                         title: safe(String(it.desc || '').trim(), 200),
                         author: safe(String(auth.nickname || '').trim(), 60),
                         author_sec_uid: String(auth.secUid || auth.sec_uid || '').trim(),
+                        duration_ms: rawDur,
                         follow_status: auth.followStatus !== undefined ? auth.followStatus : auth.follow_status,
                         follower_status: auth.followerStatus !== undefined ? auth.followerStatus : auth.follower_status,
                         digg_count: stats.diggCount !== undefined ? stats.diggCount : stats.digg_count,
@@ -1803,6 +2333,10 @@ def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
         const collectEl = active.querySelector('[data-e2e="video-player-collect"]');
         const commentEl = active.querySelector('[data-e2e="feed-comment-icon"]');
         const shareEl = active.querySelector('[data-e2e="video-player-share"]');
+        const vidEl = active.querySelector('video');
+        const domDur = (vidEl && Number.isFinite(vidEl.duration) && vidEl.duration > 0)
+            ? +vidEl.duration.toFixed(2)
+            : null;
         const hasCarousel = Boolean(active.querySelector('.dySwiperSlide, [data-e2e="note-detail"]'));
         const bodyTxt = safe((active.innerText || '').trim(), 240);
         return {
@@ -1810,6 +2344,7 @@ def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             url: location.href,
             fiber,
             aweme_id: vid,
+            duration: domDur,
             has_live_el: isLiveEl,
             live_hint_text: bodyTxt,
             author: authorEl ? safe((authorEl.innerText || '').trim().replace(/^@/, ''), 60) : '',
@@ -1898,7 +2433,61 @@ def _advance_one_feed_item(cdp: cdpmod.CDPClient, direction: str = "next") -> Tu
     return False, f"stuck_{direction}", cur2
 
 
-def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+def _format_browse_feed_item(item: Dict[str, Any], dwell_sec: float) -> Dict[str, Any]:
+    """Project a hydrated feed item snapshot into the compact browse item schema."""
+    return {
+        "aweme_id": str(item.get("aweme_id") or "").strip(),
+        "type": str(item.get("type") or ("live" if item.get("is_live") else "video")),
+        "url": str(item.get("url") or ""),
+        "title": str(item.get("title") or ""),
+        "author": str(item.get("author") or ""),
+        "author_sec_uid": str(item.get("author_sec_uid") or ""),
+        "duration": item.get("duration"),
+        "digg_count": item.get("digg_count"),
+        "comment_count": item.get("comment_count"),
+        "collect_count": item.get("collect_count"),
+        "is_live": bool(item.get("is_live", False)),
+        "dwell_sec": round(max(0.0, float(dwell_sec)), 2),
+    }
+
+
+def _dwell_with_budget(
+    target_sec: float,
+    budget: cdpmod.TaskBudget,
+    stage: str = "feed_browse",
+    detail: str = "",
+) -> float:
+    """Sleep naturally up to target_sec while honoring TaskBudget timeout and stderr heartbeats."""
+    if target_sec <= 0.0 or budget.expired():
+        return 0.0
+    eff = budget.cap_timeout(target_sec)
+    if eff <= 0.0:
+        return 0.0
+    slept = 0.0
+    hb = budget.heartbeat_s
+    if hb > 0.0 and eff > hb:
+        rem = eff
+        while rem > 0.0:
+            if budget.expired():
+                break
+            chunk = min(rem, hb, budget.cap_timeout(rem))
+            if chunk <= 0.0:
+                break
+            time.sleep(chunk)
+            slept += chunk
+            rem -= chunk
+            if rem > 0.0:
+                budget.beat(stage, detail)
+    else:
+        time.sleep(eff)
+        slept = eff
+    return round(slept, 2)
+
+
+def run_feed(
+    args: argparse.Namespace,
+    budget: Optional[cdpmod.TaskBudget] = None,
+) -> Tuple[Dict[str, Any], int]:
     t0 = time.time()
     source = getattr(args, "source", "recommend")
     url_map = {
@@ -1912,6 +2501,28 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     skip_live = bool(getattr(args, "skip_live", True))
     do_park = bool(getattr(args, "park", False))
 
+    raw_browse = int(getattr(args, "browse", 0) or 0)
+    if raw_browse < 0:
+        return {"ok": False, "error": f"invalid_browse_count:{raw_browse}"}, cdpmod.EXIT_INVALID_ARG
+    browse_mode = raw_browse >= 1
+    requested_n = max(1, min(BROWSE_MAX_ITEMS, raw_browse)) if browse_mode else 0
+
+    min_dwell, max_dwell = (1.8, 4.0)
+    eff_budget: Optional[cdpmod.TaskBudget] = budget
+    if browse_mode:
+        try:
+            min_dwell, max_dwell = parse_dwell_range(
+                getattr(args, "dwell", DEFAULT_BROWSE_DWELL)
+            )
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}, cdpmod.EXIT_INVALID_ARG
+        if eff_budget is None:
+            raw_timeout = getattr(args, "timeout", None)
+            timeout_s = DEFAULT_BROWSE_TIMEOUT if raw_timeout is None else max(0.0, float(raw_timeout))
+            raw_hb = getattr(args, "heartbeat", None)
+            heartbeat_s = DEFAULT_BROWSE_HEARTBEAT if raw_hb is None else max(0.0, float(raw_hb))
+            eff_budget = cdpmod.TaskBudget(timeout_s=timeout_s, heartbeat_s=heartbeat_s)
+
     work_tab = cdpmod.get_work_tab()
     cdp = cdpmod.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     try:
@@ -1923,7 +2534,7 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         elif source == "friend" and "/friend" in cur_url:
             already_on_feed = bool(read_active_feed_item(cdp).get("found"))
         elif source == "recommend" and "douyin.com" in cur_url and "/jingxuan" not in cur_url and not any(
-            seg in cur_url for seg in ("/video/", "/note/", "/user/", "/search/", "/chat", "/follow", "/friend")
+            seg in cur_url for seg in ("/video/", "/note/", "/user/", "/search/", "/chat", "/follow", "/friend", "/hot")
         ):
             already_on_feed = bool(read_active_feed_item(cdp).get("found"))
 
@@ -1931,8 +2542,13 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             cdp.pause_media()
             cdp.call("Page.navigate", {"url": feed_url}, timeout=20.0)
             clicked_nav = False
-            dl = time.time() + 15.0
+            nav_wait = eff_budget.cap_timeout(15.0) if (browse_mode and eff_budget is not None) else 15.0
+            dl = time.time() + nav_wait
             while time.time() < dl:
+                if browse_mode and eff_budget is not None:
+                    if eff_budget.expired():
+                        break
+                    eff_budget.beat("feed_browse", "navigating")
                 time.sleep(0.30)
                 try:
                     if read_active_feed_item(cdp).get("found"):
@@ -1951,8 +2567,197 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                                 clicked_nav = True
                 except Exception:
                     pass
-            time.sleep(0.6)
+            if not (browse_mode and eff_budget is not None and eff_budget.expired()):
+                time.sleep(0.6)
 
+        if browse_mode:
+            assert eff_budget is not None
+
+            def _maybe_park() -> Optional[Dict[str, Any]]:
+                if not do_park:
+                    return None
+                try:
+                    return cdpmod.park_work_and_refocus_chat(cdp, cdp.target_id)
+                except Exception as pe:
+                    return {"parked": False, "error": repr(pe)[:160]}
+
+            def _safety_abort_if_needed(collected: List[Dict[str, Any]], skipped: int) -> Optional[Tuple[Dict[str, Any], int]]:
+                s = cdpmod.check_safety(cdp)
+                if not (s.get("captcha_detected") or s.get("login_expired")):
+                    return None
+                reason = "captcha_detected" if s.get("captcha_detected") else "login_expired"
+                cdpmod.log_safety_pause(f"feed_{reason}", f"url={s.get('url', '')}")
+                cdp.pause_media()
+                park_info = _maybe_park()
+                return {
+                    "ok": False,
+                    "mode": "browse",
+                    "source": source,
+                    "reused_feed_page": already_on_feed,
+                    "error": reason,
+                    "safety": s,
+                    "requested": requested_n,
+                    "returned": len(collected),
+                    "items": collected,
+                    "item": collected[-1] if collected else None,
+                    "skipped_lives": skipped,
+                    "timed_out": eff_budget.timed_out,
+                    "park": park_info,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                }, cdpmod.EXIT_CAPTCHA_OR_AUTH
+
+            items: List[Dict[str, Any]] = []
+            seen_ids: set = set()
+            seen_sigs: set = set()
+            skipped_lives = 0
+
+            aborted = _safety_abort_if_needed(items, skipped_lives)
+            if aborted is not None:
+                return aborted
+
+            cdp.pause_media()
+
+            def _is_duplicate(cand: Dict[str, Any]) -> bool:
+                aid = str(cand.get("aweme_id") or "").strip()
+                if aid:
+                    return aid in seen_ids
+                sig = _feed_item_signature(cand)
+                return bool(sig and sig in seen_sigs)
+
+            def _mark_seen(cand: Dict[str, Any]) -> None:
+                aid = str(cand.get("aweme_id") or "").strip()
+                if aid:
+                    seen_ids.add(aid)
+                sig = _feed_item_signature(cand)
+                if sig:
+                    seen_sigs.add(sig)
+
+            def _skip_live_rooms(cur: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Tuple[Dict[str, Any], int]]]:
+                nonlocal skipped_lives
+                live_skips = 0
+                while skip_live and cur.get("found") and cur.get("is_live") and live_skips < 4:
+                    if eff_budget.expired():
+                        break
+                    live_skips += 1
+                    skipped_lives += 1
+                    _dwell_with_budget(
+                        random.uniform(0.35, 0.75),
+                        eff_budget,
+                        "feed_browse",
+                        f"skip_live={skipped_lives}",
+                    )
+                    if eff_budget.expired():
+                        break
+                    moved_l, _, cur = _advance_one_feed_item(cdp, direction="next")
+                    cdp.pause_media()
+                    abort_l = _safety_abort_if_needed(items, skipped_lives)
+                    if abort_l is not None:
+                        return cur, abort_l
+                    if cur.get("found"):
+                        cur = _settle_feed_item_hydration(cdp, cur, max_wait_s=1.2)
+                    if not moved_l:
+                        break
+                return cur, None
+
+            # Item 1 (genuinely displayed on active feed UI)
+            current = _settle_feed_item_hydration(cdp, read_active_feed_item(cdp), max_wait_s=1.2)
+            current, abort_res = _skip_live_rooms(current)
+            if abort_res is not None:
+                return abort_res
+
+            if current.get("found") and not (skip_live and current.get("is_live")):
+                dwell_s = _dwell_with_budget(
+                    random.uniform(min_dwell, max_dwell),
+                    eff_budget,
+                    "feed_browse",
+                    f"item=1/{requested_n}",
+                )
+                entry = _format_browse_feed_item(current, dwell_sec=dwell_s)
+                items.append(entry)
+                _mark_seen(current)
+                eff_budget.beat(
+                    "feed_browse",
+                    f"item={len(items)}/{requested_n} aweme_id={entry['aweme_id'] or 'unknown'}",
+                    force=True,
+                )
+
+            # Items 2..N: genuinely advance one item at a time in the live UI
+            consecutive_dups = 0
+            while len(items) < requested_n:
+                if eff_budget.expired():
+                    break
+                moved, _, current = _advance_one_feed_item(cdp, direction="next")
+                cdp.pause_media()
+
+                abort_step = _safety_abort_if_needed(items, skipped_lives)
+                if abort_step is not None:
+                    return abort_step
+
+                if not moved or not current.get("found"):
+                    break
+
+                current = _settle_feed_item_hydration(cdp, current, max_wait_s=1.2)
+                current, abort_live = _skip_live_rooms(current)
+                if abort_live is not None:
+                    return abort_live
+
+                if not current.get("found") or (skip_live and current.get("is_live")):
+                    break
+
+                if _is_duplicate(current):
+                    consecutive_dups += 1
+                    if consecutive_dups >= 3 or eff_budget.expired():
+                        break
+                    _dwell_with_budget(
+                        random.uniform(0.35, 0.70),
+                        eff_budget,
+                        "feed_browse",
+                        "dedupe_advance",
+                    )
+                    continue
+
+                consecutive_dups = 0
+                dwell_s = _dwell_with_budget(
+                    random.uniform(min_dwell, max_dwell),
+                    eff_budget,
+                    "feed_browse",
+                    f"item={len(items) + 1}/{requested_n}",
+                )
+                entry = _format_browse_feed_item(current, dwell_sec=dwell_s)
+                items.append(entry)
+                _mark_seen(current)
+                eff_budget.beat(
+                    "feed_browse",
+                    f"item={len(items)}/{requested_n} aweme_id={entry['aweme_id'] or 'unknown'}",
+                    force=True,
+                )
+
+            cdp.pause_media()
+            diag: Dict[str, Any] = {}
+            if not items:
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "feed_browse_empty",
+                    hint={"source": source, "requested": requested_n, "timed_out": eff_budget.timed_out},
+                )
+            park_info = _maybe_park()
+            return {
+                "ok": bool(items),
+                "mode": "browse",
+                "source": source,
+                "reused_feed_page": already_on_feed,
+                "requested": requested_n,
+                "returned": len(items),
+                "items": items,
+                "item": items[-1] if items else None,
+                "skipped_lives": skipped_lives,
+                "timed_out": eff_budget.timed_out,
+                "park": park_info,
+                "ms": round((time.time() - t0) * 1000, 1),
+                **diag,
+            }, (cdpmod.EXIT_OK if items else cdpmod.EXIT_FAILED_DEFINITE)
+
+        # Legacy single-item / --next / --prev mode (100% backward compatible)
         safety = cdpmod.check_safety(cdp)
         if safety["captcha_detected"] or safety["login_expired"]:
             reason = "captcha_detected" if safety["captcha_detected"] else "login_expired"
@@ -2001,6 +2806,221 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "ms": round((time.time() - t0) * 1000, 1),
         }, (cdpmod.EXIT_OK if current.get("found") else cdpmod.EXIT_FAILED_DEFINITE)
     finally:
+        cdp.close()
+
+
+# ---------------------------------------------------------------------------
+# 1B. Read-Only Hotboard (`douyin-ctl.py hotboard`)
+# ---------------------------------------------------------------------------
+
+
+def _read_hotboard_dom_fallback(
+    cdp: cdpmod.CDPClient,
+    limit: int = DEFAULT_HOTBOARD_LIMIT,
+) -> List[Dict[str, Any]]:
+    raw_links = cdp.eval_js("""(() => {
+        const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
+        const container = document.querySelector('[data-e2e="feed-right-list-container"]');
+        const links = container
+            ? [...container.querySelectorAll('li a[href*="/hot/"]')]
+            : [...document.querySelectorAll('a[href*="/hot/"]')].filter(
+                a => !a.closest('#douyin-header, header, nav, [data-e2e="douyin-navigation"]')
+              );
+        const out = [];
+        for (let i = 0; i < links.length; i++) {
+            const a = links[i];
+            const href = a.getAttribute('href') || '';
+            const li = a.closest('li') || a;
+            const text = safe((a.innerText || '').trim().replace(/\\s+/g, ' '), 160);
+            const rowText = safe((li.innerText || '').trim().replace(/\\s+/g, ' '), 220);
+            out.push({
+                dom_index: i,
+                href,
+                text,
+                row_text: rowText,
+            });
+        }
+        return out;
+    })()""")
+    if not isinstance(raw_links, list):
+        return []
+    return parse_hotboard_dom_links(raw_links, limit=limit)
+
+
+def run_hotboard(
+    args: argparse.Namespace,
+    budget: Optional[cdpmod.TaskBudget] = None,
+) -> Tuple[Dict[str, Any], int]:
+    """
+    Read-only Douyin hotboard (/hot) fetcher on work Tab.
+    Immediately calls Network.getResponseBody upon Network.loadingFinished inside the poll loop
+    so /hot's auto-playing feed video stream cannot evict XHR bodies from the 8MB CDP buffer.
+    Falls back to `[data-e2e="feed-right-list-container"] li a[href*="/hot/"]` DOM links if XHR unavailable.
+    """
+    t0 = time.time()
+    limit = max(1, min(HOTBOARD_MAX_LIMIT, int(getattr(args, "limit", DEFAULT_HOTBOARD_LIMIT) or DEFAULT_HOTBOARD_LIMIT)))
+    include_trending = bool(getattr(args, "include_trending", False))
+    no_park = bool(getattr(args, "no_park", False))
+
+    eff_budget = budget
+    if eff_budget is None:
+        raw_timeout = getattr(args, "timeout", None)
+        timeout_s = DEFAULT_HOTBOARD_TIMEOUT if raw_timeout is None else max(0.0, float(raw_timeout))
+        raw_hb = getattr(args, "heartbeat", None)
+        heartbeat_s = DEFAULT_HOTBOARD_HEARTBEAT if raw_hb is None else max(0.0, float(raw_hb))
+        eff_budget = cdpmod.TaskBudget(timeout_s=timeout_s, heartbeat_s=heartbeat_s)
+
+    work_tab = cdpmod.get_work_tab()
+    cdp = cdpmod.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    hot_net = HotboardNetworkCapture(HOT_SEARCH_LIST_URL_RE)
+    park_info: Dict[str, Any] = {"parked": False, "skipped": no_park}
+    result_payload: Dict[str, Any] = {}
+
+    try:
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
+        cdp.bring_to_front()
+        cdp.pause_media()
+        cdp.events.clear()
+
+        eff_budget.beat("hotboard", "navigating")
+        nav_timeout = eff_budget.cap_timeout(20.0, floor_s=5.0) if eff_budget.deadline is not None else 20.0
+        cdp.call("Page.navigate", {"url": HOTBOARD_URL}, timeout=max(5.0, nav_timeout))
+
+        min_full_items = 10
+        wait_cap = eff_budget.cap_timeout(14.0) if eff_budget.deadline is not None else 14.0
+        poll_start = eff_budget.elapsed()
+        first_partial_el: Optional[float] = None
+        first_dom_el: Optional[float] = None
+        tick_idx = 0
+
+        while (eff_budget.elapsed() - poll_start) < wait_cap and not eff_budget.expired():
+            tick_idx += 1
+            cdp.pump_events(0.15)
+            hot_net.drain_and_fetch(cdp)
+            cdp.pause_media()
+            eff_budget.beat("hotboard", f"waiting_xhr payloads={len(hot_net.payloads)}")
+
+            if hot_net.has_full_payload(min_items=min_full_items):
+                cdp.pump_events(0.15)
+                hot_net.drain_and_fetch(cdp)
+                cdp.pause_media()
+                break
+
+            now_el = eff_budget.elapsed()
+            if hot_net.has_any_payload():
+                if first_partial_el is None:
+                    first_partial_el = now_el
+                elif (now_el - first_partial_el) >= 2.5:
+                    break
+            elif tick_idx % 4 == 0:
+                try:
+                    dom_count = int(cdp.eval_js(
+                        'document.querySelectorAll(\'[data-e2e="feed-right-list-container"] li a[href*="/hot/"]\').length',
+                        timeout=3.0,
+                    ) or 0)
+                    if dom_count > 0:
+                        if first_dom_el is None:
+                            first_dom_el = now_el
+                        elif (now_el - first_dom_el) >= 1.5:
+                            break
+                except Exception:
+                    pass
+
+        cdp.pause_media()
+        hot_net.drain_and_fetch(cdp)
+
+        safety = cdpmod.check_safety(cdp)
+        if safety.get("login_expired") and not safety.get("captcha_detected"):
+            cdp.pump_events(0.60)
+            hot_net.drain_and_fetch(cdp)
+            cdp.pause_media()
+            safety = cdpmod.check_safety(cdp)
+
+        if safety.get("captcha_detected") or safety.get("login_expired"):
+            reason = "captcha_detected" if safety.get("captcha_detected") else "login_expired"
+            cdpmod.log_safety_pause(f"hotboard_{reason}", f"url={safety.get('url', '')}")
+            result_payload = {
+                "ok": False,
+                "error": reason,
+                "safety": safety,
+                "timed_out": eff_budget.timed_out,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }
+            return result_payload, cdpmod.EXIT_CAPTCHA_OR_AUTH
+
+        cur_url = str(cdp.eval_js("location.href", timeout=5.0) or HOTBOARD_URL)
+        xhr_source = hot_net.records if hot_net.records else hot_net.payloads
+        parsed = parse_hotboard_payloads(
+            xhr_source,
+            limit=limit,
+            include_trending=include_trending,
+        )
+
+        if parsed["items"]:
+            result_payload = {
+                "ok": True,
+                "url": cur_url,
+                "source": "xhr",
+                "active_time": parsed["active_time"],
+                "count": len(parsed["items"]),
+                "total_available": parsed["total_available"],
+                "items": parsed["items"],
+                "trending": parsed["trending"],
+                "trending_desc": parsed["trending_desc"],
+                "timed_out": eff_budget.timed_out,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }
+            return result_payload, cdpmod.EXIT_OK
+
+        dom_items = _read_hotboard_dom_fallback(cdp, limit=limit)
+        if dom_items:
+            result_payload = {
+                "ok": True,
+                "url": cur_url,
+                "source": "dom",
+                "active_time": parsed["active_time"],
+                "count": len(dom_items),
+                "total_available": len(dom_items),
+                "items": dom_items,
+                "trending": parsed["trending"],
+                "trending_desc": parsed["trending_desc"],
+                "timed_out": eff_budget.timed_out,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }
+            return result_payload, cdpmod.EXIT_OK
+
+        diag = cdpmod.capture_failure_diag(
+            cdp,
+            "hotboard_empty",
+            hint={
+                "url": cur_url,
+                "xhr_payloads": len(hot_net.payloads),
+                "timed_out": eff_budget.timed_out,
+            },
+        )
+        result_payload = {
+            "ok": False,
+            "error": "hotboard_items_empty",
+            "url": cur_url,
+            "source": "none",
+            "active_time": "",
+            "count": 0,
+            "total_available": 0,
+            "items": [],
+            "trending": [],
+            "trending_desc": "",
+            "timed_out": eff_budget.timed_out,
+            "ms": round((time.time() - t0) * 1000, 1),
+            **diag,
+        }
+        return result_payload, cdpmod.EXIT_FAILED_DEFINITE
+    finally:
+        if not no_park:
+            try:
+                park_info = cdpmod.park_work_and_refocus_chat(cdp, cdp.target_id)
+            except Exception as pe:
+                park_info = {"parked": False, "error": repr(pe)[:160]}
+        result_payload["park"] = park_info
         cdp.close()
 
 
@@ -4457,16 +5477,32 @@ def _follow_handler(args: argparse.Namespace) -> None:
 def register_browse_subparsers(subparsers: Any) -> None:
     p_feed = subparsers.add_parser(
         "feed",
-        help="刷推荐流/关注流（work Tab，读当前条摘要 + 校验切条 + 自动跳过直播）",
+        help="刷推荐流/关注流（work Tab，支持单条与 --browse N 拟人连续浏览 + 自动跳过直播）",
     )
     p_feed.add_argument("--source", choices=["recommend", "follow", "friend"], default="recommend", help="信息流来源（recommend / follow / friend，默认 recommend）")
     p_feed.add_argument("--next", type=int, default=0, help="向下刷 N 条（校验 vid 切换）")
     p_feed.add_argument("--prev", type=int, default=0, help="向上回刷 N 条")
+    p_feed.add_argument("--browse", type=int, default=0, help="拟人顺序连续浏览 N 条（1..12，逐条真实翻页并随机停留；默认 0 保持单条行为）")
+    p_feed.add_argument("--dwell", default=DEFAULT_BROWSE_DWELL, help="连续浏览每条随机停留秒数范围 min,max（默认 1.8,4.0）")
+    p_feed.add_argument("--timeout", type=float, default=DEFAULT_BROWSE_TIMEOUT, help="连续浏览总超时秒数（默认 90.0，0=不限）")
+    p_feed.add_argument("--heartbeat", type=float, default=DEFAULT_BROWSE_HEARTBEAT, help="stderr 进度心跳间隔秒数（默认 5.0，0=关闭，stdout 保持纯 JSON）")
     p_feed.add_argument("--skip-live", action="store_true", default=True, help="遇直播间自动跳过（默认开启）")
     p_feed.add_argument("--no-skip-live", dest="skip_live", action="store_false", help="不跳过直播间")
     p_feed.add_argument("--park", action="store_true", default=False, help="刷完后立即停泊回 about:blank")
     p_feed.add_argument("--no-lock", action="store_true", default=False)
     p_feed.set_defaults(fn=_wrap_handler("feed", run_feed))
+
+    p_hot = subparsers.add_parser(
+        "hotboard",
+        help="只读拉取抖音实时热榜（/hot 路由，即时 XHR 抓取 + DOM 兜底，work Tab）",
+    )
+    p_hot.add_argument("--limit", type=int, default=DEFAULT_HOTBOARD_LIMIT, help="返回热榜条数（默认 20，上限 60）")
+    p_hot.add_argument("--include-trending", action="store_true", default=False, help="附带实时上升热点（trending_list）")
+    p_hot.add_argument("--no-park", action="store_true", default=False)
+    p_hot.add_argument("--timeout", type=float, default=DEFAULT_HOTBOARD_TIMEOUT, help="总超时秒数（默认 25.0，0=不限）")
+    p_hot.add_argument("--heartbeat", type=float, default=DEFAULT_HOTBOARD_HEARTBEAT, help="stderr 进度心跳间隔秒数（默认 5.0，0=关闭）")
+    p_hot.add_argument("--no-lock", action="store_true", default=False)
+    p_hot.set_defaults(fn=_wrap_handler("hotboard", run_hotboard))
 
     p_prof = subparsers.add_parser(
         "profile",
