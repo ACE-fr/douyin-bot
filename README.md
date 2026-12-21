@@ -84,22 +84,22 @@ chmod 600 /var/lib/seestars/send.env
 | 场景 | 命令示例 |
 | :--- | :--- |
 | **状态体检与 `/chat` 自愈** | `./bin/douyin-ctl.py status [--ensure-chat]`<br>`./bin/douyin-ctl.py ensure-chat` 或 `./bin/healthcheck.py` |
-| **巡检私信/群未读** | `./bin/douyin-ctl.py check-inbox` |
+| **巡检私信/群未读（真实未读与火花热度分离 + 搜索态自愈）** | `./bin/douyin-ctl.py check-inbox`<br>严格区分真实未读 `unread` / `muted_unread` 与火花天数 `heat_days`，自动退出卡滞的 `/chat` 搜索态 |
 | **读会话消息（支持滚动查会话与上翻历史）** | `./bin/douyin-ctl.py read-chat "示例群聊" --limit 15 [--scroll-up 2]` |
 | **发送私聊 / 群聊（支持文本与本地图片）** | `./bin/douyin-ctl.py say "示例群聊" "收到啦"`<br>`./bin/douyin-ctl.py say "示例好友" --image /tmp/demo.png` |
 | **单条消息引用回复 / 群聊真艾特** | `./bin/douyin-ctl.py say "示例群聊" "看到了" --quote <msg_id\|片段\|last_other>`<br>`./bin/douyin-ctl.py say "示例群聊" "快看这个" --mention "群成员昵称"` |
 | **仅演练私聊 / 发图（dry-run 绝不自动上传）** | `./bin/douyin-ctl.py reply --chat "示例群聊" --quote last_other --text "演练"`<br>`./bin/douyin-ctl.py reply --chat "示例好友" --image /tmp/demo.png` |
-| **私聊/群聊消息表情回应与撤回本人消息（默认 dry-run）** | `./bin/douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 [--send]`<br>`./bin/douyin-ctl.py chat-recall "示例好友" --target last_me [--send]` |
+| **私聊/群聊消息表情回应与撤回本人消息（默认 dry-run）** | `./bin/douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 [--send]`<br>`./bin/douyin-ctl.py chat-recall "示例好友" --target last_me [--send]`（`finally` 自动校验并收起右键浮窗） |
 | **从创作者主页发起私信（不破坏双 Tab 隔离）** | `./bin/douyin-ctl.py dm-user <sec_uid或主页URL> [--no-park]` |
-| **互动通知（赞 / 评论 / @我 / 新粉丝）** | `./bin/douyin-ctl.py notifications [--category all\|like\|comment\|at\|follow] [--limit 20] [--unread-only]` |
-| **搜索找人（精确匹配校验）与搜索作品** | `./bin/douyin-ctl.py search "关键词" --type user --limit 5`<br>`./bin/douyin-ctl.py search "关键词" --limit 10`（含 `author_sec_uid`/`author_unique_id`） |
-| **主页详情与多 Tab（作品 / 喜欢 / 收藏）** | `./bin/douyin-ctl.py profile self --limit 10`<br>`./bin/douyin-ctl.py profile <sec_uid> --tab posts\|likes\|favorites --limit 10` |
+| **互动通知（区分 4 类子事件与关系标签）** | `./bin/douyin-ctl.py notifications [--category all\|like\|comment\|at\|follow] [--limit 20] [--unread-only]`<br>透出 `subtype`（`comment_work`/`reply_comment`/`like_work`/`like_comment`）、`action_label`、`relation_label` |
+| **搜索找人（精确匹配校验）与搜索作品** | `./bin/douyin-ctl.py search "关键词" --type user --limit 5`（含 `total_favorited`/`is_private`）<br>`./bin/douyin-ctl.py search "关键词" --limit 10`（含 `author_sec_uid`/`author_unique_id`） |
+| **主页详情与多 Tab（作品 / 喜欢 / 收藏）** | `./bin/douyin-ctl.py profile self --limit 10`（含总 `aweme_count` 与 `public_aweme_count`/`private_aweme_count`）<br>`./bin/douyin-ctl.py profile <sec_uid> --tab posts\|likes\|favorites --limit 10` |
 | **关注 / 取消关注博主（幂等防误切，默认 dry-run）** | `./bin/douyin-ctl.py follow <sec_uid或URL> --task-id f1 [--unfollow] [--send]` |
-| **刷信息流（推荐/关注/朋友，自动跳过直播）** | `./bin/douyin-ctl.py feed --source recommend`<br>`./bin/douyin-ctl.py feed --next 1 --skip-live` |
-| **全量只读看作品（单次加载自动判图文/视频/长文 `/article/`）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--type auto\|note\|video\|article] [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]` |
-| **极速评论巡检与楼中楼子回复（零翻图/零抽帧）** | `./bin/douyin-ctl.py comments <aweme_id或URL> --limit 20 [--with-replies] [--replies-of <cid>]`<br>明确区分返回 `comment_count` / `xhr_total` / `returned_top_level` / `has_more` / `reply_threads_attached` |
+| **刷信息流（Fiber 精确整数计数 + 前后切换水合等待）** | `./bin/douyin-ctl.py feed --source recommend`<br>`./bin/douyin-ctl.py feed --next 1 --skip-live` / `--prev 1` |
+| **全量只读看作品（紧凑 JSON + 完整互动统计与发布时间）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--type auto\|note\|video\|article] [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]`<br>顶层透出 `digg_count`/`comment_count`/`collect_count`/`share_count`/`create_time`/`author_follower_count` |
+| **极速评论巡检与楼中楼子回复（紧凑 JSON、零翻图/零抽帧）** | `./bin/douyin-ctl.py comments <aweme_id或URL> --limit 20 [--with-replies] [--replies-of <cid>]`<br>明确区分 `comment_count`/`xhr_total`/`returned_top_level`/`has_more`/`reply_threads_attached`（网页端无按时间排序时返回 `sort_not_supported_on_web`） |
 | **作品评论 / 楼中楼回复（含限评预检与错误码翻译）** | `./bin/douyin-ctl.py comment <ID> "文案" --task-id t1 [--type auto\|note\|video\|article] [--reply-to <cid\|作者\|片段>] [--timeout 45] [--heartbeat 5] [--send]` |
-| **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]` |
+| **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`（自动过滤 `OPTIONS` 预检并精准识别风控空 200 响应） |
 | **同作品一次加载串行赞/藏/评（透出可读错误原因）** | `./bin/douyin-ctl.py engage <ID> --like --favorite --comment "文案" --task-id t1 [--type auto\|note\|video\|article] [--reuse-if-loaded] [--send]` |
 | **拟人分段惯性滚动** | `./bin/douyin-ctl.py scroll down 420 [--target CSS/@eN] [--at x,y]` |
 | **停泊 work Tab 释放资源** | `./bin/douyin-ctl.py park-work` |

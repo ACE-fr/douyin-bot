@@ -102,6 +102,45 @@ EMOJI_ALIAS_GROUPS: List[Tuple[str, ...]] = [
 # Pure Helpers (Testable Offline)
 # ---------------------------------------------------------------------------
 
+def normalize_inbox_conversation(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Pure helper normalizing one inbox conversation row extracted from /chat or IM drawer DOM.
+    Ensures:
+      - Real numeric `unread` comes ONLY from explicit unread badge selectors (never 🔥 streak/heat).
+      - `muted_unread` is an explicit boolean from the muted unread dot badge.
+      - `heat_days` (🔥 streak counter from .commonStreaknormalText) is separated cleanly as int.
+    """
+    if not isinstance(row, dict):
+        return None
+    name = str(row.get("name") or "").strip()
+    if not name:
+        return None
+    raw_unread = str(row.get("unread") or "").strip()
+    unread = raw_unread if re.fullmatch(r"[1-9]\d{0,2}\+?|99\+", raw_unread) else ""
+    muted_unread = bool(row.get("muted_unread", False))
+    raw_heat = row.get("heat_days")
+    heat_days: Optional[int] = None
+    if isinstance(raw_heat, int) and not isinstance(raw_heat, bool) and raw_heat > 0:
+        heat_days = raw_heat
+    elif isinstance(raw_heat, str) and re.fullmatch(r"\d{1,6}", raw_heat.strip()):
+        val = int(raw_heat.strip())
+        if val > 0:
+            heat_days = val
+
+    out: Dict[str, Any] = {
+        "name": name[:80],
+        "unread": unread,
+        "muted_unread": muted_unread,
+        "time": str(row.get("time") or "").strip()[:40],
+        "preview": str(row.get("preview") or "").strip()[:90],
+    }
+    if heat_days is not None:
+        out["heat_days"] = heat_days
+    if row.get("is_group") is not None:
+        out["is_group"] = bool(row.get("is_group"))
+    return out
+
+
 def build_share_work_info(parsed_content: Any) -> Optional[Dict[str, Any]]:
     """Parse Douyin IM share-aweme message JSON (type 77) into structured work info."""
     if isinstance(parsed_content, str):
@@ -557,10 +596,94 @@ def _dispatch_inertial_wheel(cdp: Any, x: float, y: float, delta_y: int) -> None
         time.sleep(random.uniform(0.025, 0.055))
 
 
+def exit_chat_search_mode_if_open(cdp: Any) -> bool:
+    """
+    Exit Douyin /chat sidebar search mode if active by clicking .searchSearchInputsearch_cancel ("取消").
+    In Douyin Web /chat, pressing Escape or clearing the search box leaves .searchSearchPanelsearch_result
+    masking .componentsLeftPanelboxList (display: none -> all conversation items 0x0) until "取消" is clicked.
+    Returns True if search mode was active and exited cleanly, False otherwise.
+    """
+    probe_js = """(() => {
+        const isVis = (el) => {
+            if (!el) return false;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+        };
+        let cancelBtn = document.querySelector('.searchSearchInputsearch_cancel');
+        if (!isVis(cancelBtn)) {
+            const hdr = document.querySelector('.LeftPanelHeaderheader');
+            cancelBtn = hdr ? [...hdr.querySelectorAll('div,span,button')].find(e => (e.innerText || '').trim() === '取消' && isVis(e)) : null;
+        }
+        const searchPanel = document.querySelector('.searchSearchPanelsearch_result');
+        const panelVis = isVis(searchPanel);
+        const boxList = document.querySelector('.componentsLeftPanelboxList');
+        const listHidden = Boolean(boxList && getComputedStyle(boxList).display === 'none');
+        const inSearchMode = Boolean(isVis(cancelBtn) || panelVis || listHidden);
+        let cancelPt = null;
+        if (cancelBtn && isVis(cancelBtn)) {
+            const r = cancelBtn.getBoundingClientRect();
+            cancelPt = {x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)};
+        }
+        return {in_search_mode: inSearchMode, panel_vis: panelVis, list_hidden: listHidden, cancel_pt: cancelPt};
+    })()"""
+    try:
+        st = cdp.eval_js(probe_js)
+    except Exception:
+        return False
+    if not isinstance(st, dict) or not st.get("in_search_mode"):
+        return False
+
+    pt = st.get("cancel_pt")
+    try:
+        if isinstance(pt, dict) and pt.get("x") is not None and pt.get("y") is not None:
+            if hasattr(cdp, "human_click"):
+                cdp.human_click(pt["x"], pt["y"])
+            else:
+                cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["x"], "y": pt["y"]})
+                time.sleep(0.03)
+                cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": pt["x"], "y": pt["y"], "button": "left", "clickCount": 1})
+                time.sleep(0.03)
+                cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": pt["x"], "y": pt["y"], "button": "left", "clickCount": 1})
+        else:
+            cdp.eval_js("""(() => {
+                const btn = document.querySelector('.searchSearchInputsearch_cancel')
+                    || [...document.querySelectorAll('.LeftPanelHeaderheader div, .LeftPanelHeaderheader span, .LeftPanelHeaderheader button')]
+                        .find(e => (e.innerText || '').trim() === '取消');
+                if (btn) { btn.click(); return true; }
+                return false;
+            })()""")
+    except Exception:
+        pass
+
+    dl = time.time() + 1.0
+    while time.time() < dl:
+        time.sleep(0.12)
+        try:
+            after = cdp.eval_js(probe_js)
+        except Exception:
+            break
+        if isinstance(after, dict) and not after.get("in_search_mode"):
+            return True
+    # Final JS .click() fallback if mouse click didn't exit search mode
+    try:
+        cdp.eval_js("""(() => {
+            const btn = document.querySelector('.searchSearchInputsearch_cancel');
+            if (btn) { btn.click(); return true; }
+            return false;
+        })()""")
+        time.sleep(0.20)
+        after2 = cdp.eval_js(probe_js)
+        return bool(isinstance(after2, dict) and not after2.get("in_search_mode"))
+    except Exception:
+        return False
+
+
 def _try_search_conversation(cdp: Any, chat_name: str) -> Optional[Dict[str, Any]]:
     """
     Fallback: if /chat exposes a sidebar search input, type chat_name, locate matching entry,
-    click it, and return the open result. Always clears the search box cleanly if not found.
+    click it, and return the open result. Always exits /chat search mode via "取消" cleanly.
     """
     sels_json = json.dumps(CHAT_SEARCH_INPUT_SELECTORS)
     inp = cdp.eval_js(f"""(() => {{
@@ -581,6 +704,7 @@ def _try_search_conversation(cdp: Any, chat_name: str) -> Optional[Dict[str, Any
     if not inp:
         return None
 
+    opened_result: Optional[Dict[str, Any]] = None
     try:
         if hasattr(cdp, "human_click"):
             cdp.human_click(inp["x"], inp["y"])
@@ -602,19 +726,20 @@ def _try_search_conversation(cdp: Any, chat_name: str) -> Optional[Dict[str, Any
             opened = _click_and_wait_conversation_open(cdp, pt, chat_name)
             if opened.get("ok"):
                 opened["found_via"] = "search"
-                return opened
+                opened_result = opened
+                return opened_result
 
-        # Clean up search input if not found
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-        time.sleep(0.05)
+        # Clear input text on miss before exiting search mode via .searchSearchInputsearch_cancel
         cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
         cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
         cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
         cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
     except Exception:
         pass
-    return None
+    finally:
+        # Always restore left conversation list (.componentsLeftPanelboxList) by clicking "取消" if still in search mode
+        exit_chat_search_mode_if_open(cdp)
+    return opened_result
 
 
 def ensure_conversation_open(
@@ -626,14 +751,18 @@ def ensure_conversation_open(
     Ensure the specified conversation is open on the /chat tab.
     Lookup order:
       1. Already open check
-      2. Visible left sidebar list (fast path)
-      3. Smooth inertial scroll of left sidebar conversation list (down, and back to top if initially scrolled)
-      4. /chat sidebar search input fallback (if present)
+      2. Self-heal any sticky /chat search mode (.searchSearchInputsearch_cancel)
+      3. Visible left sidebar list (fast path)
+      4. Smooth inertial scroll of left sidebar conversation list (down, and back to top if initially scrolled)
+      5. /chat sidebar search input fallback (if present)
     """
     cur_title = str(cdp.eval_js("document.title || ''") or "").strip()
     has_list = bool(cdp.eval_js("Boolean(document.querySelector('.messageMessageListlist'))"))
     if cur_title == chat_name and has_list:
         return {"ok": True, "already_open": True, "found_via": "already_open", "title": cur_title}
+
+    # Self-heal sticky search mode so .componentsLeftPanelboxList is visible again
+    exit_chat_search_mode_if_open(cdp)
 
     # Fast path: currently visible in left sidebar
     pt = _find_visible_conversation_point(cdp, chat_name)
@@ -1351,9 +1480,7 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
                 break
 
         if not reply_btn:
-            # Dismiss menu if any
-            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+            dismiss_context_menu(cdp)
             return {"ok": False, "error": "quote_reply_menu_not_found"}
 
         # Click "回复"
@@ -1373,6 +1500,7 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
                 break
 
         if not bar.get("active"):
+            dismiss_context_menu(cdp)
             return {"ok": False, "error": "quote_preview_bar_not_mounted"}
 
         return {
@@ -1382,6 +1510,8 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
             "quoted_preview": bar.get("text") or "",
         }
     finally:
+        if _is_context_menu_open(cdp):
+            dismiss_context_menu(cdp)
         cdpmod.clear_element_tag(cdp, nonce)
 
 
@@ -1710,15 +1840,101 @@ def send_chat_image(
 # Message Context Menu Actions (chat-react & chat-recall)
 # ---------------------------------------------------------------------------
 
-def dismiss_context_menu(cdp: Any) -> None:
-    """Dismiss any open .MessageOperatePopWindowwrapper via Escape."""
+def _probe_context_menu_state(cdp: Any) -> Dict[str, Any]:
+    """
+    Check if .MessageOperatePopWindowwrapper is currently visible and compute a safe neutral
+    click coordinate outside the menu (away from buttons/links/inputs) for fallback dismissal.
+    """
+    try:
+        res = cdp.eval_js("""(() => {
+            const pop = document.querySelector('.MessageOperatePopWindowwrapper');
+            let open = false;
+            let pr = null;
+            if (pop) {
+                const cs = getComputedStyle(pop);
+                const r = pop.getBoundingClientRect();
+                if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0 && r.width > 10 && r.height > 10) {
+                    open = true;
+                    pr = r;
+                }
+            }
+            if (!open) return {open: false, neutral_pt: null};
+
+            const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+            const outsideMenu = (x, y) => {
+                if (x < 6 || x > vw - 6 || y < 6 || y > vh - 6) return false;
+                if (pr && x >= pr.left - 8 && x <= pr.right + 8 && y >= pr.top - 8 && y <= pr.bottom + 8) return false;
+                const hit = document.elementFromPoint(x, y);
+                if (!hit) return true;
+                if (hit.closest('.MessageOperatePopWindowwrapper, button, a, input, textarea, [contenteditable="true"], [role="button"], [role="menuitem"], .MessageBoxContentactiveClickArea')) {
+                    return false;
+                }
+                return true;
+            };
+
+            // Try safe empty margins inside chat header / message list corners first
+            const list = document.querySelector('.messageMessageListlist');
+            const cands = [];
+            if (list) {
+                const lr = list.getBoundingClientRect();
+                cands.push([lr.left + 12, lr.top + 12]);
+                cands.push([lr.right - 12, lr.top + 12]);
+                cands.push([lr.left + 12, lr.bottom - 12]);
+            }
+            cands.push([Math.round(vw * 0.5), 16]);
+            cands.push([vw - 16, 16]);
+            cands.push([16, vh - 16]);
+            for (const [cx, cy] of cands) {
+                if (outsideMenu(cx, cy)) {
+                    return {open: true, neutral_pt: {x: +(cx.toFixed(1)), y: +(cy.toFixed(1))}};
+                }
+            }
+            // Guaranteed fallback point outside menu bounding box
+            const fx = (pr && pr.left > 40) ? 20.0 : Math.min(vw - 12, (pr ? pr.right + 24 : 20.0));
+            const fy = (pr && pr.top > 40) ? 20.0 : Math.min(vh - 12, (pr ? pr.bottom + 24 : 20.0));
+            return {open: true, neutral_pt: {x: +(fx.toFixed(1)), y: +(fy.toFixed(1))}};
+        })()""")
+        if isinstance(res, dict):
+            return res
+    except Exception:
+        pass
+    return {"open": False, "neutral_pt": None}
+
+
+def _is_context_menu_open(cdp: Any) -> bool:
+    return bool(_probe_context_menu_state(cdp).get("open"))
+
+
+def dismiss_context_menu(cdp: Any) -> bool:
+    """
+    Dismiss any open .MessageOperatePopWindowwrapper reliably:
+      1. Send Escape and verify closure.
+      2. If still visible (e.g. expanded emoji picker or unfocused window), left-click a safe
+         neutral point outside the menu and re-verify closure.
+    Returns True if closed, False if still visible.
+    """
     try:
         cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
         time.sleep(0.03)
         cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
-        time.sleep(0.10)
+        time.sleep(0.12)
+        st = _probe_context_menu_state(cdp)
+        if not st.get("open"):
+            return True
+
+        # Fallback: click a safe neutral area outside .MessageOperatePopWindowwrapper
+        pt = st.get("neutral_pt")
+        if isinstance(pt, dict) and pt.get("x") is not None and pt.get("y") is not None:
+            nx, ny = float(pt["x"]), float(pt["y"])
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": nx, "y": ny})
+            time.sleep(0.03)
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": nx, "y": ny, "button": "left", "clickCount": 1})
+            time.sleep(0.03)
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": nx, "y": ny, "button": "left", "clickCount": 1})
+            time.sleep(0.14)
+        return not _is_context_menu_open(cdp)
     except Exception:
-        pass
+        return False
 
 
 def open_message_context_menu(cdp: Any, box_idx: int) -> Dict[str, Any]:
@@ -1727,6 +1943,10 @@ def open_message_context_menu(cdp: Any, box_idx: int) -> Dict[str, Any]:
     right-click it, and read .MessageOperatePopWindowwrapper button items and emoji reactions.
     Caller MUST call cdpmod.clear_element_tag(cdp, res.get('nonce')) in a finally block.
     """
+    # Clear any stale lingering menu before opening a fresh one
+    if _is_context_menu_open(cdp):
+        dismiss_context_menu(cdp)
+
     nonce = cdpmod.tag_element_by_js(
         cdp, f"[...document.querySelectorAll('.messageMessageListlist .messageMessageBoxmessageBox')][{int(box_idx)}]"
     )
@@ -1983,6 +2203,8 @@ def react_to_message_in_open_chat(
             "react_xhrs": react_xhrs[:6],
         }
     finally:
+        if _is_context_menu_open(cdp):
+            dismiss_context_menu(cdp)
         cdpmod.clear_element_tag(cdp, nonce)
 
 
@@ -2141,6 +2363,8 @@ def recall_message_in_open_chat(
             "recall_xhrs": recall_xhrs[:6],
         }
     finally:
+        if _is_context_menu_open(cdp):
+            dismiss_context_menu(cdp)
         cdpmod.clear_element_tag(cdp, nonce)
 
 

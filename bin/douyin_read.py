@@ -1995,6 +1995,74 @@ def _probe_page_type_dom(cdp: CDPClient) -> Dict[str, Any]:
     })()""") or {}
 
 
+def _summarize_detect_info(detect_info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return a compact, JSON-safe summary of _detect_work_on_page (never leaks raw detail_obj)."""
+    if not isinstance(detect_info, dict):
+        return None
+    return {
+        "detected_type": detect_info.get("detected_type"),
+        "reason": detect_info.get("reason"),
+        "url": detect_info.get("url") or "",
+        "aweme_id": detect_info.get("aweme_id") or "",
+        "has_detail": isinstance(detect_info.get("detail_obj"), dict),
+        "ticks": int(detect_info.get("ticks") or 0),
+    }
+
+
+def _extract_work_stats(
+    detail_obj: Optional[Dict[str, Any]],
+    publish_time_fallback: str = "",
+    comments_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Extract compact top-level work stats, publish time, and author metadata from aweme/detail."""
+    det = detail_obj if isinstance(detail_obj, dict) else {}
+    stats = det.get("statistics") if isinstance(det.get("statistics"), dict) else {}
+    author = det.get("author") if isinstance(det.get("author"), dict) else {}
+
+    def _opt_int(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    digg_count = _opt_int(stats.get("digg_count"))
+    comment_count = _opt_int(stats.get("comment_count"))
+    if comment_count is None and isinstance(comments_meta, dict):
+        comment_count = _opt_int(comments_meta.get("xhr_total"))
+    collect_count = _opt_int(stats.get("collect_count"))
+    share_count = _opt_int(stats.get("share_count"))
+
+    create_time_ts = _safe_int(det.get("create_time"), 0)
+    if create_time_ts > 0:
+        create_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(create_time_ts))
+    else:
+        clean_pt = re.sub(r"^发布时间[:：]?\s*", "", str(publish_time_fallback or "").strip())
+        create_time = cdpmod.sanitize_surrogates(clean_pt)
+
+    author_sec_uid = str(author.get("sec_uid") or "")
+    author_unique_id = cdpmod.sanitize_surrogates(
+        str(author.get("unique_id") or author.get("short_id") or "").strip()
+    )
+    raw_fc = author.get("follower_count")
+    if raw_fc is None:
+        raw_fc = author.get("mplatform_followers_count")
+    author_follower_count = _opt_int(raw_fc)
+
+    return {
+        "digg_count": digg_count,
+        "comment_count": comment_count,
+        "collect_count": collect_count,
+        "share_count": share_count,
+        "create_time": create_time,
+        "create_time_ts": create_time_ts,
+        "author_sec_uid": author_sec_uid,
+        "author_unique_id": author_unique_id,
+        "author_follower_count": author_follower_count,
+    }
+
+
 def _detect_work_on_page(
     cdp: CDPClient,
     net: NetworkCapture,
@@ -2628,7 +2696,7 @@ def _read_note_on_page(
             "drifted": False,
             "out_dir": str(out_dir),
             "parked": not keep_page,
-            "meta": {"elapsed_ms": round((time.time() - t0) * 1000, 1), "hydrated": hydrated, "detect": detect_info},
+            "meta": {"elapsed_ms": round((time.time() - t0) * 1000, 1), "hydrated": hydrated, "detect": _summarize_detect_info(detect_info)},
         }, 4
 
     # Step 1: Read playback state FIRST, then pause & prevent auto-advance
@@ -2681,7 +2749,7 @@ def _read_note_on_page(
             "captcha_detected": False,
             "drifted": False,
             "parked": not keep_page,
-            "meta": {"hydrated": hydrated, "playback": playback_info, "detect": detect_info},
+            "meta": {"hydrated": hydrated, "playback": playback_info, "detect": _summarize_detect_info(detect_info)},
         }, 4
 
     # Step 3: Rewind back to slide 1 if page auto-advanced before pausing
@@ -2811,6 +2879,14 @@ def _read_note_on_page(
         and not budget.timed_out
     )
 
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+    work_stats = _extract_work_stats(
+        detail_obj,
+        publish_time_fallback=meta.get("publish_time") or "",
+        comments_meta=comments_meta,
+    )
+
     result = {
         "ok": read_complete,
         "aweme_id": actual_id,
@@ -2818,6 +2894,15 @@ def _read_note_on_page(
         "url": actual_url,
         "title": meta["title"],
         "author": meta["author"],
+        "author_sec_uid": work_stats["author_sec_uid"],
+        "author_unique_id": work_stats["author_unique_id"],
+        "author_follower_count": work_stats["author_follower_count"],
+        "create_time": work_stats["create_time"],
+        "create_time_ts": work_stats["create_time_ts"],
+        "digg_count": work_stats["digg_count"],
+        "comment_count": work_stats["comment_count"],
+        "collect_count": work_stats["collect_count"],
+        "share_count": work_stats["share_count"],
         "image_count": total,
         "images": images_sorted,
         "hot_comments": hot_comments,
@@ -2841,7 +2926,7 @@ def _read_note_on_page(
             "comments_meta": comments_meta,
             "cleanup": cleanup_info,
             "warnings": warnings,
-            "detect": detect_info,
+            "detect": _summarize_detect_info(detect_info),
             "heartbeats_emitted": budget.heartbeat_count,
         },
     }
@@ -3512,6 +3597,10 @@ def _read_video_on_page(
         and not budget.timed_out
     )
 
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+    work_stats = _extract_work_stats(detail_obj, comments_meta=comments_meta)
+
     result = {
         "ok": read_complete,
         "aweme_id": actual_id,
@@ -3519,6 +3608,15 @@ def _read_video_on_page(
         "url": actual_url,
         "title": title,
         "author": author,
+        "author_sec_uid": work_stats["author_sec_uid"],
+        "author_unique_id": work_stats["author_unique_id"],
+        "author_follower_count": work_stats["author_follower_count"],
+        "create_time": work_stats["create_time"],
+        "create_time_ts": work_stats["create_time_ts"],
+        "digg_count": work_stats["digg_count"],
+        "comment_count": work_stats["comment_count"],
+        "collect_count": work_stats["collect_count"],
+        "share_count": work_stats["share_count"],
         "duration": duration,
         "frame_count": len(frames),
         "frame_policy": frame_policy,
@@ -3541,7 +3639,7 @@ def _read_video_on_page(
             "playback": playback_info,
             "comments_meta": comments_meta,
             "cleanup": cleanup_info,
-            "detect": detect_info,
+            "detect": _summarize_detect_info(detect_info),
             "heartbeats_emitted": budget.heartbeat_count,
         },
     }
@@ -3970,6 +4068,14 @@ def _read_article_on_page(
         and not budget.timed_out
     )
 
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+    work_stats = _extract_work_stats(
+        detail_obj,
+        publish_time_fallback=merged.get("publish_time") or "",
+        comments_meta=comments_meta,
+    )
+
     result = {
         "ok": read_complete,
         "aweme_id": actual_id,
@@ -3977,7 +4083,16 @@ def _read_article_on_page(
         "url": actual_url,
         "title": merged["title"],
         "author": merged["author"],
+        "author_sec_uid": work_stats["author_sec_uid"] or merged["author_sec_uid"],
+        "author_unique_id": work_stats["author_unique_id"],
+        "author_follower_count": work_stats["author_follower_count"],
         "publish_time": merged["publish_time"],
+        "create_time": work_stats["create_time"],
+        "create_time_ts": work_stats["create_time_ts"],
+        "digg_count": work_stats["digg_count"],
+        "comment_count": work_stats["comment_count"],
+        "collect_count": work_stats["collect_count"],
+        "share_count": work_stats["share_count"],
         "article_text": merged["article_text"],
         "paragraphs": merged["paragraphs"],
         "inline_images": merged["inline_images"],
@@ -4001,11 +4116,11 @@ def _read_article_on_page(
             "abstract": merged.get("abstract") or "",
             "has_xhr_markdown": bool(merged.get("markdown")),
             "inline_image_shots": shots_taken,
-            "author_sec_uid": merged["author_sec_uid"],
+            "author_sec_uid": work_stats["author_sec_uid"] or merged["author_sec_uid"],
             "playback": playback_info,
             "comments_meta": comments_meta,
             "cleanup": cleanup_info,
-            "detect": detect_info,
+            "detect": _summarize_detect_info(detect_info),
             "heartbeats_emitted": budget.heartbeat_count,
         },
     }
@@ -4070,10 +4185,17 @@ def _try_switch_comment_sort(cdp: CDPClient, sort_mode: str) -> Dict[str, Any]:
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0 && r.width < 120 && r.height < 48;
         });
-        if (!cands.length) return {applied: false, reason: 'sort_control_not_found'};
+        if (!cands.length) return {applied: false, reason: 'sort_not_supported_on_web'};
         cands[0].click();
         return {applied: true, label: (cands[0].textContent || '').trim()};
-    })()""") or {"applied": False, "reason": "eval_none"}
+    })()""") or {"applied": False, "reason": "sort_not_supported_on_web"}
+    if not res.get("applied"):
+        return {
+            "requested": sort_mode,
+            "applied": False,
+            "reason": "sort_not_supported_on_web",
+            "note": "抖音网页版评论区当前不提供按时间排序控件",
+        }
     return {"requested": sort_mode, **res}
 
 
@@ -4815,7 +4937,7 @@ def _read_comments_on_page(
             "comments_tab": tab_info,
             "comments_meta": {k: v for k, v in cmeta.items() if k != "target_replies"},
             "playback": playback_info,
-            "detect": detect_info,
+            "detect": _summarize_detect_info(detect_info),
             "heartbeats_emitted": budget.heartbeat_count,
         },
     }

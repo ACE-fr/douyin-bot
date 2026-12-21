@@ -330,6 +330,48 @@ class TestDouyinChatPure(unittest.TestCase):
         self.assertEqual(res_dm["messages"][0]["sender"], "示例好友")
         self.assertRegex(res_dm["messages"][0]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
+    def test_normalize_inbox_conversation_separates_heat_days_and_real_unread_item1(self):
+        # Group row with 🔥 streak 146 and zero real unread -> unread MUST be "" (never "146")!
+        c1 = dchat.normalize_inbox_conversation({
+            "name": "示例群聊",
+            "unread": "",
+            "muted_unread": False,
+            "heat_days": 146,
+            "is_group": True,
+            "time": "18:30",
+            "preview": "示例消息预览",
+        })
+        self.assertEqual(c1["name"], "示例群聊")
+        self.assertEqual(c1["unread"], "")
+        self.assertFalse(c1["muted_unread"])
+        self.assertEqual(c1["heat_days"], 146)
+        self.assertTrue(c1["is_group"])
+
+        # Row with BOTH real numeric unread badge AND 🔥 streak
+        c2 = dchat.normalize_inbox_conversation({
+            "name": "示例好友A",
+            "unread": "5",
+            "muted_unread": False,
+            "heat_days": "30",
+            "time": "18:35",
+            "preview": "新消息",
+        })
+        self.assertEqual(c2["unread"], "5")
+        self.assertEqual(c2["heat_days"], 30)
+
+        # Row with muted unread dot (no numeric badge)
+        c3 = dchat.normalize_inbox_conversation({
+            "name": "示例免打扰群",
+            "unread": "0",
+            "muted_unread": True,
+            "heat_days": None,
+            "time": "昨天",
+            "preview": "免打扰消息",
+        })
+        self.assertEqual(c3["unread"], "")
+        self.assertTrue(c3["muted_unread"])
+        self.assertNotIn("heat_days", c3)
+
 
 class _FakeCDP:
     """Minimal mocked CDP client recording calls for offline behavior verification."""
@@ -547,14 +589,16 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
     @mock.patch("douyin_chat.time.sleep", return_value=None)
     def test_ensure_conversation_open_scrolls_left_list_when_below_fold(self, _sleep):
         # 1) cur_title='', has_list=False
-        # 2) initial visible lookup -> None
-        # 3) _probe_left_conversation_scroller -> scroller rect
-        # 4) after 1st wheel scroll, visible lookup -> found point
-        # 5) click & wait open -> has_list=True, title='示例深层会话'
+        # 2) exit_chat_search_mode_if_open probe -> not in search mode
+        # 3) initial visible lookup -> None
+        # 4) _probe_left_conversation_scroller -> scroller rect
+        # 5) after 1st wheel scroll, visible lookup -> found point
+        # 6) click & wait open -> has_list=True, title='示例深层会话'
         cdp = _FakeCDP(
             eval_side_effects=[
                 "抖音",
                 False,
+                {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_pt": None},
                 None,
                 {"px": 160.0, "py": 320.0, "scroll_top": 0, "scroll_height": 1800, "client_height": 500, "max_top": 1300, "cls": "convList"},
                 {"x": 150.0, "y": 410.0},
@@ -640,6 +684,86 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
         # Only click was on toggle button (320, 170), NEVER on emoji cell (250, 210)!
         pressed = [(p["x"], p["y"]) for m, p in cdp3.calls if m == "Input.dispatchMouseEvent" and p.get("type") == "mousePressed"]
         self.assertEqual(pressed, [(320, 170)])
+
+    @mock.patch("douyin_chat.time.sleep", return_value=None)
+    def test_dismiss_context_menu_neutral_click_fallback_and_finally_cleanup_item10(self, _sleep):
+        # Case A: Escape closes menu cleanly -> zero neutral click needed
+        cdp_ok = _FakeCDP(eval_side_effects=[{"open": False, "neutral_pt": None}])
+        self.assertTrue(dchat.dismiss_context_menu(cdp_ok))
+        self.assertEqual([p for m, p in cdp_ok.calls if m == "Input.dispatchMouseEvent"], [])
+
+        # Case B: Escape leaves menu hanging open -> fallback left-click on neutral_pt closes it
+        cdp_fb = _FakeCDP(
+            eval_side_effects=[
+                {"open": True, "neutral_pt": {"x": 500.0, "y": 16.0}},
+                {"open": False, "neutral_pt": None},
+            ]
+        )
+        self.assertTrue(dchat.dismiss_context_menu(cdp_fb))
+        pressed = [(p["x"], p["y"], p.get("button")) for m, p in cdp_fb.calls if m == "Input.dispatchMouseEvent" and p.get("type") == "mousePressed"]
+        self.assertEqual(pressed, [(500.0, 16.0, "left")])
+
+        # Case C: Exception mid-flow in react_to_message_in_open_chat triggers finally menu dismissal
+        fake_messages = {
+            "ok": True,
+            "chat": "示例群聊",
+            "messages": [{"box_idx": 0, "msg_id": "7000000000000000801", "sender": "成员A", "is_from_me": False, "text": "hello"}],
+        }
+        fake_menu = {
+            "ok": True,
+            "nonce": "tboom1234567",
+            "buttons": [{"idx": 0, "label": "回复", "x": 200, "y": 200}],
+            "emojis": [{"idx": 0, "label": "[微笑]", "title": "[微笑]", "x": 210, "y": 170}],
+            "toggle_button": None,
+        }
+        cdp_err = _FakeCDP()
+        dismiss_spy = mock.MagicMock(return_value=True)
+        clear_spy = mock.MagicMock()
+        with mock.patch("douyin_chat.collect_chat_messages", return_value=fake_messages), \
+             mock.patch("douyin_chat.open_message_context_menu", return_value=fake_menu), \
+             mock.patch("douyin_chat.select_emoji_reaction_candidate", side_effect=RuntimeError("boom")), \
+             mock.patch("douyin_chat._is_context_menu_open", return_value=True), \
+             mock.patch("douyin_chat.dismiss_context_menu", dismiss_spy), \
+             mock.patch("douyin_chat.cdpmod.clear_element_tag", clear_spy):
+            with self.assertRaises(RuntimeError):
+                dchat.react_to_message_in_open_chat(cdp_err, "示例群聊", "last_other", "微笑", dry_run=True)
+        dismiss_spy.assert_called_once_with(cdp_err)
+        clear_spy.assert_called_once_with(cdp_err, "tboom1234567")
+
+    @mock.patch("douyin_chat.time.sleep", return_value=None)
+    def test_exit_chat_search_mode_if_open_and_search_miss_cleanup_item103(self, _sleep):
+        # Case A: Not in search mode -> returns False, zero clicks
+        cdp_clean = _FakeCDP(
+            eval_side_effects=[
+                {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_pt": None}
+            ]
+        )
+        self.assertFalse(dchat.exit_chat_search_mode_if_open(cdp_clean))
+        self.assertEqual(cdp_clean.calls, [])
+
+        # Case B: Stuck in search mode -> clicks .searchSearchInputsearch_cancel and verifies exit
+        cdp_stuck = _FakeCDP(
+            eval_side_effects=[
+                {"in_search_mode": True, "panel_vis": True, "list_hidden": True, "cancel_pt": {"x": 233.5, "y": 20.0}},
+                {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_pt": None},
+            ]
+        )
+        self.assertTrue(dchat.exit_chat_search_mode_if_open(cdp_stuck))
+        pressed = [(p["x"], p["y"]) for m, p in cdp_stuck.calls if m == "Input.dispatchMouseEvent" and p.get("type") == "mousePressed"]
+        self.assertEqual(pressed, [(233.5, 20.0)])
+
+        # Case C: _try_search_conversation miss MUST call exit_chat_search_mode_if_open in finally
+        cdp_miss = _FakeCDP(
+            eval_side_effects=[
+                {"x": 120.0, "y": 30.0},  # search input found
+                None,                     # _find_visible_conversation_point -> miss
+            ]
+        )
+        exit_spy = mock.MagicMock(return_value=True)
+        with mock.patch("douyin_chat.exit_chat_search_mode_if_open", exit_spy):
+            res = dchat._try_search_conversation(cdp_miss, "完全不存在的会话")
+        self.assertIsNone(res)
+        exit_spy.assert_called_once_with(cdp_miss)
 
 
 class TestDouyinCtlCliAndResilience(unittest.TestCase):
@@ -906,6 +1030,61 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
                 health2 = self.ctl.check_page_health(cdp2)
                 self.assertFalse(health2["logged_in"])
                 self.assertEqual(self.ctl.db_get("fsm_state", "IDLE"), "PAUSED_FOR_HUMAN")
+
+    def test_cmd_check_inbox_separates_streak_from_unread_item1(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            _init_temp_state_db(db_path)
+            captured_js = []
+            fake_dom = {
+                "headerBadges": [],
+                "conversations": [
+                    {"name": "示例群聊", "unread": "", "muted_unread": False, "heat_days": 146, "is_group": True, "time": "19:20", "preview": "示例成员: 晚安"},
+                    {"name": "示例好友", "unread": "2", "muted_unread": False, "heat_days": None, "is_group": False, "time": "19:21", "preview": "在吗"},
+                ],
+            }
+            fake_cdp = _FakeCDP(
+                eval_side_effects=[
+                    {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_pt": None},
+                    lambda expr: (captured_js.append(expr) or fake_dom),
+                ]
+            )
+            fake_cdp.pause_media = lambda: 0
+            fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "抖音"}
+            parser = self.ctl.build_parser()
+            args = parser.parse_args(["check-inbox"])
+            buf = io.StringIO()
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(self.ctl, "connect_chat_hydrated", return_value=(fake_cdp, {"created": False})), \
+                 mock.patch.object(self.ctl, "check_page_health", return_value=fake_health), \
+                 mock.patch.object(self.ctl, "open_im_drawer", return_value=True), \
+                 mock.patch("sys.stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    self.ctl.cmd_check_inbox(args)
+            self.assertEqual(cm.exception.code, 0)
+            self.assertEqual(len(captured_js), 1)
+            js_src = captured_js[0]
+            # Verify live-verified semantic selectors & absence of detached cloneNode / l[1] / _badgeCount bugs
+            self.assertIn('.conversationConversationItemwrapper[data-e2e="conversation-item"]', js_src)
+            self.assertIn('.conversationConversationItemtitle', js_src)
+            self.assertIn('.ConversationItemTagNextToTitletimeStr', js_src)
+            self.assertIn('.ConversationItemDeschintWrapper', js_src)
+            self.assertIn('.ConversationItemUnReadCountim-saas-unreadCountBadge', js_src)
+            self.assertIn('.ConversationItemUnReadCountmutedUnreadBadge', js_src)
+            self.assertIn('.commonStreaknormalText', js_src)
+            self.assertNotIn('cloneNode', js_src)
+            self.assertNotIn('.ConversationItemTagNextToTitlewrapper', js_src)
+            self.assertNotIn('_badgeCount', js_src)
+            self.assertNotIn('timeIdx === 2', js_src)
+
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["ok"])
+            self.assertEqual(len(out["conversations"]), 2)
+            self.assertEqual(out["conversations"][0]["name"], "示例群聊")
+            self.assertEqual(out["conversations"][0]["unread"], "")
+            self.assertEqual(out["conversations"][0]["heat_days"], 146)
+            self.assertFalse(out["conversations"][0]["muted_unread"])
+            self.assertEqual(out["conversations"][1]["unread"], "2")
 
     def test_cli_parser_registration_smoke(self):
         parser = self.ctl.build_parser()

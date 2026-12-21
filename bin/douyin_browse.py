@@ -202,6 +202,11 @@ def parse_user_item_dict(raw: Dict[str, Any], query: str = "") -> Optional[Dict[
     exact_match, exact_match_field = compute_user_exact_match(
         query, unique_id=unique_id, short_id=short_id, nickname=nickname
     )
+    is_private = (
+        bool(u.get("secret"))
+        if u.get("secret") is not None
+        else bool(u.get("is_private", False))
+    )
     return {
         "nickname": nickname,
         "sec_uid": sec_uid,
@@ -209,6 +214,8 @@ def parse_user_item_dict(raw: Dict[str, Any], query: str = "") -> Optional[Dict[
         "short_id": short_id,
         "uid": uid,
         "follower_count": u.get("follower_count"),
+        "total_favorited": u.get("total_favorited"),
+        "is_private": is_private,
         "signature": str(u.get("signature") or "").strip()[:200],
         "verified": verified,
         "follow_status": fs,
@@ -390,6 +397,28 @@ def extract_raw_profile_user(
     return fallback_without_uid
 
 
+def compute_profile_work_counts(
+    aweme_count: Any,
+    public_aweme_count: Any = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Compute (public_aweme_count, private_aweme_count) from total aweme_count and the exact
+    integer parsed from /user/self top tab '作品 N'.
+    """
+    pub: Optional[int] = None
+    if isinstance(public_aweme_count, int) and not isinstance(public_aweme_count, bool) and public_aweme_count >= 0:
+        pub = public_aweme_count
+    elif isinstance(public_aweme_count, str):
+        m = re.search(r"(\d+)", public_aweme_count.replace(",", ""))
+        if m and not re.search(r"[万wW亿]", public_aweme_count):
+            pub = int(m.group(1))
+
+    priv: Optional[int] = None
+    if pub is not None and isinstance(aweme_count, int) and not isinstance(aweme_count, bool):
+        priv = max(0, aweme_count - pub)
+    return pub, priv
+
+
 def parse_profile_detail(
     profile_payloads: List[Dict[str, Any]],
     dom_profile: Optional[Dict[str, Any]] = None,
@@ -412,6 +441,9 @@ def parse_profile_detail(
     following_count = u.get("following_count") if u.get("following_count") is not None else dom.get("following_count")
     total_favorited = u.get("total_favorited") if u.get("total_favorited") is not None else dom.get("total_favorited")
     aweme_count = u.get("aweme_count") if u.get("aweme_count") is not None else dom.get("aweme_count")
+    public_aweme_count, private_aweme_count = compute_profile_work_counts(
+        aweme_count, dom.get("public_aweme_count")
+    )
 
     if is_self:
         follow_status = None
@@ -433,6 +465,8 @@ def parse_profile_detail(
         "following_count": following_count,
         "total_favorited": total_favorited,
         "aweme_count": aweme_count,
+        "public_aweme_count": public_aweme_count,
+        "private_aweme_count": private_aweme_count,
         "follow_status": follow_status,
         "follow_label": follow_label,
     }
@@ -670,14 +704,41 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(sub, dict):
         sub = {}
 
-    # Resolve sender user
+    # Resolve sender user (preserve raw dict for follow_status/follower_status relation check)
     user_src = (
         sub.get("from_user")
         or (sub.get("comment") or {}).get("user")
         or raw.get("from_user")
         or raw.get("user")
     )
+    sender_dict = (
+        user_src[0] if (isinstance(user_src, list) and user_src and isinstance(user_src[0], dict))
+        else (user_src if isinstance(user_src, dict) else {})
+    )
     from_user = _extract_notice_user(user_src)
+
+    # Resolve relationship label ("朋友", "互相关注", etc.)
+    relation_label = str(sub.get("label_text") or raw.get("label_text") or "").strip()
+    if not relation_label and isinstance(sub.get("label_list"), list):
+        for lb in sub["label_list"]:
+            if isinstance(lb, str) and lb.strip():
+                relation_label = lb.strip()
+                break
+            if isinstance(lb, dict):
+                cand = str(lb.get("text") or lb.get("label_text") or lb.get("name") or "").strip()
+                if cand:
+                    relation_label = cand
+                    break
+    if not relation_label and sender_dict:
+        fs_norm = normalize_follow_status_int(
+            sender_dict.get("follow_status"),
+            sender_dict.get("follower_status"),
+        )
+        if fs_norm == 2:
+            relation_label = "互相关注"
+        elif fs_norm == 1:
+            relation_label = "已关注"
+    relation_label = relation_label[:30]
 
     # Resolve content
     comment_obj = sub.get("comment") if isinstance(sub.get("comment"), dict) else {}
@@ -717,12 +778,93 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     )
 
     # Resolve comment id (cid)
-    cid = str(
+    raw_cid = str(
         comment_obj.get("cid")
+        or sub.get("real_cid")
         or sub.get("cid")
         or raw.get("cid")
         or ""
     ).strip()
+    cid = "" if raw_cid == "0" else raw_cid
+
+    # Resolve fine-grained subtype & action_label (distinguishing work vs comment notices!)
+    subtype = ntype
+    action_label = ""
+    extra_fields: Dict[str, Any] = {}
+    if ntype == "comment":
+        comment_type = sub.get("comment_type")
+        reply_comment_obj = sub.get("reply_comment") if isinstance(sub.get("reply_comment"), dict) else {}
+        level1_comment_obj = sub.get("level1_comment") if isinstance(sub.get("level1_comment"), dict) else {}
+        raw_reply_id = str(comment_obj.get("reply_id") or "").strip()
+        is_reply = (
+            comment_type == 2
+            or bool(reply_comment_obj)
+            or bool(level1_comment_obj)
+            or (raw_reply_id not in ("", "0"))
+        )
+        if is_reply:
+            subtype = "reply_comment"
+            action_label = "回复了你的评论"
+            replied_text = str(
+                reply_comment_obj.get("text")
+                or level1_comment_obj.get("text")
+                or ""
+            ).strip()[:200]
+            raw_parent = str(
+                sub.get("parent_id")
+                or reply_comment_obj.get("cid")
+                or level1_comment_obj.get("cid")
+                or ""
+            ).strip()
+            parent_cid = "" if raw_parent == "0" else raw_parent
+        else:
+            subtype = "comment_work"
+            action_label = "评论了你的作品"
+            replied_text = ""
+            parent_cid = ""
+        extra_fields["replied_comment_text"] = replied_text
+        extra_fields["parent_cid"] = parent_cid
+    elif ntype == "like":
+        digg_type = sub.get("digg_type")
+        digg_comment_obj = sub.get("comment") if isinstance(sub.get("comment"), dict) else {}
+        raw_target_cid = str(
+            sub.get("real_cid")
+            or sub.get("cid")
+            or digg_comment_obj.get("cid")
+            or ""
+        ).strip()
+        target_cid = "" if raw_target_cid == "0" else raw_target_cid
+        is_like_comment = (
+            digg_type == 3
+            or bool(digg_comment_obj)
+            or bool(target_cid)
+        )
+        if is_like_comment:
+            subtype = "like_comment"
+            action_label = "赞了你的评论"
+            liked_comment_text = str(
+                digg_comment_obj.get("text")
+                or sub.get("desc")
+                or ""
+            ).strip()[:200]
+            if target_cid and not cid:
+                cid = target_cid
+        else:
+            subtype = "like_work"
+            action_label = "赞了你的作品"
+            target_cid = ""
+            liked_comment_text = ""
+        extra_fields["target_cid"] = target_cid
+        extra_fields["liked_comment_text"] = liked_comment_text
+    elif ntype == "follow":
+        subtype = "follow"
+        action_label = "回关了你" if relation_label in ("朋友", "互相关注") else "关注了你"
+    elif ntype == "at":
+        subtype = "at_mention"
+        action_label = "@了你"
+    else:
+        subtype = "other"
+        action_label = str(sub_title or raw.get("title") or "").strip()[:60]
 
     # Resolve timestamp & unread flag
     create_time = raw.get("create_time") if raw.get("create_time") is not None else raw.get("time")
@@ -736,9 +878,13 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not notice_id and not from_user["nickname"] and not content and not aweme_id:
         return None
 
-    return {
+    item_out: Dict[str, Any] = {
         "notice_id": notice_id,
         "type": ntype,
+        "subtype": subtype,
+        "action_label": action_label,
+        "relation_label": relation_label,
+        "online_status": str(raw.get("online_status") or "").strip()[:40],
         "from_user": from_user,
         "content": content,
         "aweme_id": aweme_id,
@@ -747,6 +893,24 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "time": create_time,
         "is_unread": is_unread,
     }
+    item_out.update(extra_fields)
+    return item_out
+
+
+def enrich_notifications_with_online_status(
+    items: List[Dict[str, Any]],
+    online_map: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """Attach DOM-scraped online_status ('1小时前在线' etc.) by sender nickname when available."""
+    if not online_map:
+        return items
+    for it in items:
+        if it.get("online_status"):
+            continue
+        nick = str((it.get("from_user") or {}).get("nickname") or "").strip()
+        if nick and nick in online_map:
+            it["online_status"] = online_map[nick]
+    return items
 
 
 def extract_notifications_from_payloads(
@@ -1315,32 +1479,211 @@ class MultiNetworkCapture:
 # ---------------------------------------------------------------------------
 
 
+def _coerce_bool_flag(val: Any) -> Optional[bool]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    try:
+        return int(val) == 1
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_feed_item_snapshot(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Combine React Fiber memoizedProps.item (PRIMARY — instant from tick 1, exact integer stats)
+    with DOM selectors (fallback) into a normalized feed item dict.
+    """
+    if not isinstance(raw, dict) or not raw.get("found"):
+        return {"found": False, "url": (raw or {}).get("url") or "" if isinstance(raw, dict) else ""}
+
+    fiber = raw.get("fiber") if isinstance(raw.get("fiber"), dict) else {}
+    is_live = is_feed_item_live(raw) or bool(fiber.get("is_live"))
+
+    aid = str(
+        fiber.get("aweme_id")
+        or raw.get("aweme_id")
+        or cdpmod.extract_aweme_id(raw.get("url") or "")
+        or ""
+    ).strip()
+
+    aweme_type = fiber.get("aweme_type")
+    if is_live:
+        kind = "live"
+    elif aweme_type == 163:
+        kind = "article"
+    elif aweme_type == 68 or raw.get("is_note"):
+        kind = "note"
+    else:
+        kind = "video"
+
+    work_url = (
+        f"https://www.douyin.com/{kind}/{aid}"
+        if aid and not is_live
+        else (raw.get("url") or "")
+    )
+
+    author = str(fiber.get("author") or raw.get("author") or "").strip()[:60]
+    author_sec_uid = str(fiber.get("author_sec_uid") or raw.get("author_sec_uid") or "").strip()
+    title = str(fiber.get("title") or raw.get("title") or "").strip()[:200]
+
+    digg_count = (
+        fiber["digg_count"]
+        if fiber.get("digg_count") is not None
+        else (raw.get("digg_count") or "")
+    )
+    comment_count = (
+        fiber["comment_count"]
+        if fiber.get("comment_count") is not None
+        else (raw.get("comment_count") or "")
+    )
+    collect_count = (
+        fiber["collect_count"]
+        if fiber.get("collect_count") is not None
+        else (raw.get("collect_count") or "")
+    )
+    share_count = (
+        fiber["share_count"]
+        if fiber.get("share_count") is not None
+        else (raw.get("share_count") or "")
+    )
+
+    is_liked = (
+        _coerce_bool_flag(fiber.get("user_digged"))
+        if fiber.get("user_digged") is not None
+        else ((raw.get("digg_state") == "video-player-is-digged") if raw.get("digg_state") else None)
+    )
+    is_collected = (
+        _coerce_bool_flag(fiber.get("user_collected"))
+        if fiber.get("user_collected") is not None
+        else ((raw.get("collect_state") == "video-player-is-collected") if raw.get("collect_state") else None)
+    )
+
+    follow_status = normalize_follow_status_int(
+        fiber.get("follow_status"),
+        fiber.get("follower_status"),
+    )
+    has_fiber = bool(fiber.get("aweme_id") or fiber.get("digg_count") is not None or fiber.get("author"))
+
+    return {
+        "found": True,
+        "source": "fiber" if has_fiber else "dom",
+        "aweme_id": aid,
+        "type": kind,
+        "is_live": is_live,
+        "url": work_url,
+        "author": author,
+        "author_sec_uid": author_sec_uid,
+        "title": title,
+        "is_liked": is_liked,
+        "digg_count": digg_count,
+        "is_collected": is_collected,
+        "collect_count": collect_count,
+        "comment_count": comment_count,
+        "share_count": share_count,
+        "follow_status": follow_status,
+    }
+
+
+def _feed_item_needs_hydration(item: Dict[str, Any]) -> bool:
+    if not item.get("found") or item.get("is_live"):
+        return False
+    missing_author = not str(item.get("author") or "").strip()
+    missing_counts = (
+        item.get("digg_count") in ("", None)
+        and item.get("comment_count") in ("", None)
+    )
+    return missing_author or missing_counts
+
+
 def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
     raw = cdp.eval_js("""(() => {
         const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
-        const active = document.querySelector('[data-e2e="feed-active-video"]')
+        const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+        const pickVisible = (sel) => {
+            const nodes = [...document.querySelectorAll(sel)];
+            if (!nodes.length) return null;
+            let best = null, bestArea = -1;
+            for (const el of nodes) {
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 100 || r.height < 100) continue;
+                const ow = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left));
+                const oh = Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
+                const area = ow * oh;
+                if (area > bestArea) { bestArea = area; best = el; }
+            }
+            return bestArea > 0 ? best : null;
+        };
+        const active = pickVisible('[data-e2e="feed-active-video"]')
+            || pickVisible('[data-e2e="feed-live"]')
+            || pickVisible('.swiper-slide-active')
+            || document.querySelector('[data-e2e="feed-active-video"]')
             || document.querySelector('[data-e2e="feed-live"]')
             || document.querySelector('.swiper-slide-active');
         if (!active) return {found: false, url: location.href};
+
+        // Primary source: React Fiber memoizedProps.item (populated from tick 1 with exact integer stats!)
+        const extractFiberItem = (startEl) => {
+            if (!startEl) return null;
+            const fk = Object.keys(startEl).find(k => k.startsWith('__reactFiber$'));
+            if (!fk) return null;
+            let cur = startEl[fk];
+            for (let d = 0; cur && d < 20; d++, cur = cur.return) {
+                const p = cur.memoizedProps;
+                if (!p || typeof p !== 'object') continue;
+                const it = p.item || p.awemeInfo || p.aweme || null;
+                if (it && typeof it === 'object' && (it.awemeId || it.aweme_id || it.stats || it.authorInfo)) {
+                    const stats = it.stats || it.statistics || {};
+                    const auth = it.authorInfo || it.author || {};
+                    return {
+                        aweme_id: String(it.awemeId || it.aweme_id || '').trim(),
+                        aweme_type: it.awemeType !== undefined ? it.awemeType : it.aweme_type,
+                        is_live: Boolean(it.isLive || it.cellRoom || it.roomId),
+                        title: safe(String(it.desc || '').trim(), 200),
+                        author: safe(String(auth.nickname || '').trim(), 60),
+                        author_sec_uid: String(auth.secUid || auth.sec_uid || '').trim(),
+                        follow_status: auth.followStatus !== undefined ? auth.followStatus : auth.follow_status,
+                        follower_status: auth.followerStatus !== undefined ? auth.followerStatus : auth.follower_status,
+                        digg_count: stats.diggCount !== undefined ? stats.diggCount : stats.digg_count,
+                        comment_count: stats.commentCount !== undefined ? stats.commentCount : stats.comment_count,
+                        collect_count: stats.collectCount !== undefined ? stats.collectCount : stats.collect_count,
+                        share_count: stats.shareCount !== undefined ? stats.shareCount : stats.share_count,
+                        user_digged: it.userDigged !== undefined ? it.userDigged : it.user_digged,
+                        user_collected: it.userCollected !== undefined ? it.userCollected : it.collect_stat,
+                    };
+                }
+            }
+            return null;
+        };
+        const fiber = extractFiberItem(active) || extractFiberItem(active.firstElementChild);
+
         const vid = (active.getAttribute('data-e2e-vid') || '').trim();
         const isLiveEl = Boolean(
             active.getAttribute('data-e2e') === 'feed-live'
             || active.querySelector('[data-e2e="feed-live"], [data-e2e="live-room-entry"], [class*="live-card"], [class*="living"]')
         );
         const authorEl = active.querySelector('[data-e2e="feed-video-nickname"], [data-e2e="video-author-name"], a[href*="/user/"]');
+        const authorHref = authorEl ? (authorEl.getAttribute('href') || (authorEl.closest('a[href*="/user/"]') ? authorEl.closest('a[href*="/user/"]').getAttribute('href') : '') || '') : '';
+        const secM = authorHref.match(/\\/user\\/([^/?#]+)/);
         const descEl = active.querySelector('[data-e2e="video-desc"]');
         const diggEl = active.querySelector('[data-e2e="video-player-digg"]');
         const collectEl = active.querySelector('[data-e2e="video-player-collect"]');
         const commentEl = active.querySelector('[data-e2e="feed-comment-icon"]');
+        const shareEl = active.querySelector('[data-e2e="video-player-share"]');
         const hasCarousel = Boolean(active.querySelector('.dySwiperSlide, [data-e2e="note-detail"]'));
         const bodyTxt = safe((active.innerText || '').trim(), 240);
         return {
             found: true,
             url: location.href,
+            fiber,
             aweme_id: vid,
             has_live_el: isLiveEl,
             live_hint_text: bodyTxt,
             author: authorEl ? safe((authorEl.innerText || '').trim().replace(/^@/, ''), 60) : '',
+            author_sec_uid: (secM && secM[1] !== 'self') ? decodeURIComponent(secM[1]) : '',
             title: descEl ? safe((descEl.innerText || '').trim(), 200) : '',
             is_note: hasCarousel,
             digg_state: diggEl ? (diggEl.getAttribute('data-e2e-state') || '') : '',
@@ -1348,38 +1691,31 @@ def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             collect_state: collectEl ? (collectEl.getAttribute('data-e2e-state') || '') : '',
             collect_count: collectEl ? safe((collectEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
             comment_count: commentEl ? safe((commentEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
+            share_count: shareEl ? safe((shareEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
         };
     })()""") or {"found": False}
 
-    if not raw.get("found"):
-        return raw
-
-    is_live = is_feed_item_live(raw)
-    aid = raw.get("aweme_id") or cdpmod.extract_aweme_id(raw.get("url") or "") or ""
-    kind = "live" if is_live else ("note" if raw.get("is_note") else "video")
-    work_url = (
-        f"https://www.douyin.com/{'note' if kind == 'note' else 'video'}/{aid}"
-        if aid and not is_live
-        else raw.get("url") or ""
-    )
-    return {
-        "found": True,
-        "aweme_id": aid,
-        "type": kind,
-        "is_live": is_live,
-        "url": work_url,
-        "author": raw.get("author") or "",
-        "title": raw.get("title") or "",
-        "is_liked": (raw.get("digg_state") == "video-player-is-digged") if raw.get("digg_state") else None,
-        "digg_count": raw.get("digg_count") or "",
-        "is_collected": (raw.get("collect_state") == "video-player-is-collected") if raw.get("collect_state") else None,
-        "collect_count": raw.get("collect_count") or "",
-        "comment_count": raw.get("comment_count") or "",
-    }
+    return parse_feed_item_snapshot(raw)
 
 
 def _feed_item_signature(item: Dict[str, Any]) -> str:
     return f"{item.get('aweme_id') or ''}|{item.get('author') or ''}|{(item.get('title') or '')[:30]}"
+
+
+def _settle_feed_item_hydration(cdp: cdpmod.CDPClient, cur: Dict[str, Any], max_wait_s: float = 1.2) -> Dict[str, Any]:
+    """Wait briefly when an active feed slide has flipped aweme_id but author/counts are still hydrating."""
+    if not _feed_item_needs_hydration(cur):
+        return cur
+    dl = time.time() + max_wait_s
+    best = cur
+    while time.time() < dl:
+        time.sleep(0.18)
+        nxt = read_active_feed_item(cdp)
+        if nxt.get("found"):
+            best = nxt
+            if not _feed_item_needs_hydration(best):
+                return best
+    return best
 
 
 def _advance_one_feed_item(cdp: cdpmod.CDPClient, direction: str = "next") -> Tuple[bool, str, Dict[str, Any]]:
@@ -1401,6 +1737,7 @@ def _advance_one_feed_item(cdp: cdpmod.CDPClient, direction: str = "next") -> Tu
             time.sleep(0.18)
             cur = read_active_feed_item(cdp)
             if cur.get("found") and _feed_item_signature(cur) != sig_before:
+                cur = _settle_feed_item_hydration(cdp, cur, max_wait_s=1.2)
                 return True, cur
         return False, cur
 
@@ -1495,7 +1832,7 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         cdp.pause_media()
         history: List[Dict[str, Any]] = []
         skipped_lives = 0
-        current = read_active_feed_item(cdp)
+        current = _settle_feed_item_hydration(cdp, read_active_feed_item(cdp), max_wait_s=1.2)
 
         total_moves = steps_next if steps_next > 0 else steps_prev
         direction = "next" if steps_next > 0 else "prev"
@@ -1569,6 +1906,17 @@ def _read_profile_dom_info(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
         const secM = (location.pathname || '').match(/\\/user\\/([^/?#]+)/);
         const secUid = (secM && secM[1] !== 'self') ? decodeURIComponent(secM[1]) : '';
         const titleClean = safe((document.title || '').replace(/的抖音.*$/, '').trim(), 60);
+        // Extract exact public works count from top profile tab ("作品 2") on /user/self
+        let publicAwemeCount = null;
+        const tabEls = [...document.querySelectorAll('[role="tab"].semi-tabs-tab-line, [role="tab"].semi-tabs-tab, [role="tab"]')];
+        for (const t of tabEls) {
+            if (t.closest('#douyin-header, header')) continue;
+            const r = t.getBoundingClientRect();
+            if (r.width < 16 || r.height < 16) continue;
+            const txt = (t.innerText || '').trim().replace(/\\s+/g, '');
+            const wm = txt.match(/^作品(\\d+)$/);
+            if (wm) { publicAwemeCount = parseInt(wm[1], 10); break; }
+        }
         return {
             nickname: nameEl ? safe((nameEl.innerText || '').trim(), 60) : titleClean,
             sec_uid: secUid,
@@ -1576,6 +1924,7 @@ def _read_profile_dom_info(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             ip_location: ipMatch ? ipMatch[1] : '',
             signature: sigEl ? safe((sigEl.innerText || '').trim(), 200) : '',
             follow_btn_text: followText,
+            public_aweme_count: publicAwemeCount,
             url: location.href,
         };
     })()""")
@@ -1871,6 +2220,9 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 "url": dom_snap.get("url") or dom_profile.get("url") or profile_url,
                 "source": "xhr" if net.get(tab) else "dom",
                 "count": 0,
+                "aweme_count": profile.get("aweme_count"),
+                "public_aweme_count": profile.get("public_aweme_count"),
+                "private_aweme_count": profile.get("private_aweme_count"),
                 "works": [],
                 "ms": round((time.time() - t0) * 1000, 1),
             }, cdpmod.EXIT_OK
@@ -1925,6 +2277,8 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "source": source_used,
             "count": len(works),
             "aweme_count": aweme_count_total,
+            "public_aweme_count": profile.get("public_aweme_count"),
+            "private_aweme_count": profile.get("private_aweme_count"),
             "has_more": bool(has_more_val) if has_more_val is not None else False,
             "works": works,
             "ms": round((time.time() - t0) * 1000, 1),
@@ -1968,12 +2322,15 @@ def _read_search_dom_users(cdp: cdpmod.CDPClient, keyword: str, limit: int) -> L
             const nick = safe(((a.innerText || (nameEl ? nameEl.innerText : '') || '').split('\\n')[0] || '').trim(), 60);
             const btn = card.querySelector('button');
             const btnTxt = btn ? safe((btn.innerText || '').trim(), 16) : '';
+            const favM = txt.match(/获赞\\s*(\\d+)(?!\\s*[万wW])/);
             out.push({{
                 nickname: nick,
                 sec_uid: secUid,
                 unique_id: uidM ? uidM[1] : '',
                 short_id: '',
                 uid: '',
+                total_favorited: favM ? parseInt(favM[1], 10) : null,
+                is_private: /私密账号/.test(txt),
                 signature: txt,
                 follow_btn_text: btnTxt,
             }});
@@ -1994,6 +2351,8 @@ def _read_search_dom_users(cdp: cdpmod.CDPClient, keyword: str, limit: int) -> L
                 "short_id": c.get("short_id") or "",
                 "uid": c.get("uid") or "",
                 "follower_count": None,
+                "total_favorited": c.get("total_favorited"),
+                "is_private": bool(c.get("is_private")),
                 "signature": c.get("signature") or "",
                 "verified": "",
                 "follow_status": fs,
@@ -2481,6 +2840,27 @@ def _read_notifications_dom_fallback(
     }
 
 
+def _read_notifications_dom_online_map(cdp: cdpmod.CDPClient) -> Dict[str, str]:
+    """Best-effort, non-throwing scan of visible notification cards for DOM-only online tags ('1小时前在线' etc.)."""
+    try:
+        res = cdp.eval_js("""(() => {
+            const out = {};
+            const nameCards = [...document.querySelectorAll('[data-e2e="user-name-card"]')];
+            for (const nc of nameCards) {
+                const nick = (nc.innerText || '').trim();
+                if (!nick) continue;
+                const card = nc.closest('li') || (nc.parentElement && nc.parentElement.parentElement) || nc.parentElement || nc;
+                const txt = (card.innerText || '').trim().replace(/\\s+/g, ' ');
+                const m = txt.match(/(?:\\d+\\s*(?:分钟|小时|天)前在线|刚刚在线|刚刚活跃|在线)/);
+                if (m && !out[nick]) out[nick] = m[0].replace(/\\s+/g, '');
+            }
+            return out;
+        })()""", timeout=3.0)
+        return res if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
 def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     t0 = time.time()
     category = str(getattr(args, "category", "all") or "all").strip().lower()
@@ -2605,6 +2985,9 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 unread_only=unread_only,
             )
             source_used = "xhr"
+            if trigger.get("panel_opened") and extracted.get("items"):
+                online_map = _read_notifications_dom_online_map(cdp)
+                enrich_notifications_with_online_status(extracted["items"], online_map)
         else:
             if not trigger.get("panel_opened"):
                 return {

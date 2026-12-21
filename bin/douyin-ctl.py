@@ -1122,6 +1122,8 @@ def cmd_check_inbox(args):
                 out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 2)
 
         clicked = open_im_drawer(cdp)
+        # Self-heal sticky /chat search mode (.searchSearchInputsearch_cancel) so conversation list is visible
+        search_mode_exited = douyin_chat.exit_chat_search_mode_if_open(cdp)
         cdp.pump_events(1.5)
 
         # Passively harvest XHR response bodies related to IM / notice / conversation
@@ -1137,51 +1139,172 @@ def cmd_check_inbox(args):
                         "url": u.split("?")[0][-70:],
                     })
 
-        # Extract deduplicated structured conversations from IM drawer OR /chat left list (filter footer noise)
+        # Extract deduplicated structured conversations from /chat left list OR IM drawer.
+        # Item 1 fix: on /chat, query [data-e2e="conversation-item"] directly and read semantic child
+        # selectors (.conversationConversationItemtitle, .ConversationItemTagNextToTitletimeStr,
+        # .ConversationItemDeschintWrapper) on the LIVE node (never detached clone.innerText!).
+        # Real unread comes ONLY from .ConversationItemUnReadCount* badges; 🔥 streak stays in `heat_days`.
         dom_info = cdp.eval_js(r"""(() => {
             const noise = /^(保存登录信息|批量管理|日期筛选|消息|友情链接|站点地图|下载抖音|抖音电商|电子营业执照|京ICP|｜)/;
             const timeRe = /(刚刚|\d+秒前|\d+分钟前|\d+小时前|\d+天前|\d{2}:\d{2}|昨天(\s*\d{2}:\d{2})?|前天(\s*\d{2}:\d{2})?|\d{2}-\d{2})/;
+            const isVis = (el) => {
+                if (!el) return false;
+                const cs = getComputedStyle(el);
+                if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const extractBadges = (root) => {
+                let unread = "";
+                const badgeWrap = root.querySelector('.ConversationItemUnReadCountim-saas-unreadCountBadge');
+                if (badgeWrap && isVis(badgeWrap)) {
+                    const numEl = badgeWrap.querySelector('.semi-badge-count, .ConversationItemUnReadCountdigitsNumberPop') || badgeWrap;
+                    const txt = (numEl.innerText || "").trim();
+                    if (/^[1-9]\d{0,2}\+?$|^99\+$/.test(txt)) unread = txt;
+                } else {
+                    // Drawer fallback: explicit unread badge only (strictly excluding 🔥 streak container)
+                    const altBadge = [...root.querySelectorAll('[class*="unreadCount"] .semi-badge-count, [class*="unreadCount"], .semi-badge-count')]
+                        .find(b => isVis(b) && !b.closest('.commonStreakstreakContainer'));
+                    if (altBadge) {
+                        const txt = (altBadge.innerText || "").trim();
+                        if (/^[1-9]\d{0,2}\+?$|^99\+$/.test(txt)) unread = txt;
+                    }
+                }
+                const mutedDot = root.querySelector('.ConversationItemUnReadCountmutedUnreadBadge, [class*="mutedUnreadBadge"]');
+                const mutedUnread = Boolean(mutedDot && isVis(mutedDot));
+                let heatDays = null;
+                let heatRaw = "";
+                const streakEl = root.querySelector('.commonStreaknormalText') || root.querySelector('.commonStreakstreakContainer');
+                if (streakEl && isVis(streakEl)) {
+                    heatRaw = (streakEl.innerText || "").trim();
+                    const m = heatRaw.match(/\d+/);
+                    if (m) heatDays = parseInt(m[0], 10);
+                }
+                return {unread, mutedUnread, heatDays, heatRaw};
+            };
+            const extractLiveFallbackLines = (root, badges) => {
+                // Use LIVE node innerText (preserves CSS block line breaks) and strip only exact badge lines
+                const rawLines = (root.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+                let skippedHeat = false;
+                let skippedUnread = false;
+                const out = [];
+                for (const ln of rawLines) {
+                    if (!skippedHeat && badges.heatDays !== null && (ln === String(badges.heatDays) || (badges.heatRaw && ln === badges.heatRaw))) {
+                        skippedHeat = true;
+                        continue;
+                    }
+                    if (!skippedUnread && badges.unread && ln === badges.unread) {
+                        skippedUnread = true;
+                        continue;
+                    }
+                    out.push(ln);
+                }
+                return out;
+            };
+            const readIsGroupFromFiber = (root) => {
+                try {
+                    const fk = Object.keys(root).find(k => k.startsWith('__reactFiber'));
+                    let f = fk ? root[fk] : null;
+                    for (let d = 0; d < 12 && f; d++, f = f.return) {
+                        const p = f.memoizedProps || {};
+                        const conv = p.conversation || (p.data && p.data.conversation) || null;
+                        if (conv && typeof conv === 'object' && conv.bizType !== undefined) {
+                            return conv.bizType === 2;
+                        }
+                    }
+                } catch (_) {}
+                return null;
+            };
+
             const isChatPage = location.pathname.startsWith("/chat");
-            const rows = [...document.querySelectorAll("div,li")]
+            const convItems = [...document.querySelectorAll('.conversationConversationItemwrapper[data-e2e="conversation-item"]')]
                 .filter(e => {
                     const r = e.getBoundingClientRect();
-                    const inZone = isChatPage
-                        ? (r.left >= 0 && r.left < 360 && r.top >= 50 && r.width >= 180 && r.height >= 48 && r.height <= 96)
-                        : (r.left > 780 && r.top > 60 && r.width >= 200 && r.height >= 48 && r.height <= 96);
-                    if (!inZone) return false;
-                    const t = (e.innerText || "").trim();
-                    return t && timeRe.test(t) && !noise.test(t) && !t.includes("隐私设置");
+                    return isVis(e) && r.width >= 150 && r.height >= 40 && r.top >= 40;
                 })
-                .map(e => {
-                    const r = e.getBoundingClientRect();
-                    const lines = (e.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
-                    return {y: Math.round(r.y), lines, raw: lines.join(" | ").slice(0, 140)};
-                });
-            const byY = new Map();
-            for (const row of rows) {
-                const key = Math.round(row.y / 20);
-                const prev = byY.get(key);
-                if (!prev || (row.lines.length >= prev.lines.length && row.raw.length <= prev.raw.length + 20)) {
-                    byY.set(key, row);
+                .sort((a, b) => a.getBoundingClientRect().y - b.getBoundingClientRect().y);
+
+            let convs = [];
+            if (convItems.length) {
+                convs = convItems.slice(0, 15).map(el => {
+                    const badges = extractBadges(el);
+                    const titleEl = el.querySelector('.conversationConversationItemtitle');
+                    const timeEl = el.querySelector('.ConversationItemTagNextToTitletimeStr');
+                    const previewEl = el.querySelector('.ConversationItemDeschintWrapper, .ConversationItemHintHint, .ConversationItemDescleft');
+                    let name = titleEl ? (titleEl.innerText || "").trim() : "";
+                    let timeStr = timeEl ? (timeEl.innerText || "").trim() : "";
+                    let preview = previewEl ? (previewEl.innerText || "").replace(/\s+/g, " ").trim() : "";
+                    if (!name || (!timeStr && !preview)) {
+                        const l = extractLiveFallbackLines(el, badges);
+                        const timeIdx = l.findIndex(x => timeRe.test(x));
+                        if (!name) name = l[0] || "";
+                        if (!timeStr && timeIdx >= 0) timeStr = l[timeIdx];
+                        if (!preview) preview = timeIdx >= 0 ? l.slice(timeIdx + 1).join(" ") : l.slice(1).join(" ");
+                    }
+                    const isGroup = readIsGroupFromFiber(el);
+                    return {
+                        name,
+                        unread: badges.unread,
+                        muted_unread: badges.mutedUnread,
+                        heat_days: badges.heatDays,
+                        is_group: isGroup,
+                        time: timeStr,
+                        preview: preview.slice(0, 90),
+                    };
+                }).filter(c => c.name && !noise.test(c.name));
+            } else {
+                const rows = [...document.querySelectorAll("div,li")]
+                    .filter(e => {
+                        const r = e.getBoundingClientRect();
+                        const inZone = isChatPage
+                            ? (r.left >= 0 && r.left < 360 && r.top >= 50 && r.width >= 180 && r.height >= 48 && r.height <= 96)
+                            : (r.left > 780 && r.top > 60 && r.width >= 200 && r.height >= 48 && r.height <= 96);
+                        if (!inZone) return false;
+                        const t = (e.innerText || "").trim();
+                        return t && timeRe.test(t) && !noise.test(t) && !t.includes("隐私设置");
+                    })
+                    .map(e => {
+                        const r = e.getBoundingClientRect();
+                        const badges = extractBadges(e);
+                        const lines = extractLiveFallbackLines(e, badges);
+                        return {y: Math.round(r.y), lines, badges, raw: lines.join(" | ").slice(0, 140)};
+                    });
+                const byY = new Map();
+                for (const row of rows) {
+                    const key = Math.round(row.y / 20);
+                    const prev = byY.get(key);
+                    if (!prev || (row.lines.length >= prev.lines.length && row.raw.length <= prev.raw.length + 20)) {
+                        byY.set(key, row);
+                    }
                 }
+                convs = [...byY.values()].sort((a,b) => a.y - b.y).slice(0, 15).map(row => {
+                    const l = row.lines;
+                    const timeIdx = l.findIndex(x => timeRe.test(x));
+                    const name = l[0] || "";
+                    const timeStr = timeIdx >= 0 ? l[timeIdx] : "";
+                    const preview = timeIdx >= 0 ? l.slice(timeIdx + 1).join(" ") : l.slice(1).join(" ");
+                    return {
+                        name,
+                        unread: row.badges.unread,
+                        muted_unread: row.badges.mutedUnread,
+                        heat_days: row.badges.heatDays,
+                        time: timeStr,
+                        preview: preview.slice(0, 90),
+                    };
+                }).filter(c => c.name && !noise.test(c.name));
             }
-            const convs = [...byY.values()].sort((a,b) => a.y - b.y).slice(0, 15).map(row => {
-                const l = row.lines;
-                const timeIdx = l.findIndex(x => timeRe.test(x));
-                let name = l[0] || "";
-                let unread = "";
-                let timeStr = timeIdx >= 0 ? l[timeIdx] : "";
-                let preview = timeIdx >= 0 ? l.slice(timeIdx + 1).join(" ") : l.slice(1).join(" ");
-                if (timeIdx === 2 && /^\d{1,3}\+?$/.test(l[1])) unread = l[1];
-                return {name, unread, time: timeStr, preview: preview.slice(0, 90)};
-            }).filter(c => c.name && !noise.test(c.name));
             const headerBadges = [...document.querySelectorAll("header *")].filter(e => {
                 const t = (e.innerText || "").trim();
                 const r = e.getBoundingClientRect();
                 return /^[1-9]\d{0,2}$|^99\+$/.test(t) && r.left > 1000 && r.top < 80;
             }).map(e => (e.innerText || "").trim());
             return {headerBadges: [...new Set(headerBadges)], conversations: convs};
-        })()""")
+        })()""") or {"headerBadges": [], "conversations": []}
+        norm_convs = []
+        for raw_c in (dom_info.get("conversations") or []):
+            nc = douyin_chat.normalize_inbox_conversation(raw_c)
+            if nc:
+                norm_convs.append(nc)
 
         if args.park_after:
             cdp.pause_media()
@@ -1197,9 +1320,10 @@ def cmd_check_inbox(args):
             "chat_tab_created": bool(chat_ensured.get("created", False)),
             "url": health["url"],
             "drawer_opened": clicked,
+            "search_mode_exited": bool(search_mode_exited),
             "im_xhr_seen": im_urls[:12],
-            "unread_badges": dom_info["headerBadges"],
-            "conversations": dom_info["conversations"],
+            "unread_badges": dom_info.get("headerBadges") or [],
+            "conversations": norm_convs,
         })
     except Exception as e:
         db_set("last_error", str(e)[:200])

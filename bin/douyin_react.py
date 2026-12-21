@@ -866,13 +866,27 @@ def select_click_target(
     }
 
 
-def parse_submit_payload(action_type: str, payload: Any, http_status: int) -> Dict[str, Any]:
+def parse_submit_payload(
+    action_type: str,
+    payload: Any,
+    http_status: int,
+    raw_body_len: Optional[int] = None,
+    raw_body_preview: str = "",
+    method: str = "",
+) -> Dict[str, Any]:
     """
     Parse Douyin digg or collect response JSON following exact live frontend checks:
       - like (/aweme/v1/web/commit/item/digg/): status_code === 0 && is_digg !== undefined
       - favorite (/aweme/v1/web/aweme/collect/): status_code === 0
     """
     get_action_spec(action_type)
+    extra_meta: Dict[str, Any] = {}
+    if method:
+        extra_meta["method"] = str(method).upper()
+    if raw_body_len is not None:
+        extra_meta["raw_body_len"] = int(raw_body_len)
+        extra_meta["raw_body_preview"] = str(raw_body_preview or "")[:120]
+
     if not isinstance(payload, dict):
         return {
             "http_status": http_status,
@@ -884,6 +898,7 @@ def parse_submit_payload(action_type: str, payload: Any, http_status: int) -> Di
             "is_captcha_error": False,
             "is_rate_limit": False,
             "parse_ok": False,
+            **extra_meta,
         }
 
     status_code = payload.get("status_code")
@@ -919,6 +934,7 @@ def parse_submit_payload(action_type: str, payload: Any, http_status: int) -> Di
         "is_captcha_error": is_captcha_error,
         "is_rate_limit": is_rate_limit,
         "parse_ok": True,
+        **extra_meta,
     }
 
 
@@ -1048,6 +1064,66 @@ def classify_react_outcome(
             "toast_text": toast_text or "",
         }
 
+    # 3B. Silent HTTP 200 empty body (anti-bot / second-verification drop): NEVER confirm optimistic DOM!
+    is_empty_200 = bool(
+        submit_res is not None
+        and http_status == 200
+        and not submit_res.get("parse_ok")
+        and submit_res.get("raw_body_len") == 0
+    )
+    if is_empty_200:
+        tr = cdpmod.translate_douyin_error(None, "", toast_text=toast_text, action=action_type) if toast_text else None
+        if not dom_flipped and state_after.get("state") == "inactive":
+            pause = bool(tr and tr.get("pause_for_human"))
+            action_label = get_action_spec(action_type)["label_zh"]
+            default_msg = (
+                "接口返回空响应（疑似触发风控或二次校验），点赞未落盘"
+                if action_type in ("like", "comment_like")
+                else f"接口返回空响应（疑似触发风控或二次校验），{action_label}未落盘"
+            )
+            return {
+                "ok": False,
+                "ledger_status": da.STATUS_FAILED_DEFINITE,
+                "exit_code": EXIT_CAPTCHA_OR_AUTH if pause else EXIT_FAILED_DEFINITE,
+                "xhr_confirmed": False,
+                "dom_flipped": False,
+                "dual_verified": False,
+                "count_increased": count_increased,
+                "rate_limited": bool(tr and tr.get("error_category") == "rate_limited"),
+                "pause_for_human": pause,
+                "reason": f"{action_type}_rejected_empty_body",
+                "error_code": tr.get("error_code") if tr else None,
+                "error_category": "risk_or_empty_response",
+                "human_message": (
+                    tr.get("human_message")
+                    if (tr and tr.get("human_message"))
+                    else default_msg
+                ),
+                "retryable": False,
+                "toast_text": (tr.get("toast_text") if tr else "") or (toast_text or ""),
+            }
+        return {
+            "ok": False,
+            "ledger_status": da.STATUS_UNKNOWN_NEED_AUDIT,
+            "exit_code": EXIT_UNKNOWN_AUDIT,
+            "xhr_confirmed": False,
+            "dom_flipped": dom_flipped,
+            "dual_verified": False,
+            "count_increased": count_increased,
+            "rate_limited": bool(tr and tr.get("error_category") == "rate_limited"),
+            "pause_for_human": False,
+            "reason": "empty_200_submit_response_unverified",
+            "error_code": tr.get("error_code") if tr else None,
+            "error_category": "risk_or_empty_response",
+            "human_message": (
+                tr.get("human_message")
+                if (tr and tr.get("human_message"))
+                else "接口返回空响应（疑似触发风控或二次校验），页面状态尚未确认回滚，请先只读审计"
+            ),
+            "retryable": False,
+            "toast_text": (tr.get("toast_text") if tr else "") or (toast_text or ""),
+        }
+
     # 4. DOM reliably flipped without XHR capture (ONLY if no HTTP error and no network failure!)
     if dom_flipped and submit_res is None and not submit_failures:
         return {
@@ -1120,6 +1196,7 @@ class ReactNetworkCapture:
         self.pending: Dict[str, Dict[str, Any]] = {}
         self.finished: set = set()
         self.fetched: set = set()
+        self.ignored_rids: set = set()
         self.details: List[Dict[str, Any]] = []
         self.comment_lists: List[Dict[str, Any]] = []
         self.reply_lists: List[Dict[str, Any]] = []
@@ -1131,10 +1208,24 @@ class ReactNetworkCapture:
         self.submit_requests.clear()
         self.submit_responses.clear()
         self.submit_failures.clear()
+        self.ignored_rids.clear()
         for rid in [k for k, v in self.pending.items() if v.get("kind") == "submit"]:
             self.pending.pop(rid, None)
             self.finished.discard(rid)
             self.fetched.discard(rid)
+
+    def pick_best_submit_response(self) -> Optional[Dict[str, Any]]:
+        """
+        Choose the most authoritative submit response: prefer the latest parsed JSON receipt
+        (or explicit 4xx HTTP error) over an earlier empty-200/unparseable response.
+        """
+        if not self.submit_responses:
+            return None
+        for resp in reversed(self.submit_responses):
+            http_st = resp.get("http_status")
+            if resp.get("parse_ok") or (isinstance(http_st, int) and 400 <= http_st < 500):
+                return resp
+        return self.submit_responses[-1]
 
     def drain(self, cdp: dc.CDPClient) -> None:
         batch, cdp.events = cdp.events, []
@@ -1145,22 +1236,32 @@ class ReactNetworkCapture:
                 req = params.get("request") or {}
                 url = req.get("url") or ""
                 rid = params.get("requestId")
+                method = str(req.get("method") or "").upper()
+                req_type = str(params.get("type") or "")
                 if rid and self.submit_re.search(url):
+                    if method == "OPTIONS" or req_type.lower() == "preflight":
+                        self.ignored_rids.add(rid)
+                        continue
                     self.submit_requests.append({
                         "request_id": rid,
-                        "method": req.get("method") or "",
+                        "method": method,
                         "url": url.split("?")[0],
                     })
-                    self.pending[rid] = {"kind": "submit", "url": url, "status": 0}
+                    self.pending[rid] = {"kind": "submit", "url": url, "status": 0, "method": method}
             elif m == "Network.responseReceived":
                 rid = params.get("requestId")
                 resp = params.get("response") or {}
                 url = resp.get("url") or ""
                 status = int(resp.get("status") or 0)
-                if not rid:
+                req_type = str(params.get("type") or "")
+                if not rid or rid in self.ignored_rids:
                     continue
                 if self.submit_re.search(url):
-                    self.pending[rid] = {"kind": "submit", "url": url, "status": status}
+                    if req_type.lower() == "preflight":
+                        self.ignored_rids.add(rid)
+                        continue
+                    prev_method = str((self.pending.get(rid) or {}).get("method") or "")
+                    self.pending[rid] = {"kind": "submit", "url": url, "status": status, "method": prev_method}
                 elif status == 200 and AWEME_DETAIL_URL_RE.search(url):
                     self.pending[rid] = {"kind": "detail", "url": url, "status": status}
                 elif status == 200 and COMMENT_REPLY_LIST_URL_RE.search(url):
@@ -1169,11 +1270,11 @@ class ReactNetworkCapture:
                     self.pending[rid] = {"kind": "comment_list", "url": url, "status": status}
             elif m == "Network.loadingFinished":
                 rid = params.get("requestId")
-                if rid and rid in self.pending:
+                if rid and rid not in self.ignored_rids and rid in self.pending:
                     self.finished.add(rid)
             elif m == "Network.loadingFailed":
                 rid = params.get("requestId")
-                if rid and rid in self.pending and self.pending[rid]["kind"] == "submit":
+                if rid and rid not in self.ignored_rids and rid in self.pending and self.pending[rid]["kind"] == "submit":
                     self.submit_failures.append({
                         "request_id": rid,
                         "error_text": params.get("errorText") or "",
@@ -1189,22 +1290,35 @@ class ReactNetworkCapture:
                     rids.append(rid)
 
         for rid in rids:
-            if rid in self.fetched:
+            if rid in self.fetched or rid in self.ignored_rids:
                 continue
             meta = self.pending.get(rid)
             if not meta:
                 continue
             kind = meta["kind"]
             http_status = int(meta.get("status") or 0)
+            req_method = str(meta.get("method") or "")
             try:
                 res = cdp.call("Network.getResponseBody", {"requestId": rid}, timeout=4.0)
                 raw = res.get("body") or ""
                 if res.get("base64Encoded"):
                     raw = base64.b64decode(raw).decode("utf-8", errors="replace")
                 self.fetched.add(rid)
-                payload = json.loads(raw) if raw else None
+                raw_len = len(raw)
+                raw_preview = re.sub(r"\s+", " ", raw).strip()[:120]
+                try:
+                    payload = json.loads(raw) if raw else None
+                except Exception:
+                    payload = None
                 if kind == "submit":
-                    parsed = parse_submit_payload(self.action_type, payload, http_status)
+                    parsed = parse_submit_payload(
+                        self.action_type,
+                        payload,
+                        http_status,
+                        raw_body_len=raw_len,
+                        raw_body_preview=raw_preview,
+                        method=req_method,
+                    )
                     parsed["url"] = meta["url"].split("?")[0]
                     self.submit_responses.append(parsed)
                 elif kind == "detail" and isinstance(payload, dict):
@@ -1216,7 +1330,14 @@ class ReactNetworkCapture:
             except Exception:
                 if kind == "submit" and rid in self.finished:
                     self.fetched.add(rid)
-                    parsed = parse_submit_payload(self.action_type, None, http_status)
+                    parsed = parse_submit_payload(
+                        self.action_type,
+                        None,
+                        http_status,
+                        raw_body_len=0,
+                        raw_body_preview="",
+                        method=req_method,
+                    )
                     parsed["url"] = meta["url"].split("?")[0]
                     self.submit_responses.append(parsed)
 
@@ -2540,29 +2661,57 @@ def run_comment_like(
         toast_text = ""
         state_after: Dict[str, Any] = state_before
         wait_dl = time.time() + 5.0
-        got_xhr_ts: Optional[float] = None
+        got_confirmed_ts: Optional[float] = None
+        got_empty_200_ts: Optional[float] = None
         while time.time() < wait_dl:
             cdp.pump_events(0.25)
             net.collect(cdp, include_unfinished_submit=(time.time() > wait_dl - 1.0))
-            if net.submit_responses and submit_res is None:
-                submit_res = net.submit_responses[-1]
-                got_xhr_ts = time.time()
-                if submit_res.get("effective_status_code") not in (None, 0):
+            latest = net.pick_best_submit_response()
+            if latest is not None:
+                submit_res = latest
+                eff_code = submit_res.get("effective_status_code")
+                http_st = submit_res.get("http_status")
+                is_explicit_reject = (
+                    (eff_code is not None and eff_code != 0)
+                    or (isinstance(http_st, int) and 400 <= http_st < 500)
+                )
+                if is_explicit_reject:
                     time.sleep(0.45)
                     toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
                     break
+                if http_st == 200 and eff_code == 0:
+                    if got_confirmed_ts is None:
+                        got_confirmed_ts = time.time()
+                elif http_st == 200 and not submit_res.get("parse_ok") and submit_res.get("raw_body_len") == 0:
+                    if got_empty_200_ts is None:
+                        got_empty_200_ts = time.time()
 
             state_after, _ = read_comment_like_state(
                 cdp, net, btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=False
             )
-            if submit_res and state_after.get("state") == "active":
+            # NEVER early-break on optimistic active DOM unless XHR is genuinely confirmed (HTTP 200 + code 0)!
+            if (
+                submit_res
+                and submit_res.get("http_status") == 200
+                and submit_res.get("effective_status_code") == 0
+                and state_after.get("state") == "active"
+            ):
                 break
-            if submit_res and submit_res.get("effective_status_code") == 0 and got_xhr_ts and (time.time() - got_xhr_ts >= 1.5):
+            if got_confirmed_ts is not None and (time.time() - got_confirmed_ts >= 1.5):
                 break
+            # Empty HTTP 200 (suspected risk/preflight drop): wait ~1.8s for a real POST OR optimistic DOM revert + toast
+            if got_empty_200_ts is not None:
+                if state_after.get("state") == "inactive" and (time.time() - got_empty_200_ts >= 0.6):
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
+                    break
+                if time.time() - got_empty_200_ts >= 1.8:
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
+                    break
 
         net.collect(cdp, include_unfinished_submit=True)
-        if net.submit_responses:
-            submit_res = net.submit_responses[-1]
+        best_final = net.pick_best_submit_response()
+        if best_final is not None:
+            submit_res = best_final
         if not toast_text and (not submit_res or submit_res.get("effective_status_code") != 0):
             toast_text = cdpmod.capture_visible_toast(cdp)
         state_after, _ = read_comment_like_state(
@@ -3409,29 +3558,57 @@ def run_react(
         toast_text = ""
         state_after: Dict[str, Any] = state_before
         wait_dl = time.time() + 5.0
-        got_xhr_ts: Optional[float] = None
+        got_confirmed_ts: Optional[float] = None
+        got_empty_200_ts: Optional[float] = None
         while time.time() < wait_dl:
             cdp.pump_events(0.25)
             net.collect(cdp, include_unfinished_submit=(time.time() > wait_dl - 1.0))
-            if net.submit_responses and submit_res is None:
-                submit_res = net.submit_responses[-1]
-                got_xhr_ts = time.time()
-                if submit_res.get("effective_status_code") not in (None, 0):
+            latest = net.pick_best_submit_response()
+            if latest is not None:
+                submit_res = latest
+                eff_code = submit_res.get("effective_status_code")
+                http_st = submit_res.get("http_status")
+                is_explicit_reject = (
+                    (eff_code is not None and eff_code != 0)
+                    or (isinstance(http_st, int) and 400 <= http_st < 500)
+                )
+                if is_explicit_reject:
                     # Wait briefly for toast mount & any optimistic UI rollback
                     time.sleep(0.45)
                     toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
                     break
+                if http_st == 200 and eff_code == 0:
+                    if got_confirmed_ts is None:
+                        got_confirmed_ts = time.time()
+                elif http_st == 200 and not submit_res.get("parse_ok") and submit_res.get("raw_body_len") == 0:
+                    if got_empty_200_ts is None:
+                        got_empty_200_ts = time.time()
 
             state_after, _ = read_react_state(cdp, net, action_type, aweme_id=aweme_id, check_xhr=False)
-            if submit_res and state_after.get("state") == "active":
+            # NEVER early-break on optimistic active DOM unless XHR is genuinely confirmed (HTTP 200 + code 0)!
+            if (
+                submit_res
+                and submit_res.get("http_status") == 200
+                and submit_res.get("effective_status_code") == 0
+                and state_after.get("state") == "active"
+            ):
                 break
-            if submit_res and submit_res.get("effective_status_code") == 0 and got_xhr_ts and (time.time() - got_xhr_ts >= 1.5):
+            if got_confirmed_ts is not None and (time.time() - got_confirmed_ts >= 1.5):
                 break
+            # Empty HTTP 200 (suspected risk/preflight drop): wait ~1.8s for a real POST OR optimistic DOM revert + toast
+            if got_empty_200_ts is not None:
+                if state_after.get("state") == "inactive" and (time.time() - got_empty_200_ts >= 0.6):
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
+                    break
+                if time.time() - got_empty_200_ts >= 1.8:
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
+                    break
 
         # Final collect & read-back
         net.collect(cdp, include_unfinished_submit=True)
-        if net.submit_responses:
-            submit_res = net.submit_responses[-1]
+        best_final = net.pick_best_submit_response()
+        if best_final is not None:
+            submit_res = best_final
         if not toast_text and (not submit_res or submit_res.get("effective_status_code") != 0):
             toast_text = cdpmod.capture_visible_toast(cdp)
         state_after, _ = read_react_state(cdp, net, action_type, aweme_id=aweme_id, check_xhr=False)

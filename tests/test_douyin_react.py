@@ -1496,6 +1496,218 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
         self.assertTrue(res_to["retryable"])
         self.assertEqual(res_to["page_type"], "note")
 
+    def test_item2_network_capture_ignores_options_preflight_and_tracks_raw_body_meta(self):
+        net = dr.ReactNetworkCapture("comment_like")
+        fake_cdp = mock.MagicMock()
+        post_body = json.dumps({"status_code": 0, "status_msg": ""})
+        fake_cdp.events = [
+            # CORS OPTIONS preflight must be ignored completely (even across responseReceived/loadingFinished)
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "req_opt", "type": "Preflight", "request": {"method": "OPTIONS", "url": "https://www.douyin.com/aweme/v1/web/comment/digg?aid=6383"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "req_opt", "type": "Preflight", "response": {"url": "https://www.douyin.com/aweme/v1/web/comment/digg?aid=6383", "status": 200}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "req_opt"}},
+            # First real POST returns empty 200
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "req_empty", "type": "XHR", "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/comment/digg?aid=6383"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "req_empty", "type": "XHR", "response": {"url": "https://www.douyin.com/aweme/v1/web/comment/digg?aid=6383", "status": 200}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "req_empty"}},
+            # Second real POST returns valid status_code=0 JSON
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "req_ok", "type": "XHR", "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/comment/digg?aid=6383"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "req_ok", "type": "XHR", "response": {"url": "https://www.douyin.com/aweme/v1/web/comment/digg?aid=6383", "status": 200}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "req_ok"}},
+        ]
+
+        def _fake_body(method, params, timeout=4.0):
+            rid = params["requestId"]
+            self.assertNotEqual(rid, "req_opt", "OPTIONS preflight must never have getResponseBody called")
+            if rid == "req_empty":
+                return {"body": "", "base64Encoded": False}
+            return {"body": post_body, "base64Encoded": False}
+
+        fake_cdp.call.side_effect = _fake_body
+        net.collect(fake_cdp)
+
+        self.assertEqual(len(net.submit_requests), 2)
+        self.assertTrue(all(r["method"] == "POST" for r in net.submit_requests))
+        self.assertEqual(len(net.submit_responses), 2)
+        by_len = {r["raw_body_len"]: r for r in net.submit_responses}
+        self.assertIn(0, by_len)
+        self.assertFalse(by_len[0]["parse_ok"])
+        self.assertEqual(by_len[0]["raw_body_preview"], "")
+        self.assertEqual(by_len[0]["method"], "POST")
+        self.assertIn(len(post_body), by_len)
+        self.assertTrue(by_len[len(post_body)]["parse_ok"])
+        self.assertEqual(by_len[len(post_body)]["effective_status_code"], 0)
+        # pick_best_submit_response always prefers parsed JSON receipt over empty 200
+        best = net.pick_best_submit_response()
+        self.assertTrue(best["parse_ok"])
+        self.assertEqual(best["effective_status_code"], 0)
+
+    def test_item2_classify_empty_200_reverted_vs_unreverted(self):
+        empty_200 = dr.parse_submit_payload("comment_like", None, 200, raw_body_len=0, raw_body_preview="", method="POST")
+        # 1. Empty 200 + optimistic DOM reverted to inactive -> FAILED_DEFINITE (exit 4)
+        out_rev = dr.classify_react_outcome(
+            "comment_like", empty_200, [], {"state": "inactive"}, {"increased": False}, toast_text=""
+        )
+        self.assertFalse(out_rev["ok"])
+        self.assertEqual(out_rev["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(out_rev["exit_code"], dr.EXIT_FAILED_DEFINITE)
+        self.assertEqual(out_rev["error_category"], "risk_or_empty_response")
+        self.assertEqual(out_rev["reason"], "comment_like_rejected_empty_body")
+        self.assertEqual(out_rev["human_message"], "接口返回空响应（疑似触发风控或二次校验），点赞未落盘")
+        self.assertFalse(out_rev["retryable"])
+
+        # 2. Empty 200 + optimistic DOM STILL active -> NEVER CONFIRMED! Returns UNKNOWN_NEED_AUDIT (exit 6)
+        out_act = dr.classify_react_outcome(
+            "comment_like", empty_200, [], {"state": "active"}, {"increased": True}, toast_text=""
+        )
+        self.assertFalse(out_act["ok"])
+        self.assertEqual(out_act["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(out_act["exit_code"], dr.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(out_act["error_category"], "risk_or_empty_response")
+        self.assertEqual(out_act["reason"], "empty_200_submit_response_unverified")
+        self.assertIn("空响应", out_act["human_message"])
+        self.assertFalse(out_act["retryable"])
+
+    def test_item2_comment_like_wait_loop_handles_empty_200_before_real_post_and_dom_revert(self):
+        aweme_id = "7000000000000000003"
+        cid = "7000000000000000201"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        find_hit = {
+            "found": True,
+            "target_comment": {"cid": cid, "author": "测试路人", "text": "评论内容", "dom_idx": 0, "source": "dom_fiber"},
+            "item_nonce": "titem_i2",
+            "scroll_steps": 0,
+            "checked_count": 1,
+        }
+        loc_ok = {
+            "found": True, "source": "comment-item-like-p", "scrolled": False,
+            "click_point": {"x": 212.0, "y": 412.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False, "hit_is_login_or_captcha": False},
+        }
+
+        def _dom_state(active: bool):
+            dom_btn = {
+                "active_signal": True if active else None,
+                "inactive_signal": None if active else True,
+                "svg_fills": ["rgb(254, 44, 85)" if active else "rgba(255, 255, 255, 0.6)"],
+                "text": "2490" if active else "2489",
+                "fiber_cid": cid,
+                "rect": {"x": 200.0, "y": 400.0, "width": 40.0, "height": 24.0},
+            }
+            return dr.evaluate_comment_like_state(dom_btn, xhr_comment=None, check_xhr=False), dom_btn
+
+        # Case A: Tick 1 gets empty-200 while optimistic DOM is active -> MUST NOT early-break -> Tick 2 gets real status_code=0 POST -> CONFIRMED!
+        poll_a = {"ticks": 0, "clicked": False}
+
+        class FakeCDPA:
+            def __init__(self, ws_url, role="work", target_id="T_A", **kw):
+                self.events = []
+                self.target_id = target_id
+            def call(self, method, params=None, timeout=15.0):
+                return {}
+            def bring_to_front(self):
+                pass
+            def pump_events(self, duration=0.25):
+                pass
+            def eval_js(self, expr, **kw):
+                return url if "location.href" in expr else True
+            def human_click(self, x, y):
+                poll_a["clicked"] = True
+            def close(self):
+                pass
+
+        def _collect_a(self_net, cdp, include_unfinished_submit=False):
+            if poll_a["clicked"]:
+                poll_a["ticks"] += 1
+                if poll_a["ticks"] == 1:
+                    self_net.submit_responses.append(
+                        dr.parse_submit_payload("comment_like", None, 200, raw_body_len=0, raw_body_preview="", method="POST")
+                    )
+                elif poll_a["ticks"] == 2:
+                    self_net.submit_responses.append(
+                        dr.parse_submit_payload("comment_like", {"status_code": 0, "status_msg": ""}, 200, raw_body_len=34, raw_body_preview='{"status_code":0}', method="POST")
+                    )
+
+        def _read_state_a(cdp, net, btn_nonce, target_cid="", aweme_id="", check_xhr=True):
+            return _dom_state(active=poll_a["clicked"])
+
+        t_seq_a = [100.0 + i * 0.25 for i in range(60)]
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "T_A", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}), \
+             mock.patch.object(dc, "CDPClient", FakeCDPA), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "scroll_and_find_comment_item", return_value=find_hit), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+             mock.patch.object(dr, "tag_comment_like_button", return_value="tbtn_a"), \
+             mock.patch.object(dr, "read_comment_like_state", side_effect=_read_state_a), \
+             mock.patch.object(dr, "prepare_comment_like_button", return_value=loc_ok), \
+             mock.patch.object(dr.ReactNetworkCapture, "collect", _collect_a), \
+             mock.patch.object(dr.cdpmod, "capture_visible_toast", return_value=""), \
+             mock.patch.object(dr.cdpmod, "clear_element_tag", return_value=None), \
+             mock.patch.object(dr.time, "time", side_effect=t_seq_a), \
+             mock.patch.object(dr.time, "sleep", return_value=None):
+            res_a, code_a = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid=cid, task_id="t-i2-a", send=True),
+                db_path=self.db_path, send_env_file=self.env_file,
+            )
+        self.assertEqual(code_a, dr.EXIT_OK)
+        self.assertTrue(res_a["ok"] and res_a["dual_verified"])
+        self.assertGreaterEqual(poll_a["ticks"], 2)
+        self.assertEqual(da.get_action("t-i2-a", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_CONFIRMED)
+
+        # Case B: Tick 1 gets empty-200 while optimistic DOM is active (2490), then DOM reverts to inactive (2489) on tick 3 -> FAILED_DEFINITE (exit 4)!
+        poll_b = {"ticks": 0, "clicked": False}
+
+        class FakeCDPB(FakeCDPA):
+            def human_click(self, x, y):
+                poll_b["clicked"] = True
+
+        def _collect_b(self_net, cdp, include_unfinished_submit=False):
+            if poll_b["clicked"]:
+                poll_b["ticks"] += 1
+                if poll_b["ticks"] == 1:
+                    self_net.submit_responses.append(
+                        dr.parse_submit_payload("comment_like", None, 200, raw_body_len=0, raw_body_preview="", method="POST")
+                    )
+
+        def _read_state_b(cdp, net, btn_nonce, target_cid="", aweme_id="", check_xhr=True):
+            # Before click: inactive; ticks 1-2: optimistic active (2490); tick >= 3: reverted to inactive (2489)
+            return _dom_state(active=(poll_b["clicked"] and poll_b["ticks"] < 3))
+
+        t_seq_b = [200.0 + i * 0.35 for i in range(60)]
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "T_B", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}), \
+             mock.patch.object(dc, "CDPClient", FakeCDPB), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "scroll_and_find_comment_item", return_value=find_hit), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+             mock.patch.object(dr, "tag_comment_like_button", return_value="tbtn_b"), \
+             mock.patch.object(dr, "read_comment_like_state", side_effect=_read_state_b), \
+             mock.patch.object(dr, "prepare_comment_like_button", return_value=loc_ok), \
+             mock.patch.object(dr.ReactNetworkCapture, "collect", _collect_b), \
+             mock.patch.object(dr.cdpmod, "capture_visible_toast", return_value=""), \
+             mock.patch.object(dr.cdpmod, "clear_element_tag", return_value=None), \
+             mock.patch.object(dr.time, "time", side_effect=t_seq_b), \
+             mock.patch.object(dr.time, "sleep", return_value=None):
+            res_b, code_b = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid=cid, task_id="t-i2-b", send=True),
+                db_path=self.db_path, send_env_file=self.env_file,
+            )
+        self.assertEqual(code_b, dr.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res_b["ok"])
+        self.assertEqual(res_b["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(res_b["error_category"], "risk_or_empty_response")
+        self.assertEqual(res_b["reason"], "comment_like_rejected_empty_body")
+        self.assertEqual(res_b["human_message"], "接口返回空响应（疑似触发风控或二次校验），点赞未落盘")
+        self.assertFalse(res_b["retryable"])
+        self.assertGreaterEqual(poll_b["ticks"], 3)
+        self.assertEqual(da.get_action("t-i2-b", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_FAILED_DEFINITE)
+
 
 if __name__ == "__main__":
     unittest.main()

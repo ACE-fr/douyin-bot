@@ -1396,7 +1396,8 @@ class TestQAMatrixBugFixes(unittest.TestCase):
         info = dread._try_switch_comment_sort(fake_cdp, "time")
         self.assertEqual(info["requested"], "time")
         self.assertFalse(info["applied"])
-        self.assertEqual(info["reason"], "sort_control_not_found")
+        self.assertEqual(info["reason"], "sort_not_supported_on_web")
+        self.assertIn("不提供按时间排序", info["note"])
         # Strictly scoped — must NOT fall back to the bare `document` root!
         self.assertNotIn("|| document;", captured_exprs[0])
         self.assertIn("comment_panel_not_found", captured_exprs[0])
@@ -1662,6 +1663,133 @@ class TestQAMatrixBugFixes(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(call_order, ["scroll_down", "reset_scroll_top", "expand_replies"])
         self.assertEqual(res["meta"]["reply_expand"]["scroll_reset"]["method"], "sidebar_scrollTop_0")
+
+    def test_item4_meta_detect_never_leaks_raw_detail_obj_in_comments_or_read(self):
+        aid = "7000000000000000027"
+        raw_detail = {
+            "aweme_id": aid,
+            "aweme_type": 163,
+            "create_time": 1700000000,
+            "desc": "防泄露测试",
+            "author": {
+                "nickname": "示例作者",
+                "sec_uid": "MS4wLjAB_author",
+                "unique_id": "demo_handle",
+                "follower_count": 12345,
+            },
+            "statistics": {
+                "digg_count": 500,
+                "comment_count": 25,
+                "collect_count": 88,
+                "share_count": 12,
+            },
+            "article_info": {
+                "article_title": "防泄露长文标题",
+                "article_content": json.dumps({"markdown": "正文第一段。\n\n正文第二段。"}, ensure_ascii=False),
+            },
+            "huge_secret_blob": "X" * 4096,
+        }
+        detect_raw = {
+            "detected_type": "article",
+            "reason": "xhr_article",
+            "url": f"https://www.douyin.com/article/{aid}",
+            "aweme_id": aid,
+            "detail_obj": raw_detail,
+            "dom_probe": {"has_article_dom": True},
+            "early_safety": None,
+            "ticks": 2,
+        }
+        summary = dread._summarize_detect_info(detect_raw)
+        self.assertEqual(set(summary.keys()), {"detected_type", "reason", "url", "aweme_id", "has_detail", "ticks"})
+        self.assertTrue(summary["has_detail"])
+        self.assertNotIn("detail_obj", summary)
+        self.assertNotIn("huge_secret_blob", json.dumps(summary, ensure_ascii=False))
+
+        # End-to-end check on _read_article_on_page & _read_comments_on_page serialized JSON
+        article_url = f"https://www.douyin.com/article/{aid}"
+        budget = dread.ReadBudget(timeout_s=20.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        net.comment_lists.append({
+            "status_code": 0, "total": 1, "cursor": 1, "has_more": 0,
+            "comments": [{"cid": "7000000000000009101", "aweme_id": aid, "text": "好文", "user": {"nickname": "测试用户A"}}],
+        })
+        net.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasCaptchaText" in expr:
+                return {"url": article_url, "title": "防泄露长文标题 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": None, "has_pause_cls": None, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return article_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 1, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        args_art = argparse.Namespace(target=aid, out_dir=tempfile.gettempdir(), keep_page=False, comments_limit=5, capture_images=False)
+        with mock.patch.object(dread.cdpmod, "scroll_to_comment_section", return_value={"scrolled": True}):
+            res_art, code_art = dread._read_article_on_page(
+                fake_cdp, net, args_art, article_url, aid, budget, t0=1000.0,
+                detail_obj=raw_detail, detect_info=detect_raw,
+            )
+        self.assertEqual(code_art, 0)
+        dumped_art = json.dumps(res_art, ensure_ascii=False)
+        self.assertNotIn("detail_obj", dumped_art)
+        self.assertNotIn("huge_secret_blob", dumped_art)
+        self.assertTrue(res_art["meta"]["detect"]["has_detail"])
+        # Item 9 stats & author metadata surfaced at top level!
+        self.assertEqual(res_art["digg_count"], 500)
+        self.assertEqual(res_art["comment_count"], 25)
+        self.assertEqual(res_art["collect_count"], 88)
+        self.assertEqual(res_art["share_count"], 12)
+        self.assertEqual(res_art["create_time_ts"], 1700000000)
+        self.assertTrue(len(res_art["create_time"]) >= 10)
+        self.assertEqual(res_art["author_sec_uid"], "MS4wLjAB_author")
+        self.assertEqual(res_art["author_unique_id"], "demo_handle")
+        self.assertEqual(res_art["author_follower_count"], 12345)
+
+        args_comm = argparse.Namespace(target=aid, limit=10, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(dread, "_detect_work_on_page", return_value=detect_raw), \
+             mock.patch.object(dread.cdpmod, "scroll_to_comment_section", return_value={"scrolled": True}):
+            res_comm, code_comm = dread._read_comments_on_page(fake_cdp, net, args_comm, article_url, aid, budget, t0=1000.0)
+        self.assertEqual(code_comm, 0)
+        dumped_comm = json.dumps(res_comm, ensure_ascii=False)
+        self.assertNotIn("detail_obj", dumped_comm)
+        self.assertNotIn("huge_secret_blob", dumped_comm)
+        self.assertEqual(res_comm["meta"]["detect"]["ticks"], 2)
+
+    def test_item9_extract_work_stats_unit_and_fallbacks(self):
+        # Full detail_obj
+        stats = dread._extract_work_stats({
+            "create_time": 1700000000,
+            "author": {"sec_uid": "sec_1", "unique_id": "", "short_id": "998877", "mplatform_followers_count": 4321},
+            "statistics": {"digg_count": 100, "comment_count": 20, "collect_count": 30, "share_count": 5},
+        })
+        self.assertEqual(stats["digg_count"], 100)
+        self.assertEqual(stats["comment_count"], 20)
+        self.assertEqual(stats["collect_count"], 30)
+        self.assertEqual(stats["share_count"], 5)
+        self.assertEqual(stats["author_sec_uid"], "sec_1")
+        self.assertEqual(stats["author_unique_id"], "998877")
+        self.assertEqual(stats["author_follower_count"], 4321)
+        self.assertEqual(stats["create_time_ts"], 1700000000)
+
+        # Missing detail_obj -> clean None stats & fallback publish_time / xhr_total
+        stats_empty = dread._extract_work_stats(
+            None,
+            publish_time_fallback="发布时间：2026-06-01 10:00",
+            comments_meta={"xhr_total": 7},
+        )
+        self.assertIsNone(stats_empty["digg_count"])
+        self.assertEqual(stats_empty["comment_count"], 7)
+        self.assertIsNone(stats_empty["author_follower_count"])
+        self.assertEqual(stats_empty["create_time"], "2026-06-01 10:00")
+        self.assertEqual(stats_empty["create_time_ts"], 0)
 
 
 class TestCliSubparsersAndHelpers(unittest.TestCase):

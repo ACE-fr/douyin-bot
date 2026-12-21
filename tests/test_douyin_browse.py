@@ -105,6 +105,8 @@ class TestDouyinBrowsePure(unittest.TestCase):
                         "short_id": "10088001",
                         "uid": "100000001",
                         "follower_count": 12500,
+                        "total_favorited": 98765,
+                        "secret": 0,
                         "signature": "分享编程与摄影",
                         "custom_verify": "优质科技创作者",
                         "follow_status": 1,
@@ -119,6 +121,8 @@ class TestDouyinBrowsePure(unittest.TestCase):
                         "short_id": "10088002",
                         "uid": "100000002",
                         "follower_count": 42,
+                        "total_favorited": 100,
+                        "secret": 1,
                         "signature": "",
                         "custom_verify": "",
                         "follow_status": 0,
@@ -128,17 +132,21 @@ class TestDouyinBrowsePure(unittest.TestCase):
             ],
         }]
 
-        # 1. Exact match by unique_id (case-insensitive)
+        # 1. Exact match by unique_id (case-insensitive) + total_favorited & is_private (Item 7)
         u_by_uid = dbrowse.extract_users_from_search_payloads(payloads, query="alpha_id_88", limit=10)
         self.assertEqual(len(u_by_uid), 2)
         self.assertTrue(u_by_uid[0]["exact_match"])
         self.assertEqual(u_by_uid[0]["exact_match_field"], "unique_id")
+        self.assertEqual(u_by_uid[0]["total_favorited"], 98765)
+        self.assertFalse(u_by_uid[0]["is_private"])
         self.assertEqual(u_by_uid[0]["follow_status"], 2)
         self.assertEqual(u_by_uid[0]["follow_label"], "互相关注")
         self.assertEqual(u_by_uid[0]["verified"], "优质科技创作者")
         self.assertEqual(u_by_uid[0]["profile_url"], "https://www.douyin.com/user/MS4wLjABAAAA_user_001")
         self.assertFalse(u_by_uid[1]["exact_match"])
         self.assertIsNone(u_by_uid[1]["exact_match_field"])
+        self.assertEqual(u_by_uid[1]["total_favorited"], 100)
+        self.assertTrue(u_by_uid[1]["is_private"])
         self.assertEqual(u_by_uid[1]["follow_status"], 0)
 
         # 2. Exact match by short_id
@@ -210,15 +218,20 @@ class TestDouyinBrowsePure(unittest.TestCase):
         self.assertEqual(prof["follow_status"], 1)
         self.assertEqual(prof["follow_label"], "已关注")
 
-        # Self profile
+        # Self profile with public/private work counts (Item 8: aweme_count=5, top tab "作品 2" -> public=2, private=3)
         prof_self = dbrowse.parse_profile_detail(
-            [],
-            dom_profile={"nickname": "我的测试主页", "unique_id": "my_id"},
+            [{"user": {"nickname": "我的测试主页", "sec_uid": "MS4wLjAB_self", "aweme_count": 5}}],
+            dom_profile={"nickname": "我的测试主页", "unique_id": "my_id", "public_aweme_count": 2},
             is_self=True,
         )
         self.assertEqual(prof_self["nickname"], "我的测试主页")
+        self.assertEqual(prof_self["aweme_count"], 5)
+        self.assertEqual(prof_self["public_aweme_count"], 2)
+        self.assertEqual(prof_self["private_aweme_count"], 3)
         self.assertIsNone(prof_self["follow_status"])
         self.assertEqual(prof_self["follow_label"], "自己")
+        self.assertEqual(dbrowse.compute_profile_work_counts(5, None), (None, None))
+        self.assertEqual(dbrowse.compute_profile_work_counts(2, 5), (5, 0))
 
         # Private likes via profile show_favorite_list=False
         is_priv, msg = dbrowse.detect_private_tab("likes", [], profile_xhr_user=prof_pl[0]["user"])
@@ -364,6 +377,190 @@ class TestDouyinBrowsePure(unittest.TestCase):
         res_unread = dbrowse.extract_notifications_from_payloads(payloads, category="all", limit=2, unread_only=True)
         self.assertEqual(len(res_unread["items"]), 2)
         self.assertTrue(all(x["is_unread"] for x in res_unread["items"]))
+
+    def test_notifications_subtypes_relation_and_online_status(self):
+        """Item 6 regression: distinguish comment_work vs reply_comment, like_work vs like_comment, relation & online tags."""
+        payloads = [{
+            "status_code": 0,
+            "notice_list_v2": [
+                {
+                    "nid_str": "n_c_work",
+                    "type": 31,
+                    "create_time": 1700010001,
+                    "has_read": False,
+                    "comment": {
+                        "comment_type": 1,
+                        "label_text": "",
+                        "comment": {
+                            "cid": "7000000000000000301",
+                            "text": "这个视频很有启发",
+                            "reply_id": "0",
+                            "user": {"nickname": "测试读者A", "sec_uid": "MS4wLjAB_r1", "follow_status": 0},
+                        },
+                        "aweme": {"aweme_id": "7000000000000000011", "aweme_type": 0},
+                    },
+                },
+                {
+                    "nid_str": "n_c_reply",
+                    "type": 31,
+                    "create_time": 1700010002,
+                    "has_read": False,
+                    "comment": {
+                        "comment_type": 2,
+                        "label_text": "朋友",
+                        "parent_id": "7000000000000000300",
+                        "comment": {
+                            "cid": "7000000000000000302",
+                            "text": "同意你的看法",
+                            "reply_id": "0",
+                            "user": {"nickname": "好友用户B", "sec_uid": "MS4wLjAB_r2", "follow_status": 2, "follower_status": 1},
+                        },
+                        "reply_comment": {"cid": "7000000000000000300", "text": "我的原评论内容"},
+                        "aweme": {"aweme_id": "7000000000000000011", "aweme_type": 0},
+                    },
+                },
+                {
+                    "nid_str": "n_l_work",
+                    "type": 41,
+                    "create_time": 1700010003,
+                    "has_read": True,
+                    "digg": {
+                        "digg_type": 1,
+                        "from_user": [{"nickname": "测试读者C", "sec_uid": "MS4wLjAB_r3", "follow_status": 0}],
+                        "aweme": {"aweme_id": "7000000000000000012", "aweme_type": 0},
+                    },
+                },
+                {
+                    "nid_str": "n_l_comment",
+                    "type": 41,
+                    "create_time": 1700010004,
+                    "has_read": False,
+                    "digg": {
+                        "digg_type": 3,
+                        "real_cid": "7000000000000000401",
+                        "comment": {"cid": "7000000000000000401", "text": "被点赞的评论文本"},
+                        "from_user": [{"nickname": "互关用户D", "sec_uid": "MS4wLjAB_r4", "follow_status": 2, "follower_status": 1}],
+                        "aweme": {"aweme_id": "7000000000000000012", "aweme_type": 0},
+                    },
+                },
+            ],
+        }]
+
+        res = dbrowse.extract_notifications_from_payloads(payloads, category="all", limit=10)
+        items = {it["notice_id"]: it for it in res["items"]}
+
+        # comment_work
+        self.assertEqual(items["n_c_work"]["subtype"], "comment_work")
+        self.assertEqual(items["n_c_work"]["action_label"], "评论了你的作品")
+        self.assertEqual(items["n_c_work"]["replied_comment_text"], "")
+        self.assertEqual(items["n_c_work"]["parent_cid"], "")
+
+        # reply_comment + label_text="朋友"
+        self.assertEqual(items["n_c_reply"]["subtype"], "reply_comment")
+        self.assertEqual(items["n_c_reply"]["action_label"], "回复了你的评论")
+        self.assertEqual(items["n_c_reply"]["replied_comment_text"], "我的原评论内容")
+        self.assertEqual(items["n_c_reply"]["parent_cid"], "7000000000000000300")
+        self.assertEqual(items["n_c_reply"]["relation_label"], "朋友")
+
+        # like_work
+        self.assertEqual(items["n_l_work"]["subtype"], "like_work")
+        self.assertEqual(items["n_l_work"]["action_label"], "赞了你的作品")
+        self.assertEqual(items["n_l_work"]["target_cid"], "")
+
+        # like_comment + mutual fallback relation_label
+        self.assertEqual(items["n_l_comment"]["subtype"], "like_comment")
+        self.assertEqual(items["n_l_comment"]["action_label"], "赞了你的评论")
+        self.assertEqual(items["n_l_comment"]["target_cid"], "7000000000000000401")
+        self.assertEqual(items["n_l_comment"]["cid"], "7000000000000000401")
+        self.assertEqual(items["n_l_comment"]["liked_comment_text"], "被点赞的评论文本")
+        self.assertEqual(items["n_l_comment"]["relation_label"], "互相关注")
+
+        # DOM online status enrichment
+        dbrowse.enrich_notifications_with_online_status(res["items"], {"好友用户B": "1小时前在线"})
+        self.assertEqual(items["n_c_reply"]["online_status"], "1小时前在线")
+        self.assertEqual(items["n_c_work"]["online_status"], "")
+
+    def test_parse_feed_item_snapshot_fiber_primary_and_advance_settle(self):
+        """Item 3 regression: React Fiber memoizedProps.item populates exact stats/state even when DOM action bar is lazy/empty."""
+        raw_fiber = {
+            "found": True,
+            "url": "https://www.douyin.com/?recommend=1",
+            "aweme_id": "7000000000000000081",
+            "has_live_el": False,
+            "live_hint_text": "",
+            "author": "",
+            "title": "",
+            "digg_state": "",
+            "digg_count": "",
+            "collect_state": "",
+            "collect_count": "",
+            "comment_count": "",
+            "fiber": {
+                "aweme_id": "7000000000000000081",
+                "aweme_type": 0,
+                "title": "推荐流示例视频",
+                "author": "推荐流作者",
+                "author_sec_uid": "MS4wLjAB_feed_1",
+                "follow_status": 0,
+                "follower_status": 0,
+                "digg_count": 131000,
+                "comment_count": 3328,
+                "collect_count": 11000,
+                "share_count": 25000,
+                "user_digged": 0,
+                "user_collected": 1,
+            },
+        }
+        parsed = dbrowse.parse_feed_item_snapshot(raw_fiber)
+        self.assertTrue(parsed["found"])
+        self.assertEqual(parsed["source"], "fiber")
+        self.assertEqual(parsed["author"], "推荐流作者")
+        self.assertEqual(parsed["author_sec_uid"], "MS4wLjAB_feed_1")
+        self.assertEqual(parsed["digg_count"], 131000)
+        self.assertEqual(parsed["comment_count"], 3328)
+        self.assertEqual(parsed["collect_count"], 11000)
+        self.assertEqual(parsed["share_count"], 25000)
+        self.assertFalse(parsed["is_liked"])
+        self.assertTrue(parsed["is_collected"])
+
+        # Fallback to DOM when fiber is absent
+        raw_dom = {
+            "found": True,
+            "url": "https://www.douyin.com/?recommend=1",
+            "fiber": None,
+            "aweme_id": "7000000000000000082",
+            "has_live_el": False,
+            "live_hint_text": "",
+            "author": "DOM回退作者",
+            "title": "DOM标题",
+            "digg_state": "video-player-is-digged",
+            "digg_count": "1.2万",
+            "collect_state": "video-player-no-collect",
+            "collect_count": "500",
+            "comment_count": "98",
+        }
+        parsed_dom = dbrowse.parse_feed_item_snapshot(raw_dom)
+        self.assertEqual(parsed_dom["source"], "dom")
+        self.assertTrue(parsed_dom["is_liked"])
+        self.assertFalse(parsed_dom["is_collected"])
+        self.assertEqual(parsed_dom["digg_count"], "1.2万")
+
+        # _advance_one_feed_item(--prev): waits briefly when slide flips vid before author/counts hydrate
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/?recommend=1")
+        fake_cdp.dispatch_key = lambda key, **kw: None
+        seq = iter([
+            {"found": True, "aweme_id": "7000000000000000082", "author": "后一条作者", "title": "T2", "is_live": False, "digg_count": 200, "comment_count": 10},
+            {"found": True, "aweme_id": "7000000000000000081", "author": "", "title": "", "is_live": False, "digg_count": "", "comment_count": ""},
+            {"found": True, "aweme_id": "7000000000000000081", "author": "上一条作者", "title": "T1", "is_live": False, "digg_count": 131000, "comment_count": 3328},
+        ])
+        with mock.patch.object(dbrowse, "read_active_feed_item", side_effect=lambda _c: next(seq)), \
+             mock.patch.object(dbrowse.time, "sleep", return_value=None):
+            moved, method, item = dbrowse._advance_one_feed_item(fake_cdp, direction="prev")
+        self.assertTrue(moved)
+        self.assertEqual(method, "key_ArrowUp")
+        self.assertEqual(item["aweme_id"], "7000000000000000081")
+        self.assertEqual(item["author"], "上一条作者")
+        self.assertEqual(item["digg_count"], 131000)
 
     def test_follow_state_evaluation_and_outcome_classification(self):
         # Consistent not_following
