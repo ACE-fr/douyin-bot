@@ -40,151 +40,30 @@ import douyin_read
 import douyin_chat
 import douyin_browse
 
-CDP_HTTP = "http://127.0.0.1:9222"
-CHAT_URL = "https://www.douyin.com/chat"
-WORK_PARK_URL = "about:blank"
-STATE_DB = Path("/var/lib/seestars/state.db")
-REFS_DIR = Path("/var/lib/seestars")
+CDP_HTTP = cdpmod.CDP_HTTP
+CHAT_URL = cdpmod.CHAT_URL
+WORK_PARK_URL = cdpmod.WORK_PARK_URL
+STATE_DB = cdpmod.STATE_DB
+REFS_DIR = cdpmod.REFS_DIR
 REFS_FILE = REFS_DIR / "last_refs.json"
-SEND_ENV_FILE = Path("/var/lib/seestars/send.env")
+SEND_ENV_FILE = cdpmod.SEND_ENV_FILE
 
 INTERACTIVE_ROLES = {
     "button", "link", "textbox", "searchbox", "tab", "menuitem",
     "checkbox", "radio", "combobox", "switch", "option"
 }
 
-SENSITIVE_PATTERNS = [
-    r"100\.\d{1,3}\.\d{1,3}\.\d{1,3}",   # Tailscale IPs
-    r"(?:172\.(?:1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3}",
-    r"(?:192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}",
-    r"/var/lib/|/etc/|/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+",
-    r"ssh-(?:rsa|ed25519)|tskey-|ghp_|sk-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}",
-    r"\b(?:password|passwd|密码)\s*[:=：]\s*\S+",
-]
-
-
-def is_chat_url(url: str) -> bool:
-    if not url:
-        return False
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except Exception:
-        return False
-    host = (parsed.hostname or "").lower()
-    if host != "douyin.com" and not host.endswith(".douyin.com"):
-        return False
-    path = parsed.path or ""
-    return path == "/chat" or path.startswith("/chat/")
-
-
-class CDPClient:
-    def __init__(
-        self,
-        ws_url: str,
-        timeout: float = 15.0,
-        role: str = "chat",
-        target_id: str = "",
-        tab_url: str = "",
-    ):
-        if websocket is None:
-            raise RuntimeError("Missing dependency: websocket-client (install with: pip install websocket-client)")
-        self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
-        self.seq = 0
-        self.events: List[Dict[str, Any]] = []
-        self.role = role
-        self.target_id = target_id
-        self.tab_url = tab_url
-
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
-        # Hard guard: never allow chat Tab to navigate away from douyin.com/chat
-        if self.role == "chat" and method == "Page.navigate":
-            target_url = (params or {}).get("url", "")
-            if not is_chat_url(target_url):
-                raise RuntimeError(f"Blocked navigation of chat tab to non-/chat URL: {target_url}")
-        self.seq += 1
-        req_id = self.seq
-        self.ws.settimeout(timeout)
-        self.ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
-        deadline = time.time() + timeout
-        while True:
-            rem = deadline - time.time()
-            if rem <= 0:
-                raise TimeoutError(f"CDP timeout on {method}")
-            self.ws.settimeout(rem)
-            raw = self.ws.recv()
-            msg = json.loads(raw)
-            if msg.get("id") == req_id:
-                if "error" in msg:
-                    raise RuntimeError(f"CDP error {method}: {msg['error']}")
-                return msg.get("result", {})
-            if "method" in msg:
-                self.events.append(msg)
-
-    def bring_to_front(self):
-        self.call("Page.bringToFront")
-
-    def pause_media(self) -> int:
-        n = self.eval_js("""(() => {
-            const ms = [...document.querySelectorAll('video,audio')];
-            ms.forEach(m => { try { m.pause(); m.muted = true; } catch(e){} });
-            return ms.length;
-        })()""")
-        return int(n or 0)
-
-    def pump_events(self, duration: float = 0.5):
-        end = time.time() + duration
-        timeout_exc = websocket.WebSocketTimeoutException if websocket is not None else TimeoutError
-        while time.time() < end:
-            rem = max(0.05, end - time.time())
-            self.ws.settimeout(rem)
-            try:
-                raw = self.ws.recv()
-                msg = json.loads(raw)
-                if "method" in msg:
-                    self.events.append(msg)
-            except timeout_exc:
-                break
-            except Exception:
-                break
-
-    def eval_js(self, expr: str, await_promise: bool = False) -> Any:
-        res = self.call("Runtime.evaluate", {
-            "expression": expr,
-            "returnByValue": True,
-            "awaitPromise": await_promise,
-        })
-        if res.get("exceptionDetails"):
-            raise RuntimeError(str(res["exceptionDetails"].get("text", "JS error")))
-        return res.get("result", {}).get("value")
-
-    def close(self):
-        try:
-            self.ws.close()
-        except Exception:
-            pass
+SENSITIVE_PATTERNS = cdpmod.SENSITIVE_PATTERNS
+is_chat_url = cdpmod.is_chat_url
+CDPClient = cdpmod.CDPClient
 
 
 def list_page_tabs() -> List[Dict[str, Any]]:
-    with urllib.request.urlopen(f"{CDP_HTTP}/json/list", timeout=4) as r:
-        tabs = json.loads(r.read().decode())
-    return [
-        t for t in tabs
-        if t.get("type") == "page"
-        and not (t.get("url") or "").startswith(("devtools://", "chrome://", "chrome-extension://"))
-    ]
+    return cdpmod.list_page_tabs(cdp_http=CDP_HTTP)
 
 
 def _browser_cdp_call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0) -> Dict[str, Any]:
-    with urllib.request.urlopen(f"{CDP_HTTP}/json/version", timeout=4) as r:
-        ver = json.loads(r.read().decode())
-    ws_url = ver.get("webSocketDebuggerUrl")
-    if not ws_url:
-        raise RuntimeError("Missing webSocketDebuggerUrl on CDP /json/version")
-    bclient = CDPClient(ws_url, timeout=timeout, role="browser")
-    try:
-        return bclient.call(method, params or {}, timeout=timeout)
-    finally:
-        bclient.close()
+    return cdpmod.browser_cdp_call(method, params=params, timeout=timeout, cdp_http=CDP_HTTP)
 
 
 def create_page_tab(url: str, wait_sec: float = 4.0) -> Dict[str, Any]:
@@ -351,15 +230,7 @@ def log_event(level: str, action: str, detail: str):
 
 
 def load_send_env() -> Dict[str, str]:
-    env: Dict[str, str] = {}
-    if SEND_ENV_FILE.exists():
-        for line in SEND_ENV_FILE.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
+    return cdpmod.load_send_env(SEND_ENV_FILE)
 
 
 def run_sh(cmd: str) -> str:
@@ -708,6 +579,9 @@ def cmd_status(args):
             "allow_send_env": load_send_env().get("SEESTARS_ALLOW_SEND", "0") == "1",
             "allowed_chats": allowed,
             "sends_last_1h": sends_1h,
+            "account_lock": cdpmod.get_bound_account_fingerprint(db_path=STATE_DB),
+            "cooldown": cdpmod.check_write_cooldown(db_path=STATE_DB),
+            "write_fuse": cdpmod.get_write_fuse_summary(db_path=STATE_DB, send_env_file=SEND_ENV_FILE),
             "page": health,
             "pi": {"mem": mem, "swap": swap, "temp": temp, "throttled": throttled},
         }
@@ -1090,10 +964,9 @@ def evaluate_chat_send_gates(chat: str, send_flag: bool, text: str = "") -> Dict
     if env.get("SEESTARS_ALLOW_SEND", "0") != "1":
         blocked_by.append("send.env_SEESTARS_ALLOW_SEND!=1")
     if text:
-        for pat in SENSITIVE_PATTERNS:
-            if re.search(pat, text, re.IGNORECASE):
-                blocked_by.append("sensitive_content_matched")
-                break
+        hit = cdpmod.check_sensitive_text(text, send_env_file=SEND_ENV_FILE)
+        if hit:
+            blocked_by.append(hit)
     last_sec = None
     with db_conn() as con:
         allowed = con.execute("SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')", (chat,)).fetchone()
@@ -1355,7 +1228,10 @@ def cmd_read_chat(args):
             _ensure_chat_tab(wait_hydrated=True, timeout=12.0)
         opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
         if not opened.get("ok"):
-            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "chat": args.chat}, 4)
+            diag = {} if "diag_screenshot" in opened else cdpmod.capture_failure_diag(
+                cdp, "read_chat_open_failed", hint={"chat": args.chat}
+            )
+            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "chat": args.chat, **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **diag}, 4)
         if scroll_up > 0:
             res = douyin_chat.scroll_chat_history_up(
                 cdp, steps=scroll_up, chat_name=args.chat, limit=effective_limit
@@ -1417,15 +1293,48 @@ def cmd_reply(args):
         if not is_chat_url(health["url"]):
             out_json({"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health['url']}"}, 1)
 
+        # Phase 2 safety guards on real --send BEFORE any DOM clicks (even opening conversation)
+        if not blocked_by:
+            guard = cdpmod.evaluate_write_safety_guards(
+                "chat_send",
+                cdp=cdp,
+                db_path=STATE_DB,
+                send_env_file=SEND_ENV_FILE,
+            )
+            if not guard["ok"]:
+                out_json(cdpmod.sanitize_surrogates({
+                    "ok": False,
+                    "tab_role": "chat",
+                    "dry_run": False,
+                    "sent": False,
+                    "error": guard["error"],
+                    "blocked_by": guard["blocked_by"],
+                    "safety_guards": guard,
+                    "chat": args.chat,
+                }), cdpmod.EXIT_BLOCKED_GATE)
+
         opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
         if not opened.get("ok"):
-            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
+            diag = {} if "diag_screenshot" in opened else cdpmod.capture_failure_diag(
+                cdp, "reply_open_chat_failed", hint={"chat": args.chat}
+            )
+            out_json({
+                "ok": False,
+                "tab_role": "chat",
+                "error": opened.get("error"),
+                "blocked_by": blocked_by,
+                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
+                **diag,
+            }, 4)
 
         # Dry-run image verification (NEVER calls DOM.setFileInputFiles when blocked_by is non-empty!)
         image_dryrun_info = None
         if image_path and blocked_by:
             image_dryrun_info = douyin_chat.send_chat_image(cdp, img_check["path"], dry_run=True)
             if not image_dryrun_info.get("ok"):
+                diag = cdpmod.capture_failure_diag(
+                    cdp, "reply_image_input_check_failed", hint={"chat": args.chat}
+                )
                 out_json({
                     "ok": False,
                     "tab_role": "chat",
@@ -1433,6 +1342,7 @@ def cmd_reply(args):
                     "image": img_check,
                     "image_check": image_dryrun_info,
                     "blocked_by": blocked_by,
+                    **diag,
                 }, 4)
 
         has_text_payload = bool(text or quote_query or mentions)
@@ -1447,7 +1357,10 @@ def cmd_reply(args):
                 if quote_query:
                     quote_info = douyin_chat.quote_message_in_open_chat(cdp, args.chat, quote_query)
                     if not quote_info.get("ok"):
-                        out_json({"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "blocked_by": blocked_by}, 4)
+                        diag = {} if "diag_screenshot" in quote_info else cdpmod.capture_failure_diag(
+                            cdp, "reply_quote_failed", hint={"chat": args.chat}
+                        )
+                        out_json({"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "blocked_by": blocked_by, **diag}, 4)
 
                 focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
                 if not focus_pre.get("found"):
@@ -1462,10 +1375,13 @@ def cmd_reply(args):
                 if mentions:
                     mention_info = douyin_chat.insert_group_mentions(cdp, mentions)
                     if not mention_info.get("ok"):
+                        diag = {} if "diag_screenshot" in mention_info else cdpmod.capture_failure_diag(
+                            cdp, "reply_mention_failed", hint={"chat": args.chat}
+                        )
                         douyin_chat.clear_chat_composer(cdp)
                         if quote_info:
                             douyin_chat.clear_quote_bar(cdp)
-                        out_json({"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "blocked_by": blocked_by}, 4)
+                        out_json({"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "blocked_by": blocked_by, **diag}, 4)
 
                 if text:
                     cdp.call("Input.insertText", {"text": text})
@@ -1475,8 +1391,13 @@ def cmd_reply(args):
 
             cdp.bring_to_front()
             time.sleep(0.1)
-            shot = "/tmp/douyin-dryrun.jpg"
+            shot = (
+                str(cdpmod.TMP_DIR / "douyin-dryrun.jpg")
+                if (os.environ.get("SEESTARS_TMP_DIR") or "").strip()
+                else "/tmp/douyin-dryrun.jpg"
+            )
             res = cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 65})
+            Path(shot).parent.mkdir(parents=True, exist_ok=True)
             Path(shot).write_bytes(base64.b64decode(res["data"]))
             cleaned_composer = False
             cleaned_quote = False
@@ -1503,7 +1424,7 @@ def cmd_reply(args):
                 "screenshot": shot,
             }))
 
-        # All 3 gates open -> LIVE SEND
+        # All 3 gates + Phase 2 safety guards open -> LIVE SEND
         db_set("fsm_state", "SEND_VERIFY")
         image_send_info = None
         image_verified = True
@@ -1511,6 +1432,11 @@ def cmd_reply(args):
             image_send_info = douyin_chat.send_chat_image(cdp, img_check["path"], dry_run=False)
             image_verified = bool(image_send_info.get("ok"))
             if not image_verified and not has_text_payload:
+                if image_send_info.get("sent"):
+                    try:
+                        cdpmod.record_write_fuse_event("chat_send", target_key=args.chat, db_path=STATE_DB)
+                    except Exception:
+                        pass
                 db_set("fsm_state", "IDLE")
                 log_event("WARN", "reply_image_failed", f"chat={args.chat} err={image_send_info.get('error')}")
                 out_json(cdpmod.sanitize_surrogates({
@@ -1598,6 +1524,22 @@ def cmd_reply(args):
         verified = bool(image_verified and text_verified)
         with db_conn() as con:
             con.execute("INSERT INTO send_log(chat_name) VALUES(?)", (args.chat,))
+        try:
+            cdpmod.record_write_fuse_event("chat_send", target_key=args.chat, db_path=STATE_DB)
+        except Exception:
+            pass
+        cooldown_info = None
+        rate_limited = False
+        if verified:
+            cdpmod.reset_cooldown_streak_on_success(db_path=STATE_DB)
+        else:
+            toast = cdpmod.capture_visible_toast(cdp)
+            if toast and cdpmod.RATE_LIMIT_MSG_RE.search(toast):
+                rate_limited = True
+                try:
+                    cooldown_info = cdpmod.record_rate_limit_cooldown(f"chat_send:{toast}", db_path=STATE_DB)
+                except Exception:
+                    pass
         db_set("fsm_state", "IDLE")
         log_event("INFO", "reply_sent", f"chat={args.chat} has_img={bool(image_path)} verified={verified} xhr={len(send_xhrs)}")
         out_json(cdpmod.sanitize_surrogates({
@@ -1607,6 +1549,8 @@ def cmd_reply(args):
             "dry_run": False,
             "sent": True,
             "verified": verified,
+            "rate_limited": rate_limited,
+            **({"cooldown": cooldown_info} if cooldown_info else {}),
             "input_refocused": bool(focus_post.get("focused")) if has_text_payload else None,
             "dom_present": dom_present,
             "send_xhrs": send_xhrs[:8],
@@ -1634,9 +1578,39 @@ def cmd_chat_react(args):
         if not is_chat_url(health["url"]):
             out_json({"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health['url']}"}, 1)
 
+        if not blocked_by:
+            guard = cdpmod.evaluate_write_safety_guards(
+                "chat_react",
+                cdp=cdp,
+                db_path=STATE_DB,
+                send_env_file=SEND_ENV_FILE,
+            )
+            if not guard["ok"]:
+                out_json(cdpmod.sanitize_surrogates({
+                    "ok": False,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                    "tab_role": "chat",
+                    "dry_run": False,
+                    "reacted": False,
+                    "error": guard["error"],
+                    "blocked_by": guard["blocked_by"],
+                    "safety_guards": guard,
+                    "chat": args.chat,
+                }), cdpmod.EXIT_BLOCKED_GATE)
+
         opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
         if not opened.get("ok"):
-            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
+            diag = {} if "diag_screenshot" in opened else cdpmod.capture_failure_diag(
+                cdp, "chat_react_open_failed", hint={"chat": args.chat}
+            )
+            out_json({
+                "ok": False,
+                "tab_role": "chat",
+                "error": opened.get("error"),
+                "blocked_by": blocked_by,
+                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
+                **diag,
+            }, 4)
 
         res = douyin_chat.react_to_message_in_open_chat(
             cdp,
@@ -1645,6 +1619,24 @@ def cmd_chat_react(args):
             emoji_query=args.emoji,
             dry_run=bool(blocked_by),
         )
+        if not blocked_by:
+            if res.get("ok") or res.get("reacted"):
+                try:
+                    cdpmod.record_write_fuse_event("chat_react", target_key=args.chat, db_path=STATE_DB)
+                except Exception:
+                    pass
+            if res.get("ok"):
+                cdpmod.reset_cooldown_streak_on_success(db_path=STATE_DB)
+            else:
+                toast = cdpmod.capture_visible_toast(cdp)
+                if toast and cdpmod.RATE_LIMIT_MSG_RE.search(toast):
+                    res["rate_limited"] = True
+                    try:
+                        res["cooldown"] = cdpmod.record_rate_limit_cooldown(f"chat_react:{toast}", db_path=STATE_DB)
+                    except Exception:
+                        pass
+        if not res.get("ok") and "diag_screenshot" not in res:
+            res.update(cdpmod.capture_failure_diag(cdp, "chat_react_failed", hint={"chat": args.chat, "error": res.get("error", "")}))
         res["ms"] = round((time.time() - t0) * 1000, 1)
         res["tab_role"] = "chat"
         res["chat"] = args.chat
@@ -1675,9 +1667,39 @@ def cmd_chat_recall(args):
         if not is_chat_url(health["url"]):
             out_json({"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health['url']}"}, 1)
 
+        if not blocked_by:
+            guard = cdpmod.evaluate_write_safety_guards(
+                "chat_recall",
+                cdp=cdp,
+                db_path=STATE_DB,
+                send_env_file=SEND_ENV_FILE,
+            )
+            if not guard["ok"]:
+                out_json(cdpmod.sanitize_surrogates({
+                    "ok": False,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                    "tab_role": "chat",
+                    "dry_run": False,
+                    "recalled": False,
+                    "error": guard["error"],
+                    "blocked_by": guard["blocked_by"],
+                    "safety_guards": guard,
+                    "chat": args.chat,
+                }), cdpmod.EXIT_BLOCKED_GATE)
+
         opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
         if not opened.get("ok"):
-            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
+            diag = {} if "diag_screenshot" in opened else cdpmod.capture_failure_diag(
+                cdp, "chat_recall_open_failed", hint={"chat": args.chat}
+            )
+            out_json({
+                "ok": False,
+                "tab_role": "chat",
+                "error": opened.get("error"),
+                "blocked_by": blocked_by,
+                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
+                **diag,
+            }, 4)
 
         res = douyin_chat.recall_message_in_open_chat(
             cdp,
@@ -1685,6 +1707,25 @@ def cmd_chat_recall(args):
             target_query=args.target,
             dry_run=bool(blocked_by),
         )
+        if not blocked_by:
+            if res.get("ok") or res.get("recalled"):
+                try:
+                    cdpmod.record_write_fuse_event("chat_recall", target_key=args.chat, db_path=STATE_DB)
+                except Exception:
+                    pass
+            if res.get("ok"):
+                cdpmod.reset_cooldown_streak_on_success(db_path=STATE_DB)
+            elif res.get("error") != "cannot_recall_other_users_message":
+                toast = cdpmod.capture_visible_toast(cdp)
+                if toast and cdpmod.RATE_LIMIT_MSG_RE.search(toast):
+                    res["rate_limited"] = True
+                    try:
+                        res["cooldown"] = cdpmod.record_rate_limit_cooldown(f"chat_recall:{toast}", db_path=STATE_DB)
+                    except Exception:
+                        pass
+        exit_code = 0 if res.get("ok") else (2 if res.get("error") == "cannot_recall_other_users_message" else 4)
+        if exit_code == 4 and "diag_screenshot" not in res:
+            res.update(cdpmod.capture_failure_diag(cdp, "chat_recall_failed", hint={"chat": args.chat, "error": res.get("error", "")}))
         res["ms"] = round((time.time() - t0) * 1000, 1)
         res["tab_role"] = "chat"
         res["chat"] = args.chat
@@ -1696,7 +1737,6 @@ def cmd_chat_recall(args):
             "chat_recall_dryrun" if blocked_by else "chat_recall",
             f"chat={args.chat} target={args.target} ok={res.get('ok')} err={res.get('error', '')}",
         )
-        exit_code = 0 if res.get("ok") else (2 if res.get("error") == "cannot_recall_other_users_message" else 4)
         out_json(cdpmod.sanitize_surrogates(res), exit_code)
     finally:
         cdp.close()
@@ -1730,6 +1770,9 @@ def cmd_dm_user(args):
         profile_title = str(cdp.eval_js("document.title || ''") or "").strip()
         btn = douyin_chat.locate_profile_dm_button(cdp)
         if not btn.get("found"):
+            diag = cdpmod.capture_failure_diag(
+                cdp, "dm_user_button_not_found", hint={"profile_url": profile_url}
+            )
             out_json({
                 "ok": False,
                 "ms": round((time.time() - t0) * 1000, 1),
@@ -1737,6 +1780,7 @@ def cmd_dm_user(args):
                 "profile_url": profile_url,
                 "profile_title": profile_title,
                 "error": "profile_dm_button_not_found",
+                **diag,
             }, 4)
 
         href = str(btn.get("href") or "").strip()
@@ -1832,6 +1876,9 @@ def cmd_dm_user(args):
             }))
 
         toast = cdpmod.capture_visible_toast(cdp) if hasattr(cdpmod, "capture_visible_toast") else ""
+        diag = cdpmod.capture_failure_diag(
+            cdp, "dm_thread_not_opened", hint={"profile_url": profile_url}
+        )
         out_json(cdpmod.sanitize_surrogates({
             "ok": False,
             "ms": round((time.time() - t0) * 1000, 1),
@@ -1841,6 +1888,7 @@ def cmd_dm_user(args):
             "dm_button": btn,
             "toast_text": toast,
             "error": "dm_thread_not_opened_after_click",
+            **diag,
         }), 4)
     finally:
         try:
@@ -1851,13 +1899,103 @@ def cmd_dm_user(args):
         cdp.close()
 
 
+def cmd_account(args):
+    """Account fingerprint lock management: status | bind | reset (read-only chat Tab probe, never navigates)."""
+    t0 = time.time()
+    action = args.action
+    if action == "reset":
+        res = cdpmod.reset_account_fingerprint(db_path=STATE_DB)
+        out_json({
+            "ok": True,
+            "action": "reset",
+            "ms": round((time.time() - t0) * 1000, 1),
+            **res,
+        })
+
+    if action == "bind":
+        cdp = connect(role="chat", bring_to_front=False, create_if_missing=False)
+        try:
+            detail = cdpmod.probe_current_account_detail(cdp)
+            account_id = detail.get("account_id")
+            if not account_id:
+                has_login = bool(cdpmod.check_login_cookies(cdp, retry_delay=0.2, fail_open=False))
+                code = cdpmod.EXIT_CAPTCHA_OR_AUTH if not has_login else cdpmod.EXIT_FAILED_DEFINITE
+                out_json({
+                    "ok": False,
+                    "action": "bind",
+                    "tab_role": "chat",
+                    "error": "login_expired" if not has_login else "account_id_unreadable",
+                    "ms": round((time.time() - t0) * 1000, 1),
+                }, code)
+            bound = cdpmod.bind_account_fingerprint(
+                account_id,
+                db_path=STATE_DB,
+                source=str(detail.get("source") or ""),
+            )
+            out_json(cdpmod.sanitize_surrogates({
+                "ok": True,
+                "action": "bind",
+                "tab_role": "chat",
+                "ms": round((time.time() - t0) * 1000, 1),
+                **bound,
+            }))
+        finally:
+            cdp.close()
+
+    # action == "status"
+    bound_info = cdpmod.get_bound_account_fingerprint(db_path=STATE_DB)
+    live_probe_ok = False
+    probe_error = None
+    verification: Optional[Dict[str, Any]] = None
+    current_masked = None
+    current_fp_short = None
+    source = None
+    cdp = None
+    try:
+        cdp = connect(role="chat", bring_to_front=False, create_if_missing=False)
+        detail = cdpmod.probe_current_account_detail(cdp)
+        account_id = detail.get("account_id")
+        source = detail.get("source") or None
+        live_probe_ok = bool(account_id)
+        if account_id:
+            current_masked = cdpmod.mask_account_id(account_id)
+            current_fp_short = cdpmod.compute_account_fingerprint(account_id)[:12]
+        verification = cdpmod.verify_account_fingerprint(account_id, db_path=STATE_DB)
+    except Exception as exc:
+        probe_error = str(cdpmod.sanitize_surrogates(str(exc)))[:160]
+    finally:
+        if cdp is not None:
+            cdp.close()
+
+    out_json(cdpmod.sanitize_surrogates({
+        "ok": True,
+        "action": "status",
+        "tab_role": "chat",
+        "ms": round((time.time() - t0) * 1000, 1),
+        "account_lock": bound_info,
+        "live_probe_ok": live_probe_ok,
+        "current_masked_account": current_masked,
+        "current_fingerprint_short": current_fp_short,
+        "source": source,
+        "verification": verification,
+        **({"probe_error": probe_error} if probe_error else {}),
+    }))
+
+
 def cmd_fsm(args):
     if args.action == "show":
         with db_conn() as con:
             rows = {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM patrol_state").fetchall()}
             allowed = [r["chat_name"] for r in con.execute("SELECT chat_name FROM allowed_chats").fetchall()]
             events = [dict(r) for r in con.execute("SELECT level, action, detail, created_at FROM events ORDER BY id DESC LIMIT 10").fetchall()]
-        out_json({"ok": True, "state": rows, "allowed_chats": allowed, "recent_events": events})
+        out_json({
+            "ok": True,
+            "state": rows,
+            "allowed_chats": allowed,
+            "account_lock": cdpmod.get_bound_account_fingerprint(db_path=STATE_DB),
+            "cooldown": cdpmod.check_write_cooldown(db_path=STATE_DB),
+            "recent_events": events,
+        })
     elif args.action == "pause":
         db_set("fsm_state", "PAUSED_FOR_HUMAN")
         db_set("last_error", args.value or "manual_pause")
@@ -1876,6 +2014,9 @@ def cmd_fsm(args):
             con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'added')", (args.value,))
         log_event("INFO", "allow_chat", args.value)
         out_json({"ok": True, "added_chat": args.value})
+    elif args.action == "clear-cooldown":
+        cd = cdpmod.clear_rate_limit_cooldown(db_path=STATE_DB)
+        out_json({"ok": True, "cooldown": cd})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1946,7 +2087,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_shot = sub.add_parser("screenshot", help="截小图（默认 chat Tab，截图前 bringToFront）")
     p_shot.add_argument("--tab", choices=["chat", "work"], default="chat")
-    p_shot.add_argument("--out", default="/tmp/douyin-shot.jpg")
+    default_shot_out = (
+        str(cdpmod.TMP_DIR / "douyin-shot.jpg")
+        if (os.environ.get("SEESTARS_TMP_DIR") or "").strip()
+        else "/tmp/douyin-shot.jpg"
+    )
+    p_shot.add_argument("--out", default=default_shot_out)
     p_shot.add_argument("--quality", type=int, default=70)
     p_shot.set_defaults(fn=cmd_screenshot)
 
@@ -2005,8 +2151,12 @@ def build_parser() -> argparse.ArgumentParser:
     douyin_react.register_react_subparsers(sub)
     douyin_browse.register_browse_subparsers(sub)
 
+    p_acct = sub.add_parser("account", help="账号指纹锁管理（status / bind / reset；仅保存 SHA-256 哈希与脱敏预览）")
+    p_acct.add_argument("action", choices=["status", "bind", "reset"])
+    p_acct.set_defaults(fn=cmd_account)
+
     p_fsm = sub.add_parser("fsm")
-    p_fsm.add_argument("action", choices=["show", "pause", "resume", "allow-chat"])
+    p_fsm.add_argument("action", choices=["show", "pause", "resume", "allow-chat", "clear-cooldown"])
     p_fsm.add_argument("value", nargs="?", default="")
     p_fsm.set_defaults(fn=cmd_fsm)
 

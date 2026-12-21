@@ -64,10 +64,16 @@ import douyin_actions as da  # noqa: E402
 import douyin_cdp as cdpmod  # noqa: E402
 import douyin_comment as dc  # noqa: E402
 
-STATE_DB = dc.STATE_DB
-SEND_ENV_FILE = dc.SEND_ENV_FILE
-LOCK_WRAPPER = dc.LOCK_WRAPPER
-DEFAULT_LOCKFILE = dc.DEFAULT_LOCKFILE
+STATE_DB = cdpmod.STATE_DB
+SEND_ENV_FILE = cdpmod.SEND_ENV_FILE
+LOCK_WRAPPER = cdpmod.LOCK_WRAPPER
+DEFAULT_LOCKFILE = cdpmod.DEFAULT_LOCKFILE
+
+
+def _default_dryrun_shot_path(filename: str) -> str:
+    if (os.environ.get("SEESTARS_TMP_DIR") or "").strip():
+        return str(cdpmod.TMP_DIR / filename)
+    return f"/tmp/{filename}"
 
 EXIT_OK = dc.EXIT_OK
 EXIT_RUNTIME_ERR = dc.EXIT_RUNTIME_ERR
@@ -147,7 +153,7 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "detail_svg_viewbox": "0 0 90 94",
         "submit_url_re": DIGG_SUBMIT_URL_RE,
         "submit_path_hint": "/aweme/v1/web/commit/item/digg/",
-        "default_dryrun_shot": "/tmp/douyin-like-dryrun.jpg",
+        "default_dryrun_shot": _default_dryrun_shot_path("douyin-like-dryrun.jpg"),
         "active_color_fn": is_like_active_rgb,
     },
     "favorite": {
@@ -164,7 +170,7 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "detail_svg_viewbox": "0 0 100 100",
         "submit_url_re": COLLECT_SUBMIT_URL_RE,
         "submit_path_hint": "/aweme/v1/web/aweme/collect/",
-        "default_dryrun_shot": "/tmp/douyin-favorite-dryrun.jpg",
+        "default_dryrun_shot": _default_dryrun_shot_path("douyin-favorite-dryrun.jpg"),
         "active_color_fn": is_favorite_active_rgb,
     },
     "comment_like": {
@@ -181,7 +187,7 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "detail_svg_viewbox": "",
         "submit_url_re": COMMENT_DIGG_SUBMIT_URL_RE,
         "submit_path_hint": "/aweme/v1/web/comment/digg/",
-        "default_dryrun_shot": "/tmp/douyin-comment-like-dryrun.jpg",
+        "default_dryrun_shot": _default_dryrun_shot_path("douyin-comment-like-dryrun.jpg"),
         "active_color_fn": is_like_active_rgb,
     },
 }
@@ -235,22 +241,14 @@ def _maybe_reexec_with_lock(
 ) -> None:
     if _already_under_lock():
         return
-    if not os.path.exists(LOCK_WRAPPER):
-        return
-    env = os.environ.copy()
-    env["DOUYIN_REACT_LOCKED"] = "1"
-    entry_script = os.path.abspath(sys.argv[0])
-    cmd = [
-        LOCK_WRAPPER,
-        "--wait", str(lock_wait),
-        "--timeout", str(lock_timeout),
-        "--owner", owner,
-        "--",
-        sys.executable,
-        entry_script,
-        *sys.argv[1:],
-    ]
-    os.execve(LOCK_WRAPPER, cmd, env)
+    cdpmod.ensure_locked(
+        owner=owner,
+        lock_wait=lock_wait,
+        lock_timeout=lock_timeout,
+        env_flag="DOUYIN_REACT_LOCKED",
+        lockfile=os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE),
+        lock_wrapper=LOCK_WRAPPER,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2358,6 +2356,30 @@ def run_comment_like(
             "task_id": task_id,
         }, EXIT_CAPTCHA_OR_AUTH
 
+    if real_send:
+        early_guard = cdpmod.evaluate_write_safety_guards(
+            action_type,
+            cdp=None,
+            check_account=False,
+            db_path=db_path,
+            send_env_file=send_env_file,
+        )
+        if not early_guard["ok"]:
+            return {
+                "ok": False,
+                "action": action_type,
+                "dry_run": False,
+                "clicked": False,
+                "sent": False,
+                "error": early_guard["error"],
+                "blocked_by": early_guard["blocked_by"],
+                "safety_guards": early_guard,
+                "aweme_id": expected_id,
+                "cid": cid_opt or None,
+                "task_id": task_id,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }, EXIT_BLOCKED_GATE
+
     # 2. Early ledger pre-check when task_id, expected_id & --cid are already known
     ledger_precheck: Optional[Dict[str, Any]] = None
     ledger_target = ""
@@ -2590,6 +2612,29 @@ def run_comment_like(
                 return result_payload, result_code
             aweme_id = actual_id
 
+        # Phase 2 write safety guards BEFORE any DOM clicks (account lock + cooldown + emergency fuse)
+        if real_send:
+            write_guard = cdpmod.evaluate_write_safety_guards(
+                action_type,
+                cdp=cdp,
+                db_path=db_path,
+                send_env_file=send_env_file,
+            )
+            if not write_guard["ok"]:
+                _set_result({
+                    "ok": False,
+                    "dry_run": False,
+                    "clicked": False,
+                    "sent": False,
+                    "error": write_guard["error"],
+                    "blocked_by": write_guard["blocked_by"],
+                    "safety_guards": write_guard,
+                    "aweme_id": aweme_id,
+                    "cid": target_cid or None,
+                    "task_id": task_id,
+                }, EXIT_BLOCKED_GATE)
+                return result_payload, result_code
+
         # 6. Stop playback & expand comment section
         playback = dc.read_and_stop_playback(cdp)
         budget.beat("comment_like_panel", f"aweme={aweme_id}")
@@ -2603,6 +2648,11 @@ def run_comment_like(
         )
         if not find_res.get("found"):
             is_to = bool(find_res.get("timed_out"))
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "comment_like_comment_not_found",
+                hint={"aweme_id": aweme_id, "page_type": page_type, "timed_out": is_to},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -2629,6 +2679,7 @@ def run_comment_like(
                 "playback": playback,
                 "comment_panel": panel_info,
                 "comment_search": find_res,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -2682,6 +2733,11 @@ def run_comment_like(
         # 8. Tag like button & read current remote state (fiber + SVG color + XHR user_digged)
         btn_nonce = tag_comment_like_button(cdp, item_nonce or "")
         if not btn_nonce:
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "comment_like_button_not_found",
+                hint={"aweme_id": aweme_id, "cid": target_cid or "", "page_type": page_type},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -2695,6 +2751,7 @@ def run_comment_like(
                 "task_id": task_id,
                 "page_type": page_type,
                 "url": cur_url,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -2728,6 +2785,11 @@ def run_comment_like(
                 }, EXIT_BLOCKED_GATE)
                 return result_payload, result_code
 
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "comment_like_state_unclear",
+                hint={"aweme_id": aweme_id, "cid": target_cid or "", "page_type": page_type},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -2745,6 +2807,7 @@ def run_comment_like(
                 "url": cur_url,
                 "state_before": state_before,
                 "ledger_precheck": ledger_precheck,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -2811,6 +2874,11 @@ def run_comment_like(
         # 9. State INACTIVE -> Scroll into view & strict occlusion check
         loc = prepare_comment_like_button(cdp, btn_nonce, dom_btn=dom_btn_before, allow_scroll=True)
         if not loc.get("found"):
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "comment_like_button_not_found",
+                hint={"aweme_id": aweme_id, "cid": target_cid or "", "page_type": page_type},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -2828,6 +2896,7 @@ def run_comment_like(
                 "url": cur_url,
                 "state_before": state_before,
                 "button_locate": loc,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -2855,6 +2924,11 @@ def run_comment_like(
                     "safety": occ_safety,
                 }, EXIT_CAPTCHA_OR_AUTH)
                 return result_payload, result_code
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "comment_like_button_occluded",
+                hint={"aweme_id": aweme_id, "cid": target_cid or "", "hit_tag": occ.get("hit_tag", "")},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -2868,6 +2942,7 @@ def run_comment_like(
                 "page_type": page_type,
                 "state_before": state_before,
                 "button_locate": loc,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3008,6 +3083,11 @@ def run_comment_like(
             }, EXIT_OK)
             return result_payload, result_code
         if recheck_state["state"] != "inactive":
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "comment_like_state_unclear_before_click",
+                hint={"aweme_id": aweme_id, "cid": target_cid or ""},
+            )
             da.mark(task_id, ledger_target, action_type, da.STATUS_FAILED_DEFINITE, detail="state_became_unclear_before_click", db_path=db_path)
             _set_result({
                 "ok": False,
@@ -3022,6 +3102,7 @@ def run_comment_like(
                 "task_id": task_id,
                 "state_before": recheck_state,
                 "claim": claim_res,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3167,6 +3248,21 @@ def run_comment_like(
             detail=outcome["reason"],
             db_path=db_path,
         )
+        try:
+            cdpmod.record_write_fuse_event(action_type, target_key=ledger_target, db_path=db_path)
+        except Exception:
+            pass
+        cooldown_info: Optional[Dict[str, Any]] = None
+        if outcome.get("rate_limited"):
+            try:
+                cooldown_info = cdpmod.record_rate_limit_cooldown(
+                    f"{action_type}:{outcome.get('reason') or 'rate_limited'}",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        elif outcome.get("ok") and outcome.get("ledger_status") == da.STATUS_CONFIRMED:
+            cdpmod.reset_cooldown_streak_on_success(db_path=db_path)
         if outcome["pause_for_human"]:
             dc.log_safety_pause(
                 f"{action_type}_submit_{outcome['reason']}",
@@ -3211,6 +3307,7 @@ def run_comment_like(
             "persistence_check": persistence_check,
             "request_validation": req_validation,
             "rate_limited": bool(outcome.get("rate_limited", False)),
+            **({"cooldown": cooldown_info} if cooldown_info else {}),
             "count_change": count_cmp,
             "reason": outcome["reason"],
             "error_code": outcome.get("error_code"),
@@ -3361,6 +3458,29 @@ def run_react(
             "aweme_id": expected_id,
             "task_id": task_id,
         }, EXIT_CAPTCHA_OR_AUTH
+
+    if real_send:
+        early_guard = cdpmod.evaluate_write_safety_guards(
+            action_type,
+            cdp=None,
+            check_account=False,
+            db_path=db_path,
+            send_env_file=send_env_file,
+        )
+        if not early_guard["ok"]:
+            return {
+                "ok": False,
+                "action": action_type,
+                "dry_run": False,
+                "clicked": False,
+                "sent": False,
+                "error": early_guard["error"],
+                "blocked_by": early_guard["blocked_by"],
+                "safety_guards": early_guard,
+                "aweme_id": expected_id,
+                "task_id": task_id,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }, EXIT_BLOCKED_GATE
 
     # 2. Early ledger pre-check when both task_id & expected_id are known
     ledger_precheck: Optional[Dict[str, Any]] = None
@@ -3619,6 +3739,28 @@ def run_react(
                         }, EXIT_BLOCKED_GATE)
                         return result_payload, result_code
 
+        # Phase 2 write safety guards BEFORE any DOM clicks (account lock + cooldown + emergency fuse)
+        if real_send:
+            write_guard = cdpmod.evaluate_write_safety_guards(
+                action_type,
+                cdp=cdp,
+                db_path=db_path,
+                send_env_file=send_env_file,
+            )
+            if not write_guard["ok"]:
+                _set_result({
+                    "ok": False,
+                    "dry_run": False,
+                    "clicked": False,
+                    "sent": False,
+                    "error": write_guard["error"],
+                    "blocked_by": write_guard["blocked_by"],
+                    "safety_guards": write_guard,
+                    "aweme_id": aweme_id,
+                    "task_id": task_id,
+                }, EXIT_BLOCKED_GATE)
+                return result_payload, result_code
+
         # 6. Read-first playback stop & disable autoplay
         playback = dc.read_and_stop_playback(cdp)
         page_type = dc.detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
@@ -3695,6 +3837,11 @@ def run_react(
                 }, EXIT_BLOCKED_GATE)
                 return result_payload, result_code
 
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_state_unclear",
+                hint={"aweme_id": aweme_id, "page_type": page_type},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -3710,6 +3857,7 @@ def run_react(
                 "playback": playback,
                 "state_before": state_before,
                 "ledger_precheck": ledger_precheck,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3774,6 +3922,11 @@ def run_react(
         # 8. State is INACTIVE -> Locate clickable button & check occlusion
         loc = locate_and_prepare_button(cdp, action_type, aweme_id, dom_snap, allow_scroll=True)
         if not loc.get("found"):
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_button_not_found",
+                hint={"aweme_id": aweme_id, "page_type": page_type},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -3789,6 +3942,7 @@ def run_react(
                 "playback": playback,
                 "state_before": state_before,
                 "button_locate": loc,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3815,6 +3969,11 @@ def run_react(
                 }, EXIT_CAPTCHA_OR_AUTH)
                 return result_payload, result_code
 
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_button_occluded",
+                hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -3826,6 +3985,7 @@ def run_react(
                 "page_type": page_type,
                 "state_before": state_before,
                 "button_locate": loc,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3955,6 +4115,11 @@ def run_react(
             }, EXIT_OK)
             return result_payload, result_code
         if recheck_state["state"] != "inactive":
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_state_unclear_before_click",
+                hint={"aweme_id": aweme_id},
+            )
             da.mark(task_id, aweme_id, action_type, da.STATUS_FAILED_DEFINITE, detail="state_became_unclear_before_click", db_path=db_path)
             _set_result({
                 "ok": False,
@@ -3967,6 +4132,7 @@ def run_react(
                 "task_id": task_id,
                 "state_before": recheck_state,
                 "claim": claim_res,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -4064,6 +4230,21 @@ def run_react(
             detail=outcome["reason"],
             db_path=db_path,
         )
+        try:
+            cdpmod.record_write_fuse_event(action_type, target_key=aweme_id, db_path=db_path)
+        except Exception:
+            pass
+        cooldown_info: Optional[Dict[str, Any]] = None
+        if outcome.get("rate_limited"):
+            try:
+                cooldown_info = cdpmod.record_rate_limit_cooldown(
+                    f"{action_type}:{outcome.get('reason') or 'rate_limited'}",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        elif outcome.get("ok") and outcome.get("ledger_status") == da.STATUS_CONFIRMED:
+            cdpmod.reset_cooldown_streak_on_success(db_path=db_path)
         if outcome["pause_for_human"]:
             dc.log_safety_pause(
                 f"{action_type}_submit_{outcome['reason']}",
@@ -4102,6 +4283,7 @@ def run_react(
             "dom_flipped": outcome["dom_flipped"],
             "dual_verified": outcome["dual_verified"],
             "rate_limited": bool(outcome.get("rate_limited", False)),
+            **({"cooldown": cooldown_info} if cooldown_info else {}),
             "count_change": count_cmp,
             "reason": outcome["reason"],
             "error_code": outcome.get("error_code"),

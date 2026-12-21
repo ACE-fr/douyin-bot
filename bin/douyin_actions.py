@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import sqlite3
 import sys
 import uuid
@@ -21,7 +22,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-DEFAULT_DB = Path("/var/lib/seestars/state.db")
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+
+try:
+    import douyin_cdp as cdpmod  # noqa: E402
+    DEFAULT_DB = cdpmod.STATE_DB
+except Exception:
+    cdpmod = None  # type: ignore
+    DEFAULT_DB = Path((os.environ.get("SEESTARS_STATE_DIR") or "").strip() or "/var/lib/seestars") / "state.db"
 
 STATUS_PENDING = "PENDING"
 STATUS_SENDING = "SENDING"

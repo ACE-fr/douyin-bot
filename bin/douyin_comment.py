@@ -74,13 +74,17 @@ if str(_BIN_DIR) not in sys.path:
 import douyin_actions as da  # noqa: E402
 import douyin_cdp as cdpmod  # noqa: E402
 
-CDP_HTTP = "http://127.0.0.1:9222"
-WORK_PARK_URL = "about:blank"
-LOCK_WRAPPER = "/opt/seestars/bin/run-with-lock.sh"
-DEFAULT_LOCKFILE = "/var/lib/seestars/patrol.lock"
-STATE_DB = Path("/var/lib/seestars/state.db")
-SEND_ENV_FILE = Path("/var/lib/seestars/send.env")
-DEFAULT_DRYRUN_SHOT = "/tmp/douyin-comment-dryrun.jpg"
+CDP_HTTP = cdpmod.CDP_HTTP
+WORK_PARK_URL = cdpmod.WORK_PARK_URL
+LOCK_WRAPPER = cdpmod.LOCK_WRAPPER
+DEFAULT_LOCKFILE = cdpmod.DEFAULT_LOCKFILE
+STATE_DB = cdpmod.STATE_DB
+SEND_ENV_FILE = cdpmod.SEND_ENV_FILE
+DEFAULT_DRYRUN_SHOT = (
+    str(cdpmod.TMP_DIR / "douyin-comment-dryrun.jpg")
+    if (os.environ.get("SEESTARS_TMP_DIR") or "").strip()
+    else "/tmp/douyin-comment-dryrun.jpg"
+)
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERR = 1
@@ -110,58 +114,27 @@ COMMENT_RESTRICTED_DOM_RE = re.compile(
     r"由于作者隐私设置[，, ]*无法评论|当前作品暂不支持评论|暂不支持评论|暂不可评论|暂时无法评论"
 )
 
-SENSITIVE_PATTERNS = [
-    r"100\.\d{1,3}\.\d{1,3}\.\d{1,3}",   # Tailscale IPs
-    r"(?:172\.(?:1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3}",
-    r"(?:192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}",
-    r"/var/lib/|/etc/|/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+",
-    r"ssh-(?:rsa|ed25519)|tskey-|ghp_|sk-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}",
-    r"\b(?:password|passwd|密码)\s*[:=：]\s*\S+",
-]
+SENSITIVE_PATTERNS = cdpmod.SENSITIVE_PATTERNS
 
 CAPTCHA_MSG_RE = re.compile(r"验证|安全校验|滑块|风控|频繁操作请验证")
 
 
 # ---------------------------------------------------------------------------
-# Lock Re-entrancy & Auto-Wrapping (run-with-lock.sh compatible)
+# Lock Re-entrancy & Auto-Wrapping (delegated to douyin_cdp)
 # ---------------------------------------------------------------------------
 
-def _get_ancestor_pids() -> set:
-    pids = set()
-    pid = os.getpid()
-    seen = set()
-    while pid > 1 and pid not in seen:
-        seen.add(pid)
-        pids.add(pid)
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-            rparen = stat_text.rfind(")")
-            if rparen == -1:
-                break
-            fields = stat_text[rparen + 2:].split()
-            pid = int(fields[1])
-        except Exception:
-            break
-    return pids
+_get_ancestor_pids = cdpmod.get_ancestor_pids
 
 
 def _already_under_lock(
     lockfile: Optional[str] = None,
     ancestor_pids: Optional[set] = None,
 ) -> bool:
-    if os.environ.get("DOUYIN_COMMENT_LOCKED") == "1":
-        return True
-    lf = lockfile or os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE)
-    meta_path = Path(f"{lf}.meta")
-    if not meta_path.exists():
-        return False
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        holder_pid = int(meta.get("pid", -1))
-        ancestors = ancestor_pids if ancestor_pids is not None else _get_ancestor_pids()
-        return holder_pid in ancestors
-    except Exception:
-        return False
+    return cdpmod.is_already_under_lock(
+        lockfile=lockfile or os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE),
+        env_flag="DOUYIN_COMMENT_LOCKED",
+        ancestor_pids=ancestor_pids,
+    )
 
 
 def _maybe_reexec_with_lock(
@@ -169,62 +142,26 @@ def _maybe_reexec_with_lock(
     lock_timeout: float,
     owner: str = "comment",
 ) -> None:
-    if _already_under_lock():
-        return
-    if not os.path.exists(LOCK_WRAPPER):
-        return
-    env = os.environ.copy()
-    env["DOUYIN_COMMENT_LOCKED"] = "1"
-    entry_script = os.path.abspath(sys.argv[0])
-    cmd = [
-        LOCK_WRAPPER,
-        "--wait", str(lock_wait),
-        "--timeout", str(lock_timeout),
-        "--owner", owner,
-        "--",
-        sys.executable,
-        entry_script,
-        *sys.argv[1:],
-    ]
-    os.execve(LOCK_WRAPPER, cmd, env)
+    cdpmod.ensure_locked(
+        owner=owner,
+        lock_wait=lock_wait,
+        lock_timeout=lock_timeout,
+        env_flag="DOUYIN_COMMENT_LOCKED",
+        lockfile=os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE),
+        lock_wrapper=LOCK_WRAPPER,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Pure Helper Functions (URL, Text, Geometry, Signals, Dedupe, Ledger, Outcome)
 # ---------------------------------------------------------------------------
 
-def is_chat_url(url: str) -> bool:
-    if not url:
-        return False
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except Exception:
-        return False
-    host = (parsed.hostname or "").lower()
-    if host != "douyin.com" and not host.endswith(".douyin.com"):
-        return False
-    path = parsed.path or ""
-    return path == "/chat" or path.startswith("/chat/")
+is_chat_url = cdpmod.is_chat_url
+extract_aweme_id = cdpmod.extract_aweme_id
 
 
-def extract_aweme_id(text: str) -> Optional[str]:
-    if not text:
-        return None
-    s = text.strip()
-    if re.fullmatch(r"\d{10,25}", s):
-        return s
-    for pat in (
-        r"/(?:note|video|slides|article)/(\d{10,25})",
-        r"[?&](?:modal_id|aweme_id|item_id)=(\d{10,25})",
-    ):
-        m = re.search(pat, s)
-        if m:
-            return m.group(1)
-    return None
-
-
-class ActionBudget:
-    """Timeout + stderr-only heartbeat budget (uses monotonic clock; stdout stays pure JSON)."""
+class ActionBudget(cdpmod.TaskBudget):
+    """Compatibility alias over cdpmod.TaskBudget (returns inf for remaining() when timeout_s=0)."""
 
     def __init__(
         self,
@@ -232,36 +169,13 @@ class ActionBudget:
         heartbeat_s: float = DEFAULT_HEARTBEAT_INTERVAL,
         cleanup_buffer_s: float = 2.0,
     ) -> None:
-        self.started_at = time.monotonic()
-        self.timeout_s = max(0.0, float(timeout_s or 0.0))
-        self.heartbeat_s = max(0.0, float(heartbeat_s or 0.0))
-        self.cleanup_buffer_s = max(0.0, float(cleanup_buffer_s))
-        self.last_heartbeat_at = self.started_at
-        self.heartbeat_count = 0
-
-    def elapsed(self) -> float:
-        return max(0.0, time.monotonic() - self.started_at)
-
-    def remaining(self) -> float:
-        if self.timeout_s <= 0.0:
-            return float("inf")
-        return max(0.0, (self.timeout_s - self.cleanup_buffer_s) - self.elapsed())
-
-    def expired(self) -> bool:
-        if self.timeout_s <= 0.0:
-            return False
-        return self.remaining() <= 0.0
-
-    def beat(self, stage: str, detail: str = "", force: bool = False) -> bool:
-        if self.heartbeat_s <= 0.0:
-            return False
-        now = time.monotonic()
-        if not force and (now - self.last_heartbeat_at) < self.heartbeat_s:
-            return False
-        self.last_heartbeat_at = now
-        self.heartbeat_count += 1
-        cdpmod.emit_heartbeat(stage, max(0.0, now - self.started_at), detail=detail, enabled=True)
-        return True
+        super().__init__(
+            timeout_s=timeout_s,
+            heartbeat_s=heartbeat_s,
+            cleanup_buffer_s=cleanup_buffer_s,
+            clock=time.monotonic,
+            unlimited_remaining_is_none=False,
+        )
 
 
 def parse_target(target: str, work_type: str = "auto") -> Tuple[str, Optional[str], str]:
@@ -319,14 +233,17 @@ def normalize_comment_text(text: str) -> str:
     return s
 
 
-def validate_comment_text(text: str) -> Tuple[bool, Optional[str]]:
+def validate_comment_text(
+    text: str,
+    send_env_file: Optional[Union[Path, str]] = None,
+) -> Tuple[bool, Optional[str]]:
     if text is None or not normalize_comment_text(text):
         return False, "empty_comment_text"
     if len(text) > MAX_COMMENT_CHARS:
         return False, f"comment_text_too_long:{len(text)}>{MAX_COMMENT_CHARS}"
-    for pat in SENSITIVE_PATTERNS:
-        if re.search(pat, text, re.IGNORECASE):
-            return False, "sensitive_content_matched"
+    hit = cdpmod.check_sensitive_text(text, send_env_file=send_env_file or SEND_ENV_FILE)
+    if hit:
+        return False, hit
     return True, None
 
 
@@ -1135,294 +1052,50 @@ def classify_publish_outcome(
 
 
 # ---------------------------------------------------------------------------
-# Environment & State DB Helpers
+# Environment & State DB Helpers (delegated to douyin_cdp)
 # ---------------------------------------------------------------------------
 
 def load_send_env(env_file: Path = SEND_ENV_FILE) -> Dict[str, str]:
-    env: Dict[str, str] = {}
-    if env_file.exists():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
+    return cdpmod.load_send_env(env_file)
 
 
 def db_get_state(key: str, default: str = "", db_path: Path = STATE_DB) -> str:
-    if not db_path.exists():
-        return default
-    try:
-        con = sqlite3.connect(str(db_path), timeout=5.0)
-        try:
-            con.row_factory = sqlite3.Row
-            row = con.execute("SELECT value FROM patrol_state WHERE key=?", (key,)).fetchone()
-            return row["value"] if row else default
-        finally:
-            con.close()
-    except Exception:
-        return default
+    return cdpmod.db_get_state(key, default=default, db_path=db_path)
 
 
 def log_safety_pause(action: str, detail: str, db_path: Path = STATE_DB) -> None:
-    if not db_path.exists():
+    if not Path(db_path).exists():
         return
-    try:
-        con = sqlite3.connect(str(db_path), timeout=5.0)
-        try:
-            con.execute(
-                "INSERT INTO events(level, action, detail) VALUES(?,?,?)",
-                ("WARN", action, detail[:500]),
-            )
-            con.execute(
-                "INSERT INTO patrol_state(key, value, updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-                ("fsm_state", "PAUSED_FOR_HUMAN"),
-            )
-            con.execute(
-                "INSERT INTO patrol_state(key, value, updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-                ("last_error", action),
-            )
-            con.commit()
-        finally:
-            con.close()
-    except Exception:
-        pass
+    cdpmod.log_safety_pause(action, detail, db_path=db_path)
 
 
 def log_info_event(action: str, detail: str, db_path: Path = STATE_DB) -> None:
-    if not db_path.exists():
+    if not Path(db_path).exists():
         return
-    try:
-        con = sqlite3.connect(str(db_path), timeout=5.0)
-        try:
-            con.execute(
-                "INSERT INTO events(level, action, detail) VALUES(?,?,?)",
-                ("INFO", action, detail[:500]),
-            )
-            con.commit()
-        finally:
-            con.close()
-    except Exception:
-        pass
+    cdpmod.log_info_event(action, detail, db_path=db_path)
 
 
 # ---------------------------------------------------------------------------
-# Minimal Raw CDP Client + Dual-Tab Isolation (work Tab only)
+# Shared Raw CDP Client + Dual-Tab Isolation (canonical in douyin_cdp)
 # ---------------------------------------------------------------------------
 
-class CDPClient:
-    def __init__(
-        self,
-        ws_url: str,
-        timeout: float = 15.0,
-        role: str = "work",
-        target_id: str = "",
-        tab_url: str = "",
-    ):
-        if websocket is None:
-            raise RuntimeError("Missing 'websocket-client' package; install via requirements.txt")
-        self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
-        self.seq = 0
-        self.events: List[Dict[str, Any]] = []
-        self.role = role
-        self.target_id = target_id
-        self.tab_url = tab_url
-
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
-        if self.role == "chat" and method == "Page.navigate":
-            target_url = (params or {}).get("url", "")
-            if not is_chat_url(target_url):
-                raise RuntimeError(f"Blocked navigation of chat tab to non-/chat URL: {target_url}")
-        if self.role == "work" and method == "Page.navigate":
-            target_url = (params or {}).get("url", "")
-            if is_chat_url(target_url):
-                raise RuntimeError(f"Blocked navigation of work tab to /chat URL: {target_url}")
-        self.seq += 1
-        req_id = self.seq
-        self.ws.settimeout(timeout)
-        self.ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
-        deadline = time.time() + timeout
-        while True:
-            rem = deadline - time.time()
-            if rem <= 0:
-                raise TimeoutError(f"CDP timeout on {method}")
-            self.ws.settimeout(rem)
-            raw = self.ws.recv()
-            msg = json.loads(raw)
-            if msg.get("id") == req_id:
-                if "error" in msg:
-                    raise RuntimeError(f"CDP error {method}: {msg['error']}")
-                return msg.get("result", {})
-            if "method" in msg:
-                self.events.append(msg)
-
-    def bring_to_front(self) -> None:
-        self.call("Page.bringToFront")
-
-    def pump_events(self, duration: float = 0.25) -> None:
-        ws_timeout_exc = getattr(websocket, "WebSocketTimeoutException", TimeoutError)
-        end = time.time() + duration
-        while time.time() < end:
-            rem = max(0.03, end - time.time())
-            self.ws.settimeout(rem)
-            try:
-                raw = self.ws.recv()
-                msg = json.loads(raw)
-                if "method" in msg:
-                    self.events.append(msg)
-            except ws_timeout_exc:
-                break
-            except Exception:
-                break
-
-    def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
-        res = self.call(
-            "Runtime.evaluate",
-            {
-                "expression": expr,
-                "returnByValue": True,
-                "awaitPromise": await_promise,
-            },
-            timeout=timeout,
-        )
-        if res.get("exceptionDetails"):
-            exc = res["exceptionDetails"]
-            desc = (exc.get("exception") or {}).get("description") or exc.get("text") or "JS error"
-            raise RuntimeError(str(desc)[:300])
-        return res.get("result", {}).get("value")
-
-    def human_click(self, x: float, y: float) -> None:
-        jx = x + random.uniform(-2.0, 2.0)
-        jy = y + random.uniform(-1.5, 1.5)
-        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": max(0.0, jx - 10), "y": max(0.0, jy - 6)})
-        time.sleep(random.uniform(0.04, 0.10))
-        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": jx, "y": jy})
-        time.sleep(random.uniform(0.05, 0.12))
-        self.call("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": jx, "y": jy, "button": "left", "clickCount": 1
-        })
-        time.sleep(random.uniform(0.04, 0.09))
-        self.call("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": jx, "y": jy, "button": "left", "clickCount": 1
-        })
-
-    def dispatch_key(self, key: str, code: str, key_code: int, modifiers: int = 0) -> None:
-        base = {
-            "key": key,
-            "code": code,
-            "windowsVirtualKeyCode": key_code,
-            "nativeVirtualKeyCode": key_code,
-        }
-        if modifiers:
-            base["modifiers"] = modifiers
-        self.call("Input.dispatchKeyEvent", {"type": "keyDown", **base})
-        time.sleep(0.04)
-        self.call("Input.dispatchKeyEvent", {"type": "keyUp", **base})
-
-    def capture_jpeg(self, out_path: Path, quality: int = 75) -> Dict[str, Any]:
-        res = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": max(40, min(95, quality))}, timeout=15.0)
-        data = base64.b64decode(res["data"])
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(out_path)
-        return {"path": str(out_path), "bytes": len(data)}
-
-    def close(self) -> None:
-        try:
-            self.ws.close()
-        except Exception:
-            pass
+CDPClient = cdpmod.CDPClient
 
 
 def list_page_tabs() -> List[Dict[str, Any]]:
-    with urllib.request.urlopen(f"{CDP_HTTP}/json/list", timeout=4) as r:
-        tabs = json.loads(r.read().decode())
-    return [
-        t for t in tabs
-        if t.get("type") == "page"
-        and not (t.get("url") or "").startswith(("devtools://", "chrome://", "chrome-extension://"))
-    ]
+    return cdpmod.list_page_tabs(cdp_http=CDP_HTTP)
 
 
 def browser_cdp_call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0) -> Dict[str, Any]:
-    with urllib.request.urlopen(f"{CDP_HTTP}/json/version", timeout=4) as r:
-        ver = json.loads(r.read().decode())
-    bclient = CDPClient(ver["webSocketDebuggerUrl"], timeout=timeout, role="browser")
-    try:
-        return bclient.call(method, params or {}, timeout=timeout)
-    finally:
-        bclient.close()
+    return cdpmod.browser_cdp_call(method, params=params, timeout=timeout, cdp_http=CDP_HTTP)
 
 
 def get_work_tab() -> Dict[str, Any]:
-    pages = list_page_tabs()
-    work_pages = [t for t in pages if not is_chat_url(t.get("url", ""))]
-    if work_pages:
-        for t in work_pages:
-            if (t.get("url") or "") == WORK_PARK_URL:
-                return t
-        for t in work_pages:
-            if "douyin.com" in (t.get("url") or ""):
-                return t
-        return work_pages[0]
-    res = browser_cdp_call("Target.createTarget", {"url": WORK_PARK_URL})
-    target_id = res.get("targetId")
-    if not target_id:
-        raise RuntimeError("Failed to create work tab via Target.createTarget")
-    deadline = time.time() + 4.0
-    while time.time() < deadline:
-        for t in list_page_tabs():
-            if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):
-                return t
-        time.sleep(0.1)
-    raise RuntimeError(f"Created work tab {target_id} did not appear in /json/list")
+    return cdpmod.get_work_tab()
 
 
 def park_work_and_refocus_chat(cdp: CDPClient, work_target_id: str) -> Dict[str, Any]:
-    info: Dict[str, Any] = {"parked": False, "closed_extra_tabs": 0, "chat_refocused": False}
-    try:
-        cdp.eval_js(
-            "document.querySelectorAll('video,audio').forEach(m => { try { m.pause(); m.muted = true; } catch(e){} }); true;",
-            timeout=5.0,
-        )
-    except Exception:
-        pass
-    try:
-        cdp.call("Page.navigate", {"url": WORK_PARK_URL}, timeout=8.0)
-        time.sleep(0.35)
-        info["parked"] = True
-        cdpmod.db_set_state("parked", "1")
-    except Exception:
-        pass
-    try:
-        for t in list_page_tabs():
-            tid = t.get("id", "")
-            if tid and tid != work_target_id and not is_chat_url(t.get("url", "")):
-                try:
-                    browser_cdp_call("Target.closeTarget", {"targetId": tid})
-                    info["closed_extra_tabs"] += 1
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    try:
-        chat_pages = [t for t in list_page_tabs() if is_chat_url(t.get("url", ""))]
-        if chat_pages:
-            ctab = chat_pages[0]
-            browser_cdp_call("Target.activateTarget", {"targetId": ctab["id"]})
-            cws = CDPClient(ctab["webSocketDebuggerUrl"], timeout=5.0, role="chat", target_id=ctab["id"])
-            try:
-                cws.bring_to_front()
-                info["chat_refocused"] = True
-            finally:
-                cws.close()
-    except Exception:
-        pass
-    return info
+    return cdpmod.park_work_and_refocus_chat(cdp, work_target_id, db_path=STATE_DB)
 
 
 # ---------------------------------------------------------------------------
@@ -3202,7 +2875,7 @@ def run_comment(
     except ValueError as e:
         return {"ok": False, "error": str(e), "sent": False}, EXIT_INVALID_ARG
 
-    text_ok, text_err = validate_comment_text(text)
+    text_ok, text_err = validate_comment_text(text, send_env_file=send_env_file)
     if not text_ok:
         return {"ok": False, "error": text_err, "sent": False}, EXIT_INVALID_ARG
 
@@ -3258,6 +2931,28 @@ def run_comment(
     ledger_precheck: Optional[Dict[str, Any]] = None
     ledger_target_key = ""
     ledger_action_type = "comment_reply" if is_reply else "comment"
+
+    if real_send:
+        early_guard = cdpmod.evaluate_write_safety_guards(
+            ledger_action_type,
+            cdp=None,
+            check_account=False,
+            db_path=db_path,
+            send_env_file=send_env_file,
+        )
+        if not early_guard["ok"]:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "sent": False,
+                "error": early_guard["error"],
+                "blocked_by": early_guard["blocked_by"],
+                "safety_guards": early_guard,
+                "aweme_id": expected_id,
+                "task_id": task_id,
+                "reply_to": reply_to or None,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }, EXIT_BLOCKED_GATE
     can_early_ledger_check = bool(task_id and expected_id and (not is_reply or reply_to_is_cid))
     if can_early_ledger_check:
         ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
@@ -3531,6 +3226,30 @@ def run_comment(
                 aweme_id, reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
             )
 
+        # Phase 2 write safety guards BEFORE any DOM clicks (account lock + cooldown + emergency fuse)
+        if real_send:
+            write_guard = cdpmod.evaluate_write_safety_guards(
+                ledger_action_type,
+                cdp=cdp,
+                db_path=db_path,
+                send_env_file=send_env_file,
+            )
+            if not write_guard["ok"]:
+                _set_result({
+                    "ok": False,
+                    "dry_run": False,
+                    "sent": False,
+                    "error": write_guard["error"],
+                    "blocked_by": write_guard["blocked_by"],
+                    "safety_guards": write_guard,
+                    "aweme_id": aweme_id,
+                    "task_id": task_id,
+                    "reply_to": reply_to or None,
+                    "ledger_target": ledger_target_key,
+                    "ledger_action_type": ledger_action_type,
+                }, EXIT_BLOCKED_GATE)
+                return result_payload, result_code
+
         # 6. Read-first playback stop & disable autoplay
         playback = read_and_stop_playback(cdp)
 
@@ -3594,6 +3313,11 @@ def run_comment(
             )
             if not find_res.get("found"):
                 is_to = bool(find_res.get("timed_out"))
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "comment_reply_target_not_found",
+                    hint={"aweme_id": aweme_id, "page_type": page_type, "timed_out": is_to},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3617,6 +3341,7 @@ def run_comment(
                     "url": cur_url,
                     "comments_before": comments_before_summary,
                     "reply_search": find_res,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3726,6 +3451,11 @@ def run_comment(
         if is_reply:
             loc = locate_and_prepare_reply_button(cdp, item_nonce or "")
             if not loc.get("found"):
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "reply_button_not_found",
+                    hint={"aweme_id": aweme_id, "page_type": page_type},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3739,6 +3469,7 @@ def run_comment(
                     "url": cur_url,
                     "input_locate": loc,
                     "comments_before": comments_before_summary,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3765,6 +3496,11 @@ def run_comment(
                         "safety": occ_safety,
                     }, EXIT_CAPTCHA_OR_AUTH)
                     return result_payload, result_code
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "reply_button_occluded",
+                    hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3775,6 +3511,7 @@ def run_comment(
                     "reply_target": reply_target_info,
                     "page_type": page_type,
                     "input_locate": loc,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3821,6 +3558,11 @@ def run_comment(
                         "safety": sig_safety,
                     }, EXIT_CAPTCHA_OR_AUTH)
                     return result_payload, result_code
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "reply_composer_not_ready",
+                    hint={"aweme_id": aweme_id, "page_type": page_type},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3832,6 +3574,7 @@ def run_comment(
                     "page_type": page_type,
                     "input_locate": loc,
                     "signals": signals,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3842,6 +3585,11 @@ def run_comment(
             # 9. Locate top-level input box (semantic-first + geometry-filtered), scrollIntoView center, occlusion check
             loc = locate_and_prepare_input_box(cdp, expected_aweme_id=aweme_id)
             if not loc.get("found"):
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "comment_input_not_found",
+                    hint={"aweme_id": aweme_id, "page_type": page_type},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3853,6 +3601,7 @@ def run_comment(
                     "url": cur_url,
                     "input_locate": loc,
                     "comments_before": comments_before_summary,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3876,6 +3625,11 @@ def run_comment(
                         "safety": occ_safety,
                     }, EXIT_CAPTCHA_OR_AUTH)
                     return result_payload, result_code
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "comment_input_occluded",
+                    hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3884,6 +3638,7 @@ def run_comment(
                     "aweme_id": aweme_id,
                     "page_type": page_type,
                     "input_locate": loc,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3923,6 +3678,11 @@ def run_comment(
                         "safety": sig_safety,
                     }, EXIT_CAPTCHA_OR_AUTH)
                     return result_payload, result_code
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "draft_editor_not_ready",
+                    hint={"aweme_id": aweme_id, "page_type": page_type},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3932,6 +3692,7 @@ def run_comment(
                     "page_type": page_type,
                     "input_locate": loc,
                     "signals": signals,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3941,6 +3702,11 @@ def run_comment(
             clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
             signals = click_and_wait_three_signals(cdp, input_idx, composer_click_pt, target_nonce=input_nonce)
             if not signals.get("ready"):
+                diag = cdpmod.capture_failure_diag(
+                    cdp,
+                    "draft_editor_lost_focus_after_clear",
+                    hint={"aweme_id": aweme_id},
+                )
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
@@ -3948,6 +3714,7 @@ def run_comment(
                     "error": "draft_editor_lost_focus_after_clear",
                     "aweme_id": aweme_id,
                     "signals": signals,
+                    **diag,
                 }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
 
@@ -3956,6 +3723,11 @@ def run_comment(
         after_type_state = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
         draft_check = verify_draft_text(after_type_state.get("draft_text") or "", text)
         if not draft_check["matched"]:
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "draft_text_mismatch",
+                hint={"aweme_id": aweme_id, "page_type": page_type},
+            )
             if is_reply:
                 close_reply_composer_cleanly(
                     cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
@@ -3975,6 +3747,7 @@ def run_comment(
                 "input_locate": loc,
                 "signals": signals,
                 "draft_verify": draft_check,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -4144,6 +3917,11 @@ def run_comment(
 
         pre_enter_sig = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
         if not check_three_signals(pre_enter_sig) or not verify_draft_text(pre_enter_sig.get("draft_text") or "", text)["matched"]:
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                "lost_focus_or_text_before_enter",
+                hint={"aweme_id": aweme_id, "page_type": page_type},
+            )
             clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
             da.mark(task_id, ledger_target_key, ledger_action_type, da.STATUS_FAILED_DEFINITE, detail="lost_focus_or_text_before_enter", db_path=db_path)
             _set_result({
@@ -4157,6 +3935,7 @@ def run_comment(
                 "ledger_target": ledger_target_key,
                 "ledger_action_type": ledger_action_type,
                 "claim": claim_res,
+                **diag,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -4242,7 +4021,7 @@ def run_comment(
             action=ledger_action_type,
         )
 
-        # Persist outcome in douyin_actions ledger
+        # Persist outcome in douyin_actions ledger & update Phase 2 write fuse / cooldown
         da.mark(
             task_id,
             ledger_target_key,
@@ -4252,6 +4031,21 @@ def run_comment(
             detail=outcome["reason"],
             db_path=db_path,
         )
+        try:
+            cdpmod.record_write_fuse_event(ledger_action_type, target_key=ledger_target_key, db_path=db_path)
+        except Exception:
+            pass
+        cooldown_info: Optional[Dict[str, Any]] = None
+        if outcome.get("rate_limited"):
+            try:
+                cooldown_info = cdpmod.record_rate_limit_cooldown(
+                    f"{ledger_action_type}:{outcome.get('reason') or 'rate_limited'}",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        elif outcome.get("ok") and outcome.get("ledger_status") == da.STATUS_CONFIRMED:
+            cdpmod.reset_cooldown_streak_on_success(db_path=db_path)
         if outcome["pause_for_human"]:
             log_safety_pause(f"comment_submit_{outcome['reason']}", f"aweme={aweme_id} task={task_id}", db_path=db_path)
         else:
@@ -4290,6 +4084,7 @@ def run_comment(
             "dom_confirmed": outcome["dom_confirmed"],
             "dual_verified": outcome["dual_verified"],
             "rate_limited": bool(outcome.get("rate_limited", False)),
+            **({"cooldown": cooldown_info} if cooldown_info else {}),
             "reason": outcome["reason"],
             "error_code": outcome.get("error_code"),
             "error_category": outcome.get("error_category"),

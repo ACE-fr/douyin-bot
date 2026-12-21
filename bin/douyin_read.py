@@ -66,12 +66,12 @@ if str(_BIN_DIR) not in sys.path:
     sys.path.insert(0, str(_BIN_DIR))
 import douyin_cdp as cdpmod  # noqa: E402
 
-CDP_HTTP = "http://127.0.0.1:9222"
-WORK_PARK_URL = "about:blank"
-DEFAULT_OUT_DIR = Path("/tmp/douyin-read")
-LOCK_WRAPPER = "/opt/seestars/bin/run-with-lock.sh"
-DEFAULT_LOCKFILE = "/var/lib/seestars/patrol.lock"
-STATE_DB = Path("/var/lib/seestars/state.db")
+CDP_HTTP = cdpmod.CDP_HTTP
+WORK_PARK_URL = cdpmod.WORK_PARK_URL
+DEFAULT_OUT_DIR = cdpmod.TMP_DIR
+LOCK_WRAPPER = cdpmod.LOCK_WRAPPER
+DEFAULT_LOCKFILE = cdpmod.DEFAULT_LOCKFILE
+STATE_DB = cdpmod.STATE_DB
 
 DEFAULT_MAX_FRAMES = 12
 HARD_MAX_FRAMES = 20
@@ -126,8 +126,8 @@ def _emit_heartbeat_safe(stage: str, elapsed_s: float, detail: str = "", enabled
         pass
 
 
-class ReadBudget:
-    """Tracks deadline (leaving cleanup buffer) and emits periodic stderr heartbeats."""
+class ReadBudget(cdpmod.TaskBudget):
+    """Compatibility alias over cdpmod.TaskBudget (returns None for remaining() when timeout_s=0)."""
 
     def __init__(
         self,
@@ -136,54 +136,13 @@ class ReadBudget:
         cleanup_buffer_s: float = TIMEOUT_CLEANUP_BUFFER,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        self.timeout_s = max(0.0, float(timeout_s or 0.0))
-        self.heartbeat_s = max(0.0, float(heartbeat_s or 0.0))
-        self.clock = clock
-        self.started_at = self.clock()
-        self.last_heartbeat_at = self.started_at
-        self.heartbeat_count = 0
-        self.timed_out = False
-        if self.timeout_s > 0.0:
-            eff_buf = min(float(cleanup_buffer_s), self.timeout_s * 0.25) if self.timeout_s < 8.0 else float(cleanup_buffer_s)
-            self.cleanup_buffer_s = max(0.0, eff_buf)
-            self.deadline: Optional[float] = self.started_at + max(0.0, self.timeout_s - self.cleanup_buffer_s)
-        else:
-            self.cleanup_buffer_s = 0.0
-            self.deadline = None
-
-    def elapsed(self) -> float:
-        return max(0.0, self.clock() - self.started_at)
-
-    def remaining(self) -> Optional[float]:
-        if self.deadline is None:
-            return None
-        return max(0.0, self.deadline - self.clock())
-
-    def expired(self) -> bool:
-        if self.deadline is not None and self.clock() >= self.deadline:
-            self.timed_out = True
-            return True
-        return False
-
-    def cap_timeout(self, desired_s: float, floor_s: float = 0.0) -> float:
-        rem = self.remaining()
-        if rem is None:
-            return float(desired_s)
-        if rem <= 0.0:
-            self.timed_out = True
-            return 0.0
-        return max(float(floor_s), min(float(desired_s), rem))
-
-    def maybe_heartbeat(self, stage: str, detail: str = "", force: bool = False) -> bool:
-        if self.heartbeat_s <= 0.0:
-            return False
-        now = self.clock()
-        if not force and (now - self.last_heartbeat_at) < self.heartbeat_s:
-            return False
-        self.last_heartbeat_at = now
-        self.heartbeat_count += 1
-        _emit_heartbeat_safe(stage, max(0.0, now - self.started_at), detail, enabled=True)
-        return True
+        super().__init__(
+            timeout_s=timeout_s,
+            heartbeat_s=heartbeat_s,
+            cleanup_buffer_s=cleanup_buffer_s,
+            clock=clock,
+            unlimited_remaining_is_none=True,
+        )
 
 
 def _budget_from_args(args: argparse.Namespace, default_timeout: float) -> ReadBudget:
@@ -197,96 +156,38 @@ def _budget_from_args(args: argparse.Namespace, default_timeout: float) -> ReadB
 
 
 # ---------------------------------------------------------------------------
-# Lock Re-entrancy & Auto-wrapping
+# Lock Re-entrancy & Auto-wrapping (delegated to douyin_cdp)
 # ---------------------------------------------------------------------------
 
-def _get_ancestor_pids() -> set:
-    pids = set()
-    pid = os.getpid()
-    seen = set()
-    while pid > 1 and pid not in seen:
-        seen.add(pid)
-        pids.add(pid)
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-            rparen = stat_text.rfind(")")
-            if rparen == -1:
-                break
-            fields = stat_text[rparen + 2:].split()
-            ppid = int(fields[1])
-            pid = ppid
-        except Exception:
-            break
-    return pids
+_get_ancestor_pids = cdpmod.get_ancestor_pids
 
 
 def _already_under_lock() -> bool:
-    if os.environ.get("DOUYIN_READ_LOCKED") == "1":
-        return True
-    lockfile = os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE)
-    meta_path = Path(f"{lockfile}.meta")
-    if not meta_path.exists():
-        return False
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        holder_pid = int(meta.get("pid", -1))
-        return holder_pid in _get_ancestor_pids()
-    except Exception:
-        return False
+    return cdpmod.is_already_under_lock(
+        lockfile=os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE),
+        env_flag="DOUYIN_READ_LOCKED",
+    )
 
 
 def _maybe_reexec_with_lock(argv: List[str], lock_wait: float, lock_timeout: float, owner: str) -> None:
-    if _already_under_lock():
-        return
-    if not os.path.exists(LOCK_WRAPPER):
-        return
-    env = os.environ.copy()
-    env["DOUYIN_READ_LOCKED"] = "1"
-    cmd = [
-        LOCK_WRAPPER,
-        "--wait", str(lock_wait),
-        "--timeout", str(lock_timeout),
-        "--owner", owner,
-        "--",
-        sys.executable,
-        os.path.abspath(__file__),
-        *argv,
-    ]
-    os.execve(LOCK_WRAPPER, cmd, env)
+    cdpmod.ensure_locked(
+        owner=owner,
+        lock_wait=lock_wait,
+        lock_timeout=lock_timeout,
+        env_flag="DOUYIN_READ_LOCKED",
+        lockfile=os.environ.get("SEESTARS_LOCKFILE", DEFAULT_LOCKFILE),
+        argv=argv,
+        entry_script=os.path.abspath(__file__),
+        lock_wrapper=LOCK_WRAPPER,
+    )
 
 
 # ---------------------------------------------------------------------------
 # URL, aweme_id & Work-Type Classification Helpers (Pure)
 # ---------------------------------------------------------------------------
 
-def is_chat_url(url: str) -> bool:
-    if not url:
-        return False
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except Exception:
-        return False
-    host = (parsed.hostname or "").lower()
-    if host != "douyin.com" and not host.endswith(".douyin.com"):
-        return False
-    path = parsed.path or ""
-    return path == "/chat" or path.startswith("/chat/")
-
-
-def extract_aweme_id(text: str) -> Optional[str]:
-    if not text:
-        return None
-    s = text.strip()
-    if re.fullmatch(r"\d{10,25}", s):
-        return s
-    for pat in (
-        r"/(?:note|video|slides|article)/(\d{10,25})",
-        r"[?&](?:modal_id|aweme_id|item_id)=(\d{10,25})",
-    ):
-        m = re.search(pat, s)
-        if m:
-            return m.group(1)
-    return None
+is_chat_url = cdpmod.is_chat_url
+extract_aweme_id = cdpmod.extract_aweme_id
 
 
 def infer_url_kind(url: str) -> Optional[str]:
@@ -411,229 +312,26 @@ def classify_work_type(
 
 
 # ---------------------------------------------------------------------------
-# Minimal Raw CDP Client + Dual-Tab Isolation (work Tab only)
+# Shared Raw CDP Client + Dual-Tab Isolation (canonical in douyin_cdp)
 # ---------------------------------------------------------------------------
 
-class CDPClient:
-    def __init__(
-        self,
-        ws_url: str,
-        timeout: float = 15.0,
-        role: str = "work",
-        target_id: str = "",
-        tab_url: str = "",
-    ):
-        if websocket is None:
-            raise RuntimeError("websocket-client is required for live CDP connections")
-        self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
-        self.seq = 0
-        self.events: List[Dict[str, Any]] = []
-        self.role = role
-        self.target_id = target_id
-        self.tab_url = tab_url
-
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
-        if self.role == "chat" and method == "Page.navigate":
-            target_url = (params or {}).get("url", "")
-            if not is_chat_url(target_url):
-                raise RuntimeError(f"Blocked navigation of chat tab to non-/chat URL: {target_url}")
-        if self.role == "work" and method == "Page.navigate":
-            target_url = (params or {}).get("url", "")
-            if is_chat_url(target_url):
-                raise RuntimeError(f"Blocked navigation of work tab to /chat URL: {target_url}")
-        self.seq += 1
-        req_id = self.seq
-        self.ws.settimeout(timeout)
-        self.ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
-        deadline = time.time() + timeout
-        while True:
-            rem = deadline - time.time()
-            if rem <= 0:
-                raise TimeoutError(f"CDP timeout on {method}")
-            self.ws.settimeout(rem)
-            raw = self.ws.recv()
-            msg = json.loads(raw)
-            if msg.get("id") == req_id:
-                if "error" in msg:
-                    raise RuntimeError(f"CDP error {method}: {msg['error']}")
-                return msg.get("result", {})
-            if "method" in msg:
-                self.events.append(msg)
-
-    def bring_to_front(self) -> None:
-        self.call("Page.bringToFront")
-
-    def pump_events(self, duration: float = 0.25) -> None:
-        end = time.time() + duration
-        while time.time() < end:
-            rem = max(0.03, end - time.time())
-            self.ws.settimeout(rem)
-            try:
-                raw = self.ws.recv()
-                msg = json.loads(raw)
-                if "method" in msg:
-                    self.events.append(msg)
-            except Exception as e:
-                if websocket is not None and isinstance(e, websocket.WebSocketTimeoutException):
-                    break
-                break
-
-    def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
-        res = self.call(
-            "Runtime.evaluate",
-            {
-                "expression": expr,
-                "returnByValue": True,
-                "awaitPromise": await_promise,
-            },
-            timeout=timeout,
-        )
-        if res.get("exceptionDetails"):
-            exc = res["exceptionDetails"]
-            desc = (exc.get("exception") or {}).get("description") or exc.get("text") or "JS error"
-            raise RuntimeError(str(desc)[:300])
-        return res.get("result", {}).get("value")
-
-    def click_point(self, x: float, y: float) -> None:
-        jx = max(0.0, float(x) + random.uniform(-1.8, 1.8))
-        jy = max(0.0, float(y) + random.uniform(-1.5, 1.5))
-        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": max(0.0, jx - 8.0), "y": max(0.0, jy - 5.0)})
-        time.sleep(random.uniform(0.03, 0.06))
-        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": jx, "y": jy})
-        time.sleep(random.uniform(0.03, 0.06))
-        self.call("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": jx, "y": jy, "button": "left", "clickCount": 1
-        })
-        time.sleep(random.uniform(0.03, 0.06))
-        self.call("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": jx, "y": jy, "button": "left", "clickCount": 1
-        })
-
-    def press_key(self, key: str, code: str, key_code: int) -> None:
-        self.call("Input.dispatchKeyEvent", {
-            "type": "keyDown", "key": key, "code": code,
-            "windowsVirtualKeyCode": key_code, "nativeVirtualKeyCode": key_code,
-        })
-        time.sleep(0.04)
-        self.call("Input.dispatchKeyEvent", {
-            "type": "keyUp", "key": key, "code": code,
-            "windowsVirtualKeyCode": key_code, "nativeVirtualKeyCode": key_code,
-        })
-
-    def capture_jpeg(self, out_path: Path, quality: int = 82, clip: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
-        params: Dict[str, Any] = {"format": "jpeg", "quality": max(40, min(95, quality))}
-        if clip:
-            params["clip"] = {
-                "x": float(clip["x"]),
-                "y": float(clip["y"]),
-                "width": float(clip["width"]),
-                "height": float(clip["height"]),
-                "scale": 1.0,
-            }
-        res = self.call("Page.captureScreenshot", params, timeout=15.0)
-        data = base64.b64decode(res["data"])
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(out_path)
-        return {
-            "screenshot_path": str(out_path),
-            "bytes": len(data),
-            "sha256": hashlib.sha256(data).hexdigest()[:16],
-        }
-
-    def close(self) -> None:
-        try:
-            self.ws.close()
-        except Exception:
-            pass
+CDPClient = cdpmod.CDPClient
 
 
 def list_page_tabs() -> List[Dict[str, Any]]:
-    with urllib.request.urlopen(f"{CDP_HTTP}/json/list", timeout=4) as r:
-        tabs = json.loads(r.read().decode())
-    return [
-        t for t in tabs
-        if t.get("type") == "page"
-        and not (t.get("url") or "").startswith(("devtools://", "chrome://", "chrome-extension://"))
-    ]
+    return cdpmod.list_page_tabs(cdp_http=CDP_HTTP)
 
 
 def browser_cdp_call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0) -> Dict[str, Any]:
-    with urllib.request.urlopen(f"{CDP_HTTP}/json/version", timeout=4) as r:
-        ver = json.loads(r.read().decode())
-    bclient = CDPClient(ver["webSocketDebuggerUrl"], timeout=timeout, role="browser")
-    try:
-        return bclient.call(method, params or {}, timeout=timeout)
-    finally:
-        bclient.close()
+    return cdpmod.browser_cdp_call(method, params=params, timeout=timeout, cdp_http=CDP_HTTP)
 
 
 def get_work_tab() -> Dict[str, Any]:
-    pages = list_page_tabs()
-    work_pages = [t for t in pages if not is_chat_url(t.get("url", ""))]
-    if work_pages:
-        for t in work_pages:
-            if (t.get("url") or "") == WORK_PARK_URL:
-                return t
-        for t in work_pages:
-            if "douyin.com" in (t.get("url") or ""):
-                return t
-        return work_pages[0]
-    res = browser_cdp_call("Target.createTarget", {"url": WORK_PARK_URL})
-    target_id = res.get("targetId")
-    if not target_id:
-        raise RuntimeError("Failed to create work tab via Target.createTarget")
-    deadline = time.time() + 4.0
-    while time.time() < deadline:
-        for t in list_page_tabs():
-            if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):
-                return t
-        time.sleep(0.1)
-    raise RuntimeError(f"Created work tab {target_id} did not appear in /json/list")
+    return cdpmod.get_work_tab()
 
 
 def park_work_and_refocus_chat(cdp: CDPClient, work_target_id: str) -> Dict[str, Any]:
-    info: Dict[str, Any] = {"parked": False, "closed_extra_tabs": 0, "chat_refocused": False}
-    try:
-        cdp.eval_js(
-            "document.querySelectorAll('video,audio').forEach(m => { try { m.pause(); m.muted = true; } catch(e){} }); true;",
-            timeout=5.0,
-        )
-    except Exception:
-        pass
-    try:
-        cdp.call("Page.navigate", {"url": WORK_PARK_URL}, timeout=8.0)
-        time.sleep(0.30)
-        info["parked"] = True
-        cdpmod.db_set_state("parked", "1")
-    except Exception:
-        pass
-    try:
-        for t in list_page_tabs():
-            tid = t.get("id", "")
-            if tid and tid != work_target_id and not is_chat_url(t.get("url", "")):
-                try:
-                    browser_cdp_call("Target.closeTarget", {"targetId": tid})
-                    info["closed_extra_tabs"] += 1
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    try:
-        chat_pages = [t for t in list_page_tabs() if is_chat_url(t.get("url", ""))]
-        if chat_pages:
-            ctab = chat_pages[0]
-            browser_cdp_call("Target.activateTarget", {"targetId": ctab["id"]})
-            cws = CDPClient(ctab["webSocketDebuggerUrl"], timeout=5.0, role="chat", target_id=ctab["id"])
-            try:
-                cws.bring_to_front()
-                info["chat_refocused"] = True
-            finally:
-                cws.close()
-    except Exception:
-        pass
-    return info
+    return cdpmod.park_work_and_refocus_chat(cdp, work_target_id, db_path=STATE_DB)
 
 
 # ---------------------------------------------------------------------------
@@ -748,28 +446,7 @@ class NetworkCapture:
 def log_safety_event(action: str, detail: str) -> None:
     if not STATE_DB.exists():
         return
-    try:
-        con = sqlite3.connect(str(STATE_DB), timeout=5)
-        try:
-            con.execute(
-                "INSERT INTO events(level, action, detail) VALUES(?,?,?)",
-                ("WARN", action, detail[:500]),
-            )
-            con.execute(
-                "INSERT INTO patrol_state(key, value, updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-                ("fsm_state", "PAUSED_FOR_HUMAN"),
-            )
-            con.execute(
-                "INSERT INTO patrol_state(key, value, updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-                ("last_error", action),
-            )
-            con.commit()
-        finally:
-            con.close()
-    except Exception:
-        pass
+    cdpmod.log_safety_pause(action, detail, db_path=STATE_DB)
 
 
 def _eval_js_retry(

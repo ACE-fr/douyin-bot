@@ -531,7 +531,8 @@ def _click_and_wait_conversation_open(cdp: Any, pt: Dict[str, Any], chat_name: s
         if st.get("has_list") and (st.get("title") == chat_name or st.get("msg_count", 0) > 0):
             time.sleep(0.25)
             return {"ok": True, "already_open": False, "title": st.get("title")}
-    return {"ok": False, "error": f"chat_open_timeout:{chat_name}"}
+    diag = cdpmod.capture_failure_diag(cdp, "chat_open_timeout", hint={"chat": chat_name})
+    return {"ok": False, "error": f"chat_open_timeout:{chat_name}", **diag}
 
 
 def _probe_left_conversation_scroller(cdp: Any) -> Optional[Dict[str, Any]]:
@@ -833,10 +834,16 @@ def ensure_conversation_open(
         searched["scrolled_steps"] = scrolled_steps
         return searched
 
+    diag = cdpmod.capture_failure_diag(
+        cdp,
+        "chat_not_visible",
+        hint={"chat": chat_name, "scrolled_steps": scrolled_steps},
+    )
     return {
         "ok": False,
         "error": f"chat_not_visible:{chat_name}",
         "scrolled_steps": scrolled_steps,
+        **diag,
     }
 
 
@@ -877,7 +884,8 @@ def scroll_chat_history_up(
     req_steps = clamp_scroll_up_steps(steps, max_steps=MAX_SCROLL_UP_STEPS)
     initial = _probe_message_list_metrics(cdp)
     if not initial or not initial.get("ok"):
-        return {"ok": False, "error": "message_list_not_found", "scroll_up_steps": 0, "loaded_more": False}
+        diag = cdpmod.capture_failure_diag(cdp, "chat_message_list_not_found", hint={"chat": chat_name})
+        return {"ok": False, "error": "message_list_not_found", "scroll_up_steps": 0, "loaded_more": False, **diag}
 
     boxes_before = int(initial.get("boxes") or 0)
     cur_metrics = initial
@@ -1426,7 +1434,8 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
         cdp, f"[...document.querySelectorAll('.messageMessageListlist .messageMessageBoxmessageBox')][{box_idx}]"
     )
     if not nonce:
-        return {"ok": False, "error": "quote_box_disappeared"}
+        diag = cdpmod.capture_failure_diag(cdp, "quote_box_disappeared", hint={"chat": chat_name})
+        return {"ok": False, "error": "quote_box_disappeared", **diag}
 
     try:
         # Scroll bubble into safe middle of message list and measure .MessageBoxContentactiveClickArea
@@ -1452,7 +1461,8 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
             return {{x: +(cx.toFixed(1)), y: +(cy.toFixed(1)), rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]}};
         }})()""")
         if not area_pt:
-            return {"ok": False, "error": "quote_area_not_visible"}
+            diag = cdpmod.capture_failure_diag(cdp, "quote_area_not_visible", hint={"chat": chat_name})
+            return {"ok": False, "error": "quote_area_not_visible", **diag}
 
         # Right-click the message bubble to open .MessageOperatePopWindowwrapper
         cdp.bring_to_front()
@@ -1480,8 +1490,9 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
                 break
 
         if not reply_btn:
+            diag = cdpmod.capture_failure_diag(cdp, "quote_reply_menu_not_found", hint={"chat": chat_name})
             dismiss_context_menu(cdp)
-            return {"ok": False, "error": "quote_reply_menu_not_found"}
+            return {"ok": False, "error": "quote_reply_menu_not_found", **diag}
 
         # Click "回复"
         cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": reply_btn["x"], "y": reply_btn["y"]})
@@ -1500,8 +1511,9 @@ def quote_message_in_open_chat(cdp: Any, chat_name: str, quote_query: str) -> Di
                 break
 
         if not bar.get("active"):
+            diag = cdpmod.capture_failure_diag(cdp, "quote_preview_bar_not_mounted", hint={"chat": chat_name})
             dismiss_context_menu(cdp)
-            return {"ok": False, "error": "quote_preview_bar_not_mounted"}
+            return {"ok": False, "error": "quote_preview_bar_not_mounted", **diag}
 
         return {
             "ok": True,
@@ -1551,7 +1563,8 @@ def insert_group_mentions(cdp: Any, mentions: List[str]) -> Dict[str, Any]:
             return true;
         })()""")
         if not focused:
-            return {"ok": False, "error": "composer_not_found_for_mention", "inserted": inserted}
+            diag = cdpmod.capture_failure_diag(cdp, "composer_not_found_for_mention", hint={"query": query})
+            return {"ok": False, "error": "composer_not_found_for_mention", "inserted": inserted, **diag}
 
         time.sleep(0.08)
         cdp.call("Input.insertText", {"text": "@"})
@@ -1624,7 +1637,8 @@ def insert_group_mentions(cdp: Any, mentions: List[str]) -> Dict[str, Any]:
             return {{x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)}};
         }})()""")
         if not pt:
-            return {"ok": False, "error": f"mention_item_not_clickable:{picked['name']}", "inserted": inserted}
+            diag = cdpmod.capture_failure_diag(cdp, "mention_item_not_clickable", hint={"query": query})
+            return {"ok": False, "error": f"mention_item_not_clickable:{picked['name']}", "inserted": inserted, **diag}
 
         time.sleep(0.08)
         cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["x"], "y": pt["y"]})
@@ -1951,7 +1965,8 @@ def open_message_context_menu(cdp: Any, box_idx: int) -> Dict[str, Any]:
         cdp, f"[...document.querySelectorAll('.messageMessageListlist .messageMessageBoxmessageBox')][{int(box_idx)}]"
     )
     if not nonce:
-        return {"ok": False, "error": "target_message_box_disappeared", "nonce": None}
+        diag = cdpmod.capture_failure_diag(cdp, "target_message_box_disappeared", hint={"box_idx": int(box_idx)})
+        return {"ok": False, "error": "target_message_box_disappeared", "nonce": None, **diag}
 
     scrolled = cdp.eval_js(f"""(() => {{
         const box = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{nonce}"]');
@@ -1976,8 +1991,9 @@ def open_message_context_menu(cdp: Any, box_idx: int) -> Dict[str, Any]:
         return {{x: +(cx.toFixed(1)), y: +(cy.toFixed(1))}};
     }})()""")
     if not area_pt:
+        diag = cdpmod.capture_failure_diag(cdp, "target_message_area_not_visible", hint={"box_idx": int(box_idx)})
         cdpmod.clear_element_tag(cdp, nonce)
-        return {"ok": False, "error": "target_message_area_not_visible", "nonce": None}
+        return {"ok": False, "error": "target_message_area_not_visible", "nonce": None, **diag}
 
     cdp.bring_to_front()
     time.sleep(0.06)
@@ -1996,9 +2012,10 @@ def open_message_context_menu(cdp: Any, box_idx: int) -> Dict[str, Any]:
             break
 
     if not menu:
+        diag = cdpmod.capture_failure_diag(cdp, "message_context_menu_not_found", hint={"box_idx": int(box_idx)})
         dismiss_context_menu(cdp)
         cdpmod.clear_element_tag(cdp, nonce)
-        return {"ok": False, "error": "message_context_menu_not_found", "nonce": None}
+        return {"ok": False, "error": "message_context_menu_not_found", "nonce": None, **diag}
 
     return {
         "ok": True,
@@ -2095,7 +2112,11 @@ def react_to_message_in_open_chat(
 
     menu = open_message_context_menu(cdp, int(target["box_idx"]))
     if not menu.get("ok"):
-        return {"ok": False, "error": menu.get("error") or "context_menu_failed", "target": target}
+        out = {"ok": False, "error": menu.get("error") or "context_menu_failed", "target": target}
+        for k in ("diag_screenshot", "diag_bytes", "diag_hint"):
+            if k in menu:
+                out[k] = menu[k]
+        return out
 
     nonce = menu.get("nonce")
     try:
@@ -2243,7 +2264,11 @@ def recall_message_in_open_chat(
 
     menu = open_message_context_menu(cdp, int(target["box_idx"]))
     if not menu.get("ok"):
-        return {"ok": False, "error": menu.get("error") or "context_menu_failed", "target_msg_id": target.get("msg_id") or ""}
+        out = {"ok": False, "error": menu.get("error") or "context_menu_failed", "target_msg_id": target.get("msg_id") or ""}
+        for k in ("diag_screenshot", "diag_bytes", "diag_hint"):
+            if k in menu:
+                out[k] = menu[k]
+        return out
 
     nonce = menu.get("nonce")
     try:

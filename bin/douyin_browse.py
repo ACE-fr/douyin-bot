@@ -3534,6 +3534,29 @@ def run_follow(
             "task_id": task_id,
         }, cdpmod.EXIT_CAPTCHA_OR_AUTH
 
+    if real_send:
+        early_guard = cdpmod.evaluate_write_safety_guards(
+            action_type,
+            cdp=None,
+            check_account=False,
+            db_path=db_path,
+            send_env_file=send_env_file,
+        )
+        if not early_guard["ok"]:
+            return {
+                "ok": False,
+                "action": action_type,
+                "dry_run": False,
+                "clicked": False,
+                "sent": False,
+                "error": early_guard["error"],
+                "blocked_by": early_guard["blocked_by"],
+                "safety_guards": early_guard,
+                "sec_uid": sec_uid,
+                "task_id": task_id,
+                "ms": round((time.time() - t0) * 1000, 1),
+            }, cdpmod.EXIT_BLOCKED_GATE
+
     # 2. Early ledger pre-check
     ledger_precheck: Optional[Dict[str, Any]] = None
     audit_retry = bool(getattr(args, "audit_retry", False))
@@ -3696,6 +3719,27 @@ def run_follow(
             }, cdpmod.EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
+        # Phase 2 write safety guards BEFORE any DOM clicks (account lock + cooldown + emergency fuse)
+        if real_send:
+            write_guard = cdpmod.evaluate_write_safety_guards(
+                action_type,
+                cdp=cdp,
+                db_path=db_path,
+                send_env_file=send_env_file,
+            )
+            if not write_guard["ok"]:
+                _set_result({
+                    "ok": False,
+                    "dry_run": False,
+                    "clicked": False,
+                    "sent": False,
+                    "error": write_guard["error"],
+                    "blocked_by": write_guard["blocked_by"],
+                    "safety_guards": write_guard,
+                    "url": cur_url,
+                }, cdpmod.EXIT_BLOCKED_GATE)
+                return result_payload, result_code
+
         # 4. State-first check BEFORE clicking (never blindly toggle!)
         raw_user = extract_raw_profile_user(net.get("profile_other"), expected_sec_uid=sec_uid)
         dom_btn = _locate_follow_button_dom(cdp)
@@ -3722,6 +3766,11 @@ def run_follow(
                 }, cdpmod.EXIT_BLOCKED_GATE)
                 return result_payload, result_code
 
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_state_unclear",
+                hint={"sec_uid": sec_uid},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -3733,6 +3782,7 @@ def run_follow(
                 "url": cur_url,
                 "state_before": state_before,
                 "ledger_precheck": ledger_precheck,
+                **diag,
             }, cdpmod.EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3778,6 +3828,11 @@ def run_follow(
         # 5. Strict occlusion check on follow button
         loc = _prepare_follow_button_with_occlusion(cdp, allow_scroll=True)
         if not loc.get("found"):
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_button_not_found",
+                hint={"sec_uid": sec_uid},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -3787,6 +3842,7 @@ def run_follow(
                 "url": cur_url,
                 "state_before": state_before,
                 "button_locate": loc,
+                **diag,
             }, cdpmod.EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3810,6 +3866,11 @@ def run_follow(
                     "safety": occ_safety,
                 }, cdpmod.EXIT_CAPTCHA_OR_AUTH)
                 return result_payload, result_code
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_button_occluded",
+                hint={"sec_uid": sec_uid, "hit_tag": occ.get("hit_tag", "")},
+            )
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
@@ -3819,6 +3880,7 @@ def run_follow(
                 "url": cur_url,
                 "state_before": state_before,
                 "button_locate": loc,
+                **diag,
             }, cdpmod.EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -3906,6 +3968,11 @@ def run_follow(
             }, cdpmod.EXIT_OK)
             return result_payload, result_code
         if recheck_sat is None:
+            diag = cdpmod.capture_failure_diag(
+                cdp,
+                f"{action_type}_state_unclear_before_click",
+                hint={"sec_uid": sec_uid},
+            )
             da.mark(task_id, sec_uid, action_type, da.STATUS_FAILED_DEFINITE, detail="state_unclear_before_click", db_path=db_path)
             _set_result({
                 "ok": False,
@@ -3916,6 +3983,7 @@ def run_follow(
                 "error": "state_unclear_before_click",
                 "state_before": recheck,
                 "claim": claim_res,
+                **diag,
             }, cdpmod.EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
@@ -4001,6 +4069,21 @@ def run_follow(
             detail=outcome["reason"],
             db_path=db_path,
         )
+        try:
+            cdpmod.record_write_fuse_event(action_type, target_key=sec_uid, db_path=db_path)
+        except Exception:
+            pass
+        cooldown_info: Optional[Dict[str, Any]] = None
+        if outcome.get("rate_limited"):
+            try:
+                cooldown_info = cdpmod.record_rate_limit_cooldown(
+                    f"{action_type}:{outcome.get('reason') or 'rate_limited'}",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        elif outcome.get("ok") and outcome.get("ledger_status") == da.STATUS_CONFIRMED:
+            cdpmod.reset_cooldown_streak_on_success(db_path=db_path)
         if outcome["pause_for_human"]:
             cdpmod.log_safety_pause(
                 f"{action_type}_submit_{outcome['reason']}",
@@ -4029,6 +4112,7 @@ def run_follow(
             "dom_flipped": outcome["dom_flipped"],
             "dual_verified": outcome["dual_verified"],
             "rate_limited": bool(outcome.get("rate_limited", False)),
+            **({"cooldown": cooldown_info} if cooldown_info else {}),
             "reason": outcome["reason"],
             "error_code": outcome.get("error_code"),
             "error_category": outcome.get("error_category"),
@@ -4098,13 +4182,19 @@ def _extract_step_error_summary(step: str, code: int, res: Dict[str, Any]) -> Di
     }
 
 
-def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+def run_engage(
+    args: argparse.Namespace,
+    db_path: Optional[Path] = None,
+    send_env_file: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], int]:
     """
     Execute like / favorite / comment on the SAME work in a single page load with natural pauses.
     Avoids 3-4x cold reloads of the same URL (faster + much more natural human flow).
     Surfaces error_code / error_category / human_message / retryable cleanly from sub-steps.
     """
     t0 = time.time()
+    eff_db = db_path if db_path is not None else STATE_DB
+    eff_env = send_env_file if send_env_file is not None else SEND_ENV_FILE
     do_like = bool(getattr(args, "like", False))
     do_fav = bool(getattr(args, "favorite", False))
     comment_text = (getattr(args, "comment", None) or "").strip()
@@ -4124,7 +4214,7 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         return {"ok": False, "error": str(e)}, cdpmod.EXIT_INVALID_ARG
 
     if do_comment:
-        ok_txt, err_txt = dc.validate_comment_text(comment_text)
+        ok_txt, err_txt = dc.validate_comment_text(comment_text, send_env_file=eff_env)
         if not ok_txt:
             return {"ok": False, "error": err_txt}, cdpmod.EXIT_INVALID_ARG
 
@@ -4135,6 +4225,33 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         steps_plan.append("favorite")
     if do_comment:
         steps_plan.append("comment")
+
+    # Phase 2 early check on real --send (never blocks dry-run!)
+    if want_send:
+        for planned_step in steps_plan:
+            early_guard = cdpmod.evaluate_write_safety_guards(
+                planned_step,
+                cdp=None,
+                check_account=False,
+                db_path=eff_db,
+                send_env_file=eff_env,
+            )
+            if not early_guard["ok"]:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "target": args.target,
+                    "task_id": task_id,
+                    "error": early_guard["error"],
+                    "blocked_by": early_guard["blocked_by"],
+                    "blocked_step": planned_step,
+                    "safety_guards": early_guard,
+                    "steps_executed": [],
+                    "aborted_reason": f"{planned_step}_{early_guard['error']}",
+                    "errors": [],
+                    "results": {},
+                    "ms": round((time.time() - t0) * 1000, 1),
+                }, cdpmod.EXIT_BLOCKED_GATE
 
     results: Dict[str, Any] = {}
     errors: List[Dict[str, Any]] = []
@@ -4166,7 +4283,10 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 lock_wait=60.0,
                 lock_timeout=180.0,
             )
-            res, code = dr.run_react(step, sub_args)
+            if db_path is not None or send_env_file is not None:
+                res, code = dr.run_react(step, sub_args, db_path=eff_db, send_env_file=eff_env)
+            else:
+                res, code = dr.run_react(step, sub_args)
         else:
             sub_args = argparse.Namespace(
                 target_pos=args.target,
@@ -4178,7 +4298,7 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 send=want_send,
                 dry_run=not want_send,
                 dedupe=getattr(args, "dedupe", "any"),
-                author=getattr(args, "author", cdpmod.get_default_self_author()),
+                author=getattr(args, "author", cdpmod.get_default_self_author(eff_env)),
                 audit_retry=bool(getattr(args, "audit_retry", False)),
                 max_attempts=int(getattr(args, "max_attempts", 2)),
                 screenshot=getattr(args, "screenshot", "none"),
@@ -4189,7 +4309,10 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 lock_wait=60.0,
                 lock_timeout=180.0,
             )
-            res, code = dc.run_comment(sub_args)
+            if db_path is not None or send_env_file is not None:
+                res, code = dc.run_comment(sub_args, db_path=eff_db, send_env_file=eff_env)
+            else:
+                res, code = dc.run_comment(sub_args)
 
         results[step] = {"exit_code": code, **res}
         if code != cdpmod.EXIT_OK or not res.get("ok"):
@@ -4198,6 +4321,24 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             if code == cdpmod.EXIT_CAPTCHA_OR_AUTH:
                 aborted_reason = f"{step}_captcha_or_auth"
                 worst_code = cdpmod.EXIT_CAPTCHA_OR_AUTH
+                if not no_park:
+                    try:
+                        wt = cdpmod.get_work_tab(create_if_missing=False)
+                        c = cdpmod.CDPClient(wt["webSocketDebuggerUrl"], role="work", target_id=wt.get("id", ""))
+                        try:
+                            cdpmod.park_work_and_refocus_chat(c, c.target_id)
+                        finally:
+                            c.close()
+                    except Exception:
+                        pass
+                break
+            if code == cdpmod.EXIT_BLOCKED_GATE and res.get("error") in (
+                "account_mismatch",
+                "rate_limit_cooldown_active",
+                "write_fuse_tripped",
+            ):
+                aborted_reason = f"{step}_{res['error']}"
+                worst_code = cdpmod.EXIT_BLOCKED_GATE
                 if not no_park:
                     try:
                         wt = cdpmod.get_work_tab(create_if_missing=False)
