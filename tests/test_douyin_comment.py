@@ -742,6 +742,346 @@ class TestLockAndNetworkCapture(unittest.TestCase):
         a3 = parser.parse_args(["7000000000000000004", "--target", "7000000000000000004", "--text", "你好"])
         with self.assertRaises(ValueError):
             dc._resolve_args_fields(a3)
+        # --reply-to option parses cleanly
+        a4 = parser.parse_args(["7000000000000000004", "感谢分享", "--reply-to", "7000000000000000201"])
+        self.assertEqual(a4.reply_to, "7000000000000000201")
+        # /article/ URL supported cleanly
+        art_url, art_id, art_hint = dc.parse_target("https://www.douyin.com/article/7000000000000000009", "auto")
+        self.assertEqual(art_url, "https://www.douyin.com/article/7000000000000000009")
+        self.assertEqual(art_id, "7000000000000000009")
+        self.assertEqual(art_hint, "video")
+
+
+class TestErrorTranslationPrecheckAndSubReply(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.db_path = self.tmp / "state.db"
+        _init_temp_state_db(self.db_path)
+        self.env_file = self.tmp / "send.env"
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_fake_cdp(self, url: str = "https://www.douyin.com/video/7000000000000000003"):
+        fake = mock.MagicMock()
+        fake.target_id = "WORK_TID_2"
+        fake.events = []
+        fake.eval_js.side_effect = lambda expr, **kw: url if "location.href" in expr else True
+        fake.capture_jpeg.return_value = {"path": str(self.tmp / "dry.jpg"), "bytes": 4321}
+        return fake
+
+    def test_error_3002123_translation_and_toast_fallback(self):
+        # 1. Code 3002123 -> permission_denied, non-retryable, FAILED_DEFINITE, exit 4
+        p_3002123 = dc.parse_publish_payload({"status_code": 3002123, "status_msg": ""}, 200)
+        out = dc.classify_publish_outcome(p_3002123, dom_matched=False, toast_text="仅互关朋友可评论")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(out["exit_code"], dc.EXIT_FAILED_DEFINITE)
+        self.assertEqual(out["error_code"], 3002123)
+        self.assertEqual(out["error_category"], "permission_denied")
+        self.assertEqual(out["human_message"], "作者限制评论（仅好友/部分用户可评或该作品已限制评论）")
+        self.assertFalse(out["retryable"])
+        self.assertFalse(out["pause_for_human"])
+        self.assertEqual(out["toast_text"], "仅互关朋友可评论")
+        self.assertTrue(out["reason"].startswith("publish_rejected:code=3002123:"))
+
+        # 2. Unknown code + toast fallback -> surfaces human-readable category & toast_text
+        p_unk = dc.parse_publish_payload({"status_code": 987654, "status_msg": ""}, 200)
+        out_toast = dc.classify_publish_outcome(p_unk, dom_matched=False, toast_text="作者已关闭评论")
+        self.assertEqual(out_toast["error_code"], 987654)
+        self.assertEqual(out_toast["error_category"], "permission_denied")
+        self.assertIn("作者已关闭评论", out_toast["human_message"])
+        self.assertEqual(out_toast["toast_text"], "作者已关闭评论")
+        self.assertFalse(out_toast["retryable"])
+
+    def test_evaluate_comment_restriction_xhr_and_dom(self):
+        # Allowed work (status.allow_comment omitted, can_comment=True)
+        r_ok = dc.evaluate_comment_restriction(
+            {"allow_comment": None, "comment_permission_info": {"can_comment": True, "comment_permission_status": 0}, "aweme_control": {"can_comment": True}},
+            {"matched_text": "", "input_disabled": False},
+        )
+        self.assertFalse(r_ok["restricted"])
+
+        # status.allow_comment == False
+        r_allow = dc.evaluate_comment_restriction({"allow_comment": False}, {})
+        self.assertTrue(r_allow["restricted"])
+        self.assertEqual(r_allow["error_category"], "permission_denied")
+        self.assertFalse(r_allow["retryable"])
+        self.assertIn("关闭评论", r_allow["human_message"])
+
+        # comment_permission_info.can_comment == False
+        r_cpi = dc.evaluate_comment_restriction(
+            {"allow_comment": None, "comment_permission_info": {"can_comment": False, "comment_permission_status": 2}},
+            {},
+        )
+        self.assertTrue(r_cpi["restricted"])
+        self.assertEqual(r_cpi["error_category"], "permission_denied")
+
+        # aweme_control.can_comment == False
+        r_ctrl = dc.evaluate_comment_restriction({"aweme_control": {"can_comment": False}}, {})
+        self.assertTrue(r_ctrl["restricted"])
+        self.assertEqual(r_ctrl["error_category"], "permission_denied")
+
+        # DOM visible restriction phrase
+        for phrase in ("作者已关闭评论", "仅互关朋友可评论", "作者限制评论"):
+            r_dom = dc.evaluate_comment_restriction(None, {"matched_text": phrase, "input_disabled": False})
+            self.assertTrue(r_dom["restricted"])
+            self.assertEqual(r_dom["error_category"], "permission_denied")
+            self.assertIn(phrase, r_dom["human_message"])
+
+        # DOM disabled input
+        r_dis = dc.evaluate_comment_restriction(None, {"matched_text": "", "input_disabled": True, "disabled_text": "暂不可评论"})
+        self.assertTrue(r_dis["restricted"])
+        self.assertEqual(r_dis["error_category"], "permission_denied")
+
+    def test_select_reply_target_comment_queries(self):
+        comments = [
+            {"cid": "7000000000000000201", "author": "测试用户甲", "text": "第一条评论内容"},
+            {"cid": "7000000000000000202", "author": "测试用户甲", "text": "第二条完全不同的评论"},
+            {"cid": "7000000000000000203", "author": "路人乙", "text": "时间:12点开播太棒了"},
+        ]
+        # 1. Exact cid (15..22 digits)
+        self.assertEqual(dc.select_reply_target_comment(comments, "7000000000000000202")["cid"], "7000000000000000202")
+        self.assertIsNone(dc.select_reply_target_comment(comments, "7000000000000000999"))
+        # 2. "author:snippet" and fullwidth "author：snippet"
+        self.assertEqual(dc.select_reply_target_comment(comments, "测试用户甲:第二条")["cid"], "7000000000000000202")
+        self.assertEqual(dc.select_reply_target_comment(comments, "测试用户甲：第一条")["cid"], "7000000000000000201")
+        # 3. Author substring
+        self.assertEqual(dc.select_reply_target_comment(comments, "路人乙")["cid"], "7000000000000000203")
+        # 4. Text snippet (including colon fallback)
+        self.assertEqual(dc.select_reply_target_comment(comments, "时间:12点开播")["cid"], "7000000000000000203")
+        self.assertEqual(dc.select_reply_target_comment(comments, "完全不同的评论")["cid"], "7000000000000000202")
+        self.assertIsNone(dc.select_reply_target_comment(comments, "不存在的内容"))
+
+    def test_sub_reply_ledger_scoping_does_not_collide_with_top_level(self):
+        aweme_id = "7000000000000000003"
+        cid1 = "7000000000000000201"
+        cid2 = "7000000000000000202"
+        self.assertEqual(dc.resolve_comment_ledger_key(aweme_id), (aweme_id, "comment"))
+        self.assertEqual(
+            dc.resolve_comment_ledger_key(aweme_id, reply_to=cid1),
+            (f"{aweme_id}:{cid1}", "comment_reply"),
+        )
+        self.assertEqual(
+            dc.resolve_comment_ledger_key(aweme_id, reply_to="路人乙:你好", target_cid=cid2),
+            (f"{aweme_id}:{cid2}", "comment_reply"),
+        )
+
+        # Confirming top-level comment must NOT block sub-reply on same task_id + aweme_id
+        da.mark("t-scope", aweme_id, "comment", da.STATUS_CONFIRMED, cid="7000000000000000300", db_path=self.db_path)
+        tk, at = dc.resolve_comment_ledger_key(aweme_id, reply_to=cid1)
+        self.assertIsNone(da.get_action("t-scope", tk, at, db_path=self.db_path))
+        claim_res = da.claim("t-scope", tk, at, db_path=self.db_path)
+        self.assertTrue(claim_res["can_send"])
+
+    def test_run_comment_restriction_precheck_aborts_before_focus_and_marks_failed_on_send(self):
+        aweme_id = "7000000000000000003"
+        fake_cdp = self._make_fake_cdp()
+        restricted_info = {
+            "restricted": True,
+            "reason": "aweme_detail_allow_comment_false",
+            "source": "aweme_detail",
+            "error_code": None,
+            "error_category": "permission_denied",
+            "human_message": "作者已关闭评论（该作品不允许评论）",
+            "retryable": False,
+            "detail": "allow_comment=False",
+        }
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_2", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value=restricted_info), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", side_effect=AssertionError("Must abort before locating/focusing input!")), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+             mock.patch.object(dc.time, "sleep", return_value=None):
+            res, code = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="测试评论", send=True, task_id="t-restr"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code, dc.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["error_category"], "permission_denied")
+        self.assertIn("关闭评论", res["human_message"])
+        self.assertFalse(res["retryable"])
+        row = da.get_action("t-restr", aweme_id, "comment", db_path=self.db_path)
+        self.assertEqual(row["status"], da.STATUS_FAILED_DEFINITE)
+
+    def test_run_comment_backend_3002123_captures_toast_and_translates(self):
+        aweme_id = "7000000000000000003"
+        fake_cdp = self._make_fake_cdp()
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        snap_empty = {"xhr_total": 1, "dom_item_count": 1, "header_count": 1, "audit_reliable": True, "comments": [], "dom_items": []}
+
+        def _fake_collect_3002123(net_self, cdp_obj, include_unfinished_publish=False):
+            if cdp_obj.dispatch_key.called and not net_self.publish_responses:
+                net_self.publish_responses.append(
+                    dc.parse_publish_payload({"status_code": 3002123, "status_msg": ""}, 200)
+                )
+
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_2", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_empty), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 120.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "限制评论测试"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "限制评论测试"},
+             ]), \
+             mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect_3002123), \
+             mock.patch.object(dc.cdpmod, "capture_visible_toast", return_value="仅互关朋友可评论"), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="限制评论测试", send=True, task_id="t-3002123"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code, dc.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(res["error_code"], 3002123)
+        self.assertEqual(res["error_category"], "permission_denied")
+        self.assertEqual(res["human_message"], "作者限制评论（仅好友/部分用户可评或该作品已限制评论）")
+        self.assertFalse(res["retryable"])
+        self.assertEqual(res["toast_text"], "仅互关朋友可评论")
+        self.assertTrue(res["reason"].startswith("publish_rejected:code=3002123:"))
+
+    def test_sub_reply_dry_run_and_send_scoped_dedupe_and_ledger(self):
+        aweme_id = "7000000000000000003"
+        target_cid = "7000000000000000202"
+        # Top-level already contains an unrelated comment by self ("示例账号"), which MUST NOT block replying to 路人甲!
+        snap_with_self_top = {
+            "xhr_total": 2, "dom_item_count": 2, "header_count": 2, "audit_reliable": True,
+            "comments": [
+                {"cid": "7000000000000000201", "author": "示例账号", "text": "我的无关顶层评论", "source": "xhr"},
+                {"cid": target_cid, "author": "路人甲", "text": "请问怎么做的", "source": "xhr"},
+            ],
+            "dom_items": [],
+        }
+        find_hit = {
+            "found": True,
+            "target_comment": {"cid": target_cid, "author": "路人甲", "text": "请问怎么做的", "dom_idx": 1, "source": "dom_fiber"},
+            "item_nonce": "titem1234567",
+            "scroll_steps": 0,
+            "checked_count": 2,
+        }
+        btn_loc = {
+            "found": True, "btn_nonce": "tbtn12345678", "scrolled": False,
+            "click_point": {"x": 320.0, "y": 420.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        composer_sig = {
+            "ready": True, "idx": 2, "mode": "inline", "placeholder": "回复@路人甲...",
+            "reply_mode_ok": True, "focus_class": True, "draft_mounted": True, "active_focused": True,
+            "target_nonce": "tin123456789", "click_point": {"x": 360.0, "y": 460.0}, "ready_ms": 150.0,
+        }
+
+        # Case 1: Dry-run with --reply-to -> does NOT trigger false dedupe, cleans up & closes reply box, zero Enter, zero ledger write
+        fake_cdp = self._make_fake_cdp()
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_2", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_with_self_top), \
+             mock.patch.object(dc, "scroll_and_find_comment_item", return_value=find_hit), \
+             mock.patch.object(dc, "read_thread_replies_for_item", return_value={"replies": [], "dom_items": [], "xhr_count": 0, "collapsed_expand_btn": False, "audit_reliable": True}), \
+             mock.patch.object(dc, "locate_and_prepare_reply_button", return_value=btn_loc), \
+             mock.patch.object(dc, "click_reply_and_wait_composer", return_value=composer_sig), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "楼中楼演练回复"},
+             ]), \
+             mock.patch.object(dc, "close_reply_composer_cleanly", return_value={"cleared": True, "closed": True}) as m_close, \
+             mock.patch.object(dc.cdpmod, "clear_element_tag", return_value=None), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_dry, code_dry = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="楼中楼演练回复", reply_to=target_cid, author="示例账号", dedupe="any", task_id="t-sub", screenshot="none"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code_dry, dc.EXIT_OK)
+        self.assertTrue(res_dry["ok"] and res_dry["dry_run"])
+        self.assertFalse(res_dry["sent"])
+        self.assertEqual(res_dry["ledger_action_type"], "comment_reply")
+        self.assertEqual(res_dry["ledger_target"], f"{aweme_id}:{target_cid}")
+        self.assertTrue(res_dry["draft_verify"]["cleared"])
+        self.assertTrue(res_dry["draft_verify"]["reply_closed"])
+        m_close.assert_called_once()
+        fake_cdp.dispatch_key.assert_not_called()
+        self.assertIsNone(da.get_action("t-sub", f"{aweme_id}:{target_cid}", "comment_reply", db_path=self.db_path))
+
+        # Case 2: Real --send with --reply-to -> verifies reply_id + cid + nested DOM + scoped ledger key
+        def _fake_collect_reply_ok(net_self, cdp_obj, include_unfinished_publish=False):
+            if cdp_obj.dispatch_key.called and not net_self.publish_responses:
+                net_self.publish_responses.append(
+                    dc.parse_publish_payload(
+                        {"status_code": 0, "comment": {"cid": "7000000000000000401", "aweme_id": aweme_id, "reply_id": target_cid}},
+                        200,
+                    )
+                )
+
+        fake_cdp2 = self._make_fake_cdp()
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_2", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp2), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_with_self_top), \
+             mock.patch.object(dc, "scroll_and_find_comment_item", return_value=find_hit), \
+             mock.patch.object(dc, "read_thread_replies_for_item", return_value={"replies": [], "dom_items": [], "xhr_count": 0, "collapsed_expand_btn": False, "audit_reliable": True}), \
+             mock.patch.object(dc, "locate_and_prepare_reply_button", return_value=btn_loc), \
+             mock.patch.object(dc, "click_reply_and_wait_composer", return_value=composer_sig), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "楼中楼真发回复"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "楼中楼真发回复"},
+             ]), \
+             mock.patch.object(dc, "count_matching_all_dom_comments", side_effect=[0, 1, 1]), \
+             mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect_reply_ok), \
+             mock.patch.object(dc.cdpmod, "clear_element_tag", return_value=None), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_send, code_send = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="楼中楼真发回复", reply_to=target_cid, author="示例账号", dedupe="any", send=True, task_id="t-sub"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code_send, dc.EXIT_OK)
+        self.assertTrue(res_send["ok"] and res_send["dual_verified"])
+        self.assertEqual(res_send["cid"], "7000000000000000401")
+        self.assertEqual(res_send["reply_id"], target_cid)
+        row_sub = da.get_action("t-sub", f"{aweme_id}:{target_cid}", "comment_reply", db_path=self.db_path)
+        self.assertEqual(row_sub["status"], da.STATUS_CONFIRMED)
+        self.assertEqual(row_sub["cid"], "7000000000000000401")
+        # Top-level comment slot remains independent
+        self.assertIsNone(da.get_action("t-sub", aweme_id, "comment", db_path=self.db_path))
 
 
 if __name__ == "__main__":

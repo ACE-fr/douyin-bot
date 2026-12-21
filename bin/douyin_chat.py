@@ -3,30 +3,99 @@
 douyin_chat.py — 抖音网页版 /chat 私聊与群聊增强模块
 
 提供：
-  1. read-chat "<会话名>" [--limit 15]：只读提取指定私聊/群聊的最近消息、发送者、引用原文、
-     精确 msg_id（React Fiber serverId）以及分享卡片里的作品 URL / aweme_id。
-  2. 单条消息引用回复（--quote <msg_id|文本片段|last|last_other>）：私聊与群聊通用，
+  1. read-chat "<会话名>" [--limit 15] [--scroll-up N]：只读提取指定私聊/群聊的最近消息、
+     发送者、引用原文、精确 msg_id（React Fiber serverId）、分享卡片作品 URL / aweme_id，
+     并支持向上惯性滚动加载更多历史消息。
+  2. 可滚动会话查找（ensure_conversation_open）：先查左侧可见会话列表，未命中则平滑滚动
+     左侧会话容器（并支持按 /chat 搜索框辅助定位）查找并打开会话。
+  3. 单条消息引用回复（--quote <msg_id|文本片段|last|last_other|last_me>）：私聊与群聊通用，
      精准定位气泡 → 右键弹操作菜单 → 点“回复” → 校验 .MsgInputReferenceref_box 引用栏挂载。
-  3. 群聊艾特人（--mention "昵称"，可重复多次）：向 .messageEditorinputArea 输入 @ →
+  4. 群聊艾特人（--mention "昵称"，可重复多次）：向 .messageEditorinputArea 输入 @ →
      等待 .MsgInputMentionmentionContainer 弹出 → 语义匹配并点击 .MentionMentionItemcontainer →
      校验真实 mention chip 插入（不会变成纯文本假艾特或重复艾特）。
-  4. dry-run 后自动清理引用栏（点删除引用回复图标）与输入框草稿，绝不留脏状态。
+  5. 发送本地图片（--image <path>）：严格校验本地文件存在/可读/安全后缀/大小上限，
+     dry-run 绝不触发 setFileInputFiles 自动发图；全三道闸放行后经 CDP DOM.setFileInputFiles 发送并验真。
+  6. 消息互动（chat-react 表情回应 / chat-recall 仅撤回自己消息）：默认 dry-run，--send 执行并验真。
+  7. 从个人主页发起私信（initiate_dm_from_profile）：严守双 Tab 隔离（绝不让 work Tab 跳转到 /chat）。
+  8. dry-run 后自动清理引用栏（点删除引用回复图标）与输入框草稿，绝不留脏状态。
 """
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
     sys.path.insert(0, str(_BIN_DIR))
 
 import douyin_cdp as cdpmod  # noqa: E402
+
+SAFE_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_SCROLL_UP_STEPS = 10
+
+# Configurable DOM selectors (live-verified on Douyin Web /chat)
+CHAT_MSG_LIST_SELECTOR = ".messageMessageListlist"
+CHAT_MSG_BOX_SELECTOR = ".messageMessageBoxmessageBox"
+CHAT_ACTIVE_CLICK_SELECTOR = ".MessageBoxContentactiveClickArea"
+CHAT_OPERATE_POP_SELECTOR = ".MessageOperatePopWindowwrapper"
+CHAT_OPERATE_BTN_SELECTOR = ".MessageOperatePopWindowwrapper .MessageOperatePopBodybuttonItem"
+CHAT_EMOJI_CELL_SELECTOR = ".MessageOperatePopWindowwrapper .PopBodyEmojiQuickReplyemojiCell"
+CHAT_EMOJI_IMG_SELECTOR = ".MessageOperatePopWindowwrapper img.PopBodyEmojiQuickReplyemojiImg"
+CHAT_EMOJI_TOGGLE_SELECTOR = ".MessageOperatePopWindowwrapper .PopBodyEmojiQuickReplytoggleButton"
+CHAT_COMPOSER_SELECTOR = '.messageEditorinputArea[contenteditable="true"]'
+CHAT_IMAGE_INPUT_SELECTORS = [
+    '.MsgInputFileUploadim-saas-fileUploader input.semi-upload-hidden-input[type="file"]',
+    '.MsgInputFileUploadim-saas-fileUploader input[type="file"]',
+    '.messageEditorwrapper input[type="file"]',
+    '.messageEditorcontainer input[type="file"]',
+    '[class*="MsgInputFileUpload"] input[type="file"]',
+    'input[type="file"][accept*="image"]',
+    'input[type="file"]',
+]
+CHAT_LEFT_LIST_SELECTORS = [
+    '.conversationConversationListwrapper',
+    '[class*="conversationList"]',
+    '[class*="ConversationList"]',
+    '[class*="chatList"]',
+    '[class*="ChatList"]',
+    '[class*="sessionList"]',
+]
+CHAT_CONVERSATION_ITEM_SELECTOR = '.conversationConversationItemwrapper[data-e2e="conversation-item"]'
+CHAT_SEARCH_INPUT_SELECTORS = [
+    '.searchSearchInputim-saas-input input.semi-input[placeholder="搜索"]',
+    '.searchSearchInputim-saas-input input',
+    'input.semi-input[placeholder="搜索"]',
+    'input[placeholder*="搜索"]',
+]
+
+# Emoji reaction alias groups (Douyin Web titles, Chinese labels, English aliases, Unicode emoji)
+EMOJI_ALIAS_GROUPS: List[Tuple[str, ...]] = [
+    ("微笑", "笑", "smile", "happy", "🙂", "😊"),
+    ("色", "花痴", "心动", "heart_eyes", "😍"),
+    ("发呆", "呆", "daze", "stunned", "😳"),
+    ("酷拽", "酷", "墨镜", "cool", "😎"),
+    ("抠鼻", "挖鼻", "pick_nose", "😏"),
+    ("赞", "点赞", "强", "大拇指", "like", "thumbsup", "thumbs_up", "+1", "👍"),
+    ("爱心", "比心", "心", "红心", "喜欢", "heart", "love", "❤", "❤️", "♥"),
+    ("笑哭", "捂脸", "哈哈", "大笑", "laugh", "joy", "lol", "😂", "🤣"),
+    ("玫瑰", "花", "rose", "🌹"),
+    ("流泪", "大哭", "哭", "cry", "sob", "😢", "😭"),
+    ("震惊", "惊讶", "吃瓜", "wow", "surprised", "😮", "😲"),
+    ("鼓掌", "拍手", "clap", "👏"),
+    ("ok", "好的", "👌"),
+    ("火", "火了", "fire", "🔥"),
+    ("加油", "抱拳", "加油鸭", "fight", "💪"),
+    ("飞吻", "亲亲", "kiss", "😘"),
+    ("666", "牛", "awesome", "🤙"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -120,21 +189,28 @@ def select_quote_message_candidate(
     query: str,
 ) -> Optional[Dict[str, Any]]:
     """
-    Select a target message for quote-reply from chronological messages (oldest -> newest).
+    Select a target message from chronological messages (oldest -> newest).
     Supports:
       - 'last': latest message in chat
-      - 'last_other': latest message NOT sent by self
+      - 'last_other' / 'latest_other': latest message NOT sent by self
+      - 'last_me' / 'latest_me': latest message sent by self (useful for chat-recall)
       - 15..22 digit msg_id (exact serverId match)
       - 'sender:text' or plain text substring (picks newest matching message)
     """
     q = (query or "").strip()
     if not q or not messages:
         return None
-    if q.lower() == "last":
+    ql_raw = q.lower()
+    if ql_raw == "last":
         return messages[-1]
-    if q.lower() in ("last_other", "latest_other"):
+    if ql_raw in ("last_other", "latest_other"):
         for m in reversed(messages):
             if not m.get("is_from_me"):
+                return m
+        return None
+    if ql_raw in ("last_me", "latest_me"):
+        for m in reversed(messages):
+            if m.get("is_from_me"):
                 return m
         return None
     if re.fullmatch(r"\d{15,22}", q):
@@ -170,36 +246,234 @@ def select_quote_message_candidate(
     return None
 
 
+def validate_local_image(
+    image_path: str,
+    max_bytes: int = MAX_IMAGE_BYTES,
+) -> Dict[str, Any]:
+    """
+    Validate a local image file path for chat image sending.
+    Enforces: non-empty path, exists, regular file, readable, safe image extension,
+    non-empty content, and size <= max_bytes (default 20MB).
+    """
+    raw = (image_path or "").strip()
+    if not raw:
+        return {"ok": False, "error": "empty_image_path"}
+    try:
+        p = Path(raw).expanduser().resolve()
+    except Exception as e:
+        return {"ok": False, "error": f"invalid_image_path:{e}"}
+
+    if not p.exists():
+        return {"ok": False, "error": f"image_not_found:{raw}"}
+    if not p.is_file():
+        return {"ok": False, "error": f"image_not_a_file:{raw}"}
+
+    ext = p.suffix.lower()
+    if ext not in SAFE_IMAGE_EXTS:
+        return {
+            "ok": False,
+            "error": f"unsupported_image_extension:{ext or '(none)'}",
+            "allowed_extensions": sorted(SAFE_IMAGE_EXTS),
+        }
+
+    if not os.access(str(p), os.R_OK):
+        return {"ok": False, "error": f"image_not_readable:{raw}"}
+
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return {"ok": False, "error": f"image_stat_failed:{e}"}
+
+    if size <= 0:
+        return {"ok": False, "error": "image_file_empty", "size_bytes": 0}
+    if size > int(max_bytes):
+        return {
+            "ok": False,
+            "error": f"image_too_large:{size}>{int(max_bytes)}",
+            "size_bytes": size,
+            "max_bytes": int(max_bytes),
+        }
+
+    try:
+        with p.open("rb") as fh:
+            fh.read(16)
+    except OSError as e:
+        return {"ok": False, "error": f"image_read_failed:{e}"}
+
+    return {
+        "ok": True,
+        "path": str(p),
+        "name": p.name,
+        "ext": ext,
+        "size_bytes": size,
+    }
+
+
+def clamp_scroll_up_steps(steps: Any, max_steps: int = MAX_SCROLL_UP_STEPS) -> int:
+    """Clamp requested --scroll-up steps into [0, max_steps]."""
+    try:
+        val = int(steps or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(int(max_steps), val))
+
+
+def evaluate_scroll_up_progress(
+    boxes_before: int,
+    boxes_after: int,
+    top_before: float,
+    top_after: float,
+    scroll_height_after: float = 0.0,
+    client_height_after: float = 0.0,
+    is_column_reverse: bool = True,
+) -> Dict[str, Any]:
+    """
+    Pure helper evaluating one chat-history scroll-up step.
+    Handles Chromium flex-direction: column-reverse (scrollTop moves negatively toward -(scrollHeight - clientHeight))
+    as well as standard vertical containers (scrollTop moves toward 0).
+    """
+    b0 = max(0, int(boxes_before))
+    b1 = max(0, int(boxes_after))
+    loaded_more = b1 > b0
+    moved = abs(float(top_after) - float(top_before)) >= 2.0
+    max_span = max(0.0, float(scroll_height_after) - float(client_height_after))
+    if is_column_reverse:
+        # In Chromium column-reverse, newest is scrollTop=0; oldest edge is scrollTop <= -(max_span - 4)
+        at_top_edge = (max_span <= 4.0) or (float(top_after) <= -(max_span - 6.0))
+    else:
+        at_top_edge = (max_span <= 4.0) or (float(top_after) <= 6.0)
+    return {
+        "loaded_more": loaded_more,
+        "new_boxes": max(0, b1 - b0),
+        "moved": moved,
+        "at_top_edge": at_top_edge,
+    }
+
+
+def _strip_emoji_brackets(text: str) -> str:
+    s = (text or "").strip()
+    if s.startswith("[") and s.endswith("]") and len(s) > 2:
+        s = s[1:-1].strip()
+    return s.lower()
+
+
+def select_emoji_reaction_candidate(
+    items: List[Dict[str, Any]],
+    query: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Match an emoji reaction query (Chinese label, English alias, or Unicode emoji)
+    against candidate emoji items extracted from the message context menu.
+    """
+    q_raw = (query or "").strip()
+    if not q_raw or not items:
+        return None
+    q_norm = _strip_emoji_brackets(q_raw)
+
+    # Identify matching alias group(s)
+    alias_tokens = {q_norm, q_raw.lower()}
+    for grp in EMOJI_ALIAS_GROUPS:
+        grp_low = {g.lower() for g in grp}
+        if q_norm in grp_low or q_raw.lower() in grp_low:
+            alias_tokens.update(grp_low)
+
+    def _item_tokens(it: Dict[str, Any]) -> List[str]:
+        vals = []
+        for k in ("label", "name", "alt", "title", "emoji", "aria_label"):
+            v = str(it.get(k) or "").strip()
+            if v:
+                vals.append(v.lower())
+                vals.append(_strip_emoji_brackets(v))
+        return [v for v in vals if v]
+
+    # 1. Exact match on raw or bracket-stripped label
+    for it in items:
+        toks = _item_tokens(it)
+        if q_norm in toks or q_raw.lower() in toks:
+            return it
+    # 2. Alias group match
+    for it in items:
+        toks = set(_item_tokens(it))
+        if toks & alias_tokens:
+            return it
+    # 3. Substring match
+    for it in items:
+        toks = _item_tokens(it)
+        if any(q_norm in t or t in q_norm for t in toks if len(t) >= 1):
+            return it
+    return None
+
+
+def normalize_dm_profile_url(raw_target: str) -> str:
+    """
+    Normalize a sec_uid or Douyin profile URL for dm-user.
+    Hard-refuses /chat URLs and non-douyin URLs so work Tab stays strictly isolated.
+    """
+    s = (raw_target or "").strip()
+    if not s:
+        raise ValueError("empty_profile_target")
+    if s.lower() == "self":
+        raise ValueError("cannot_dm_self_profile")
+    if s.startswith(("http://", "https://")):
+        if cdpmod.is_chat_url(s):
+            raise ValueError("refused_chat_url_on_work_tab")
+        parsed = urllib.parse.urlparse(s)
+        host = (parsed.hostname or "").lower()
+        if host != "douyin.com" and not host.endswith(".douyin.com"):
+            raise ValueError(f"non_douyin_profile_url:{host}")
+        if not (parsed.path or "").startswith("/user/"):
+            raise ValueError(f"expected_douyin_user_url:{parsed.path}")
+        return s
+    if s.startswith("/user/"):
+        return f"https://www.douyin.com{s}"
+    if "/" in s or " " in s:
+        raise ValueError(f"invalid_sec_uid:{s}")
+    return f"https://www.douyin.com/user/{s}"
+
+
 # ---------------------------------------------------------------------------
 # Live /chat DOM Operations
 # ---------------------------------------------------------------------------
 
-def ensure_conversation_open(cdp: Any, chat_name: str) -> Dict[str, Any]:
-    """Ensure the specified conversation is open on the /chat tab."""
-    cur_title = str(cdp.eval_js("document.title || ''") or "").strip()
-    has_list = bool(cdp.eval_js("Boolean(document.querySelector('.messageMessageListlist'))"))
-    if cur_title == chat_name and has_list:
-        return {"ok": True, "already_open": True, "title": cur_title}
-
+def _find_visible_conversation_point(cdp: Any, chat_name: str) -> Optional[Dict[str, Any]]:
+    """
+    Locate a currently visible conversation entry matching chat_name in the /chat left sidebar.
+    Prioritizes .conversationConversationItemwrapper[data-e2e="conversation-item"], with a
+    fallback over left-sidebar search result items / leaf nodes.
+    """
     chat_json = json.dumps(chat_name)
-    pt = cdp.eval_js(f"""(() => {{
-        const vw = window.innerWidth, vh = window.innerHeight;
+    return cdp.eval_js(f"""(() => {{
+        const vh = window.innerHeight || 720;
+        const target = {chat_json};
+        // 1. Primary: real conversation list items
+        const convItems = [...document.querySelectorAll('.conversationConversationItemwrapper[data-e2e="conversation-item"]')];
+        for (const item of convItems) {{
+            const cs = getComputedStyle(item);
+            if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0) continue;
+            const r = item.getBoundingClientRect();
+            if (r.width <= 10 || r.height <= 10 || r.top < 40 || r.bottom > vh - 4) continue;
+            const lines = (item.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+            const exactChild = [...item.querySelectorAll("div,span,p")].some(c => (c.innerText || "").trim() === target);
+            if ((lines.length && lines[0] === target) || exactChild) {{
+                return {{x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)}};
+            }}
+        }}
+        // 2. Fallback: left sidebar & search result popover leaf nodes
         const els = [...document.querySelectorAll("div,span,p,li")].filter(e => {{
             const cs = getComputedStyle(e);
             if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0) return false;
             const t = (e.innerText || "").trim();
             const r = e.getBoundingClientRect();
-            return t === {chat_json} && r.width > 10 && r.height > 10 && r.left < 360 && r.top >= 0 && r.bottom <= vh;
+            return t === target && r.width > 10 && r.height > 10 && r.left < 400 && r.top >= 40 && r.bottom <= vh - 4;
         }});
         if (!els.length) return null;
-        // Prefer deepest leaf element inside left conversation list
         els.sort((a, b) => a.children.length - b.children.length);
         const r = els[0].getBoundingClientRect();
-        return {{x: r.x + r.width / 2, y: r.y + r.height / 2}};
+        return {{x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)}};
     }})()""")
-    if not pt:
-        return {"ok": False, "error": f"chat_not_visible:{chat_name}"}
 
+
+def _click_and_wait_conversation_open(cdp: Any, pt: Dict[str, Any], chat_name: str) -> Dict[str, Any]:
     if hasattr(cdp, "human_click"):
         cdp.human_click(pt["x"], pt["y"])
     else:
@@ -219,6 +493,338 @@ def ensure_conversation_open(cdp: Any, chat_name: str) -> Dict[str, Any]:
             time.sleep(0.25)
             return {"ok": True, "already_open": False, "title": st.get("title")}
     return {"ok": False, "error": f"chat_open_timeout:{chat_name}"}
+
+
+def _probe_left_conversation_scroller(cdp: Any) -> Optional[Dict[str, Any]]:
+    """Find the scrollable left-sidebar conversation list container on /chat."""
+    sels_json = json.dumps(CHAT_LEFT_LIST_SELECTORS)
+    return cdp.eval_js(f"""(() => {{
+        const vh = window.innerHeight || 720;
+        const sels = {sels_json};
+        const isScrollableLeft = (el) => {{
+            if (!el) return false;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 150 || r.height < 160 || r.left > 360 || r.right > 520) return false;
+            return /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 8;
+        }};
+        let sc = null;
+        for (const s of sels) {{
+            const nodes = [...document.querySelectorAll(s)];
+            const hit = nodes.find(isScrollableLeft);
+            if (hit) {{ sc = hit; break; }}
+        }}
+        if (!sc) {{
+            const cands = [...document.querySelectorAll('div,ul')].filter(isScrollableLeft);
+            cands.sort((a, b) => {{
+                const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+                return (rb.width * rb.height) - (ra.width * ra.height);
+            }});
+            sc = cands[0] || null;
+        }}
+        if (!sc) return null;
+        const r = sc.getBoundingClientRect();
+        const visT = Math.max(50, r.top), visB = Math.min(vh - 10, r.bottom);
+        return {{
+            px: +(r.left + r.width / 2).toFixed(1),
+            py: +((visT + visB) / 2).toFixed(1),
+            scroll_top: Math.round(sc.scrollTop || 0),
+            scroll_height: Math.round(sc.scrollHeight || 0),
+            client_height: Math.round(sc.clientHeight || 0),
+            max_top: Math.max(0, Math.round((sc.scrollHeight || 0) - (sc.clientHeight || 0))),
+            cls: String(typeof sc.className === 'string' ? sc.className : '').slice(0, 80),
+        }};
+    }})()""")
+
+
+def _dispatch_inertial_wheel(cdp: Any, x: float, y: float, delta_y: int) -> None:
+    """Dispatch smooth multi-step inertial mouseWheel events at (x, y)."""
+    cdp.call("Input.dispatchMouseEvent", {
+        "type": "mouseMoved",
+        "x": max(0.0, float(x) + random.uniform(-4.0, 4.0)),
+        "y": max(0.0, float(y) + random.uniform(-3.0, 3.0)),
+    })
+    time.sleep(random.uniform(0.03, 0.06))
+    for sd in cdpmod.compute_scroll_steps(int(delta_y)):
+        cdp.call("Input.dispatchMouseEvent", {
+            "type": "mouseWheel",
+            "x": max(0.0, float(x) + random.uniform(-2.0, 2.0)),
+            "y": max(0.0, float(y) + random.uniform(-2.0, 2.0)),
+            "deltaX": 0,
+            "deltaY": sd,
+        })
+        time.sleep(random.uniform(0.025, 0.055))
+
+
+def _try_search_conversation(cdp: Any, chat_name: str) -> Optional[Dict[str, Any]]:
+    """
+    Fallback: if /chat exposes a sidebar search input, type chat_name, locate matching entry,
+    click it, and return the open result. Always clears the search box cleanly if not found.
+    """
+    sels_json = json.dumps(CHAT_SEARCH_INPUT_SELECTORS)
+    inp = cdp.eval_js(f"""(() => {{
+        const sels = {sels_json};
+        for (const s of sels) {{
+            const nodes = [...document.querySelectorAll(s)];
+            for (const el of nodes) {{
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                const r = el.getBoundingClientRect();
+                if (r.width >= 80 && r.height >= 18 && r.left < 400 && r.top < 200) {{
+                    return {{x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)}};
+                }}
+            }}
+        }}
+        return null;
+    }})()""")
+    if not inp:
+        return None
+
+    try:
+        if hasattr(cdp, "human_click"):
+            cdp.human_click(inp["x"], inp["y"])
+        else:
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": inp["x"], "y": inp["y"], "button": "left", "clickCount": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": inp["x"], "y": inp["y"], "button": "left", "clickCount": 1})
+        time.sleep(0.10)
+        # Clear any stale search query
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+        time.sleep(0.08)
+        cdp.call("Input.insertText", {"text": chat_name})
+        time.sleep(0.60)
+
+        pt = _find_visible_conversation_point(cdp, chat_name)
+        if pt:
+            opened = _click_and_wait_conversation_open(cdp, pt, chat_name)
+            if opened.get("ok"):
+                opened["found_via"] = "search"
+                return opened
+
+        # Clean up search input if not found
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        time.sleep(0.05)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+    except Exception:
+        pass
+    return None
+
+
+def ensure_conversation_open(
+    cdp: Any,
+    chat_name: str,
+    max_scroll_steps: int = 8,
+) -> Dict[str, Any]:
+    """
+    Ensure the specified conversation is open on the /chat tab.
+    Lookup order:
+      1. Already open check
+      2. Visible left sidebar list (fast path)
+      3. Smooth inertial scroll of left sidebar conversation list (down, and back to top if initially scrolled)
+      4. /chat sidebar search input fallback (if present)
+    """
+    cur_title = str(cdp.eval_js("document.title || ''") or "").strip()
+    has_list = bool(cdp.eval_js("Boolean(document.querySelector('.messageMessageListlist'))"))
+    if cur_title == chat_name and has_list:
+        return {"ok": True, "already_open": True, "found_via": "already_open", "title": cur_title}
+
+    # Fast path: currently visible in left sidebar
+    pt = _find_visible_conversation_point(cdp, chat_name)
+    if pt:
+        res = _click_and_wait_conversation_open(cdp, pt, chat_name)
+        if res.get("ok"):
+            res["found_via"] = "visible"
+        return res
+
+    # Scrollable lookup in left conversation list
+    scrolled_steps = 0
+    scroller = _probe_left_conversation_scroller(cdp)
+    if scroller and max_scroll_steps > 0:
+        initial_top = int(scroller.get("scroll_top") or 0)
+        step_px = max(240, int((scroller.get("client_height") or 400) * 0.72))
+
+        # Phase A: scroll down from current position
+        prev_top = initial_top
+        stalled = 0
+        for _ in range(max_scroll_steps):
+            _dispatch_inertial_wheel(cdp, scroller["px"], scroller["py"], delta_y=step_px)
+            scrolled_steps += 1
+            time.sleep(0.32)
+            pt = _find_visible_conversation_point(cdp, chat_name)
+            if pt:
+                res = _click_and_wait_conversation_open(cdp, pt, chat_name)
+                if res.get("ok"):
+                    res["found_via"] = "scroll"
+                    res["scrolled_steps"] = scrolled_steps
+                return res
+            cur_sc = _probe_left_conversation_scroller(cdp) or scroller
+            cur_top = int(cur_sc.get("scroll_top") or 0)
+            if abs(cur_top - prev_top) < 2 or (cur_sc.get("max_top", 0) > 0 and cur_top >= cur_sc["max_top"] - 2):
+                stalled += 1
+                if stalled >= 2:
+                    break
+            else:
+                stalled = 0
+            prev_top = cur_top
+
+        # Phase B: if list wasn't at top originally, scroll back up to check entries above initial scrollTop
+        if initial_top > 20:
+            stalled_up = 0
+            for _ in range(max_scroll_steps):
+                _dispatch_inertial_wheel(cdp, scroller["px"], scroller["py"], delta_y=-step_px)
+                scrolled_steps += 1
+                time.sleep(0.32)
+                pt = _find_visible_conversation_point(cdp, chat_name)
+                if pt:
+                    res = _click_and_wait_conversation_open(cdp, pt, chat_name)
+                    if res.get("ok"):
+                        res["found_via"] = "scroll_up"
+                        res["scrolled_steps"] = scrolled_steps
+                    return res
+                cur_sc = _probe_left_conversation_scroller(cdp) or scroller
+                cur_top = int(cur_sc.get("scroll_top") or 0)
+                if cur_top <= 2 or abs(cur_top - prev_top) < 2:
+                    stalled_up += 1
+                    if stalled_up >= 2:
+                        break
+                else:
+                    stalled_up = 0
+                prev_top = cur_top
+
+    # Fallback: sidebar search box if available
+    searched = _try_search_conversation(cdp, chat_name)
+    if searched and searched.get("ok"):
+        searched["scrolled_steps"] = scrolled_steps
+        return searched
+
+    return {
+        "ok": False,
+        "error": f"chat_not_visible:{chat_name}",
+        "scrolled_steps": scrolled_steps,
+    }
+
+
+def _probe_message_list_metrics(cdp: Any) -> Optional[Dict[str, Any]]:
+    return cdp.eval_js("""(() => {
+        const list = document.querySelector('.messageMessageListlist');
+        if (!list) return null;
+        const r = list.getBoundingClientRect();
+        const cs = getComputedStyle(list);
+        const boxes = list.querySelectorAll('.messageMessageBoxmessageBox').length;
+        return {
+            ok: true,
+            boxes,
+            scroll_top: Math.round(list.scrollTop || 0),
+            scroll_height: Math.round(list.scrollHeight || 0),
+            client_height: Math.round(list.clientHeight || 0),
+            flex_direction: String(cs.flexDirection || ''),
+            is_column_reverse: String(cs.flexDirection || '').includes('column-reverse'),
+            px: +(r.left + r.width / 2).toFixed(1),
+            py: +(r.top + Math.max(40, Math.min(r.height - 40, r.height * 0.45))).toFixed(1),
+            title: (document.title || '').trim(),
+        };
+    })()""")
+
+
+def scroll_chat_history_up(
+    cdp: Any,
+    steps: int = 1,
+    chat_name: str = "",
+    limit: Optional[int] = None,
+    wait_per_step: float = 1.6,
+) -> Dict[str, Any]:
+    """
+    Scroll .messageMessageListlist upward using inertial wheel events to load older chat history,
+    respecting flex-direction: column-reverse scrollTop behavior and waiting for total_dom_boxes
+    to grow between steps. Returns scroll metadata + chronological messages.
+    """
+    req_steps = clamp_scroll_up_steps(steps, max_steps=MAX_SCROLL_UP_STEPS)
+    initial = _probe_message_list_metrics(cdp)
+    if not initial or not initial.get("ok"):
+        return {"ok": False, "error": "message_list_not_found", "scroll_up_steps": 0, "loaded_more": False}
+
+    boxes_before = int(initial.get("boxes") or 0)
+    cur_metrics = initial
+    actual_steps = 0
+    reached_top = False
+    consecutive_no_growth = 0
+
+    for _ in range(req_steps):
+        prev_boxes = int(cur_metrics.get("boxes") or 0)
+        prev_top = float(cur_metrics.get("scroll_top") or 0)
+        step_px = max(360, int((cur_metrics.get("client_height") or 480) * 0.85))
+
+        # Negative mouseWheel deltaY always scrolls visually UP toward older messages
+        _dispatch_inertial_wheel(cdp, cur_metrics["px"], cur_metrics["py"], delta_y=-step_px)
+        actual_steps += 1
+
+        # Wait for older history XHR / virtual DOM boxes to mount
+        dl = time.time() + max(0.4, float(wait_per_step))
+        after = cur_metrics
+        while time.time() < dl:
+            time.sleep(0.18)
+            probe = _probe_message_list_metrics(cdp)
+            if not probe:
+                break
+            after = probe
+            if int(after.get("boxes") or 0) > prev_boxes:
+                # Brief settle pause for batch render
+                time.sleep(0.22)
+                after = _probe_message_list_metrics(cdp) or after
+                break
+
+        prog = evaluate_scroll_up_progress(
+            boxes_before=prev_boxes,
+            boxes_after=int(after.get("boxes") or 0),
+            top_before=prev_top,
+            top_after=float(after.get("scroll_top") or 0),
+            scroll_height_after=float(after.get("scroll_height") or 0),
+            client_height_after=float(after.get("client_height") or 0),
+            is_column_reverse=bool(after.get("is_column_reverse", True)),
+        )
+        cur_metrics = after
+
+        if prog["loaded_more"]:
+            consecutive_no_growth = 0
+        else:
+            consecutive_no_growth += 1
+            if prog["at_top_edge"] and consecutive_no_growth >= 2:
+                reached_top = True
+                break
+            if not prog["moved"] and consecutive_no_growth >= 2:
+                reached_top = True
+                break
+
+    boxes_after = int(cur_metrics.get("boxes") or boxes_before)
+    effective_chat = chat_name or str(cur_metrics.get("title") or "")
+    effective_limit = int(limit) if limit is not None else max(15, boxes_after)
+    collected = collect_chat_messages(cdp, effective_chat, limit=effective_limit)
+    if not collected.get("ok"):
+        return {
+            "ok": False,
+            "error": collected.get("error") or "collect_messages_failed",
+            "scroll_up_steps": actual_steps,
+            "requested_steps": req_steps,
+            "boxes_before": boxes_before,
+            "boxes_after": boxes_after,
+            "loaded_more": boxes_after > boxes_before,
+            "reached_top": reached_top,
+        }
+
+    collected["scroll_up_steps"] = actual_steps
+    collected["requested_steps"] = req_steps
+    collected["boxes_before"] = boxes_before
+    collected["boxes_after"] = boxes_after
+    collected["loaded_more"] = boxes_after > boxes_before
+    collected["reached_top"] = reached_top
+    return collected
 
 
 def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str, Any]:
@@ -692,3 +1298,688 @@ def insert_group_mentions(cdp: Any, mentions: List[str]) -> Dict[str, Any]:
         time.sleep(random.uniform(0.15, 0.30))
 
     return {"ok": True, "inserted": inserted}
+
+
+# ---------------------------------------------------------------------------
+# Chat Image Sending (Safe Dry-Run + CDP DOM.setFileInputFiles)
+# ---------------------------------------------------------------------------
+
+def inspect_chat_image_input(cdp: Any) -> Dict[str, Any]:
+    """
+    Read-only probe for the /chat composer <input type="file"> element.
+    NEVER calls DOM.setFileInputFiles, so it is 100% safe for dry-run.
+    """
+    sels_json = json.dumps(CHAT_IMAGE_INPUT_SELECTORS)
+    info = cdp.eval_js(f"""(() => {{
+        const sels = {sels_json};
+        for (const sel of sels) {{
+            const el = document.querySelector(sel);
+            if (el) {{
+                return {{
+                    found: true,
+                    selector: sel,
+                    accept: el.getAttribute('accept') || '',
+                    multiple: Boolean(el.multiple),
+                    disabled: Boolean(el.disabled),
+                    cls: String(typeof el.className === 'string' ? el.className : '').slice(0, 80),
+                }};
+            }}
+        }}
+        return {{found: false, selector: ''}};
+    }})()""") or {"found": False, "selector": ""}
+    return info
+
+
+def send_chat_image(
+    cdp: Any,
+    image_path: str,
+    dry_run: bool = True,
+    verify_timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """
+    Validate and (when dry_run=False) send a local image via /chat composer <input type="file">.
+    CRITICAL SAFETY:
+      - In dry_run=True, validates local file and verifies the <input type="file"> element
+        exists in DOM WITHOUT calling DOM.setFileInputFiles (prevents accidental auto-send!).
+      - In dry_run=False, uses CDP DOM.getDocument + DOM.querySelector + DOM.setFileInputFiles,
+        monitors upload/send XHR + DOM message growth, and clicks confirm/Enter if Douyin
+        shows a preview dialog instead of auto-sending.
+    """
+    v = validate_local_image(image_path)
+    if not v.get("ok"):
+        return {"ok": False, "error": v.get("error") or "invalid_image", "image": v, "sent": False}
+
+    inp = inspect_chat_image_input(cdp)
+    if not inp.get("found"):
+        return {
+            "ok": False,
+            "error": "chat_image_file_input_not_found",
+            "image": v,
+            "image_input": inp,
+            "sent": False,
+        }
+    if inp.get("disabled"):
+        return {
+            "ok": False,
+            "error": "chat_image_file_input_disabled",
+            "image": v,
+            "image_input": inp,
+            "sent": False,
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "sent": False,
+            "image_staged": False,
+            "image": v,
+            "image_input": inp,
+        }
+
+    # Live send path: capture baseline DOM box count and enable Network monitoring
+    before_metrics = _probe_message_list_metrics(cdp) or {}
+    boxes_before = int(before_metrics.get("boxes") or 0)
+    try:
+        cdp.call("DOM.enable")
+    except Exception:
+        pass
+    try:
+        cdp.call("Network.enable")
+        cdp.events.clear()
+    except Exception:
+        pass
+
+    doc = cdp.call("DOM.getDocument", {"depth": -1})
+    root_id = (doc.get("root") or {}).get("nodeId")
+    if not root_id:
+        return {"ok": False, "error": "dom_root_node_unavailable", "image": v, "sent": False}
+
+    qres = cdp.call("DOM.querySelector", {"nodeId": root_id, "selector": inp["selector"]})
+    node_id = int(qres.get("nodeId") or 0)
+    if node_id <= 0:
+        return {"ok": False, "error": "dom_file_input_node_not_found", "image": v, "image_input": inp, "sent": False}
+
+    cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [v["path"]]})
+
+    # Wait briefly to see whether Douyin auto-sends OR displays a preview / send button
+    time.sleep(0.8)
+    preview_send_clicked = False
+    after_boxes = boxes_before
+    dl = time.time() + max(2.0, float(verify_timeout))
+    send_xhrs: List[Dict[str, Any]] = []
+
+    while time.time() < dl:
+        cdp.pump_events(0.35)
+        for ev in list(cdp.events):
+            if ev.get("method") == "Network.responseReceived":
+                resp = ev["params"].get("response", {})
+                u = resp.get("url", "")
+                if any(k in u for k in ("send_message", "message/send", "/im/", "im_api", "imagex", "upload")):
+                    entry = {"status": resp.get("status"), "url": u.split("?")[0][-80:]}
+                    if entry not in send_xhrs:
+                        send_xhrs.append(entry)
+        cur = _probe_message_list_metrics(cdp) or {}
+        after_boxes = int(cur.get("boxes") or boxes_before)
+        if after_boxes > boxes_before:
+            break
+
+        # If not yet sent after 1.2s, check for an explicit image preview "发送" button modal
+        if not preview_send_clicked and (dl - time.time()) < (float(verify_timeout) - 1.1):
+            btn_pt = cdp.eval_js("""(() => {
+                const modals = [...document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="Modal"], [class*="preview"], [class*="Preview"]')];
+                for (const m of modals) {
+                    const mr = m.getBoundingClientRect();
+                    if (mr.width < 120 || mr.height < 80) continue;
+                    const btns = [...m.querySelectorAll('button, [role="button"], div, span')];
+                    const sendBtn = btns.find(b => {
+                        const t = (b.innerText || '').trim();
+                        const r = b.getBoundingClientRect();
+                        return (t === '发送' || t === '确认发送') && r.width >= 30 && r.height >= 20;
+                    });
+                    if (sendBtn) {
+                        const r = sendBtn.getBoundingClientRect();
+                        return {x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)};
+                    }
+                }
+                return null;
+            })()""")
+            if btn_pt:
+                if hasattr(cdp, "human_click"):
+                    cdp.human_click(btn_pt["x"], btn_pt["y"])
+                else:
+                    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": btn_pt["x"], "y": btn_pt["y"], "button": "left", "clickCount": 1})
+                    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": btn_pt["x"], "y": btn_pt["y"], "button": "left", "clickCount": 1})
+                preview_send_clicked = True
+
+    http_ok = any(x.get("status") == 200 for x in send_xhrs) if send_xhrs else None
+    dom_grew = after_boxes > boxes_before
+    verified = bool(dom_grew and (http_ok is True or http_ok is None))
+    return {
+        "ok": verified,
+        "dry_run": False,
+        "sent": True,
+        "verified": verified,
+        "dom_grew": dom_grew,
+        "boxes_before": boxes_before,
+        "boxes_after": after_boxes,
+        "preview_send_clicked": preview_send_clicked,
+        "send_xhrs": send_xhrs[:8],
+        "image": v,
+        "image_input": inp,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Message Context Menu Actions (chat-react & chat-recall)
+# ---------------------------------------------------------------------------
+
+def dismiss_context_menu(cdp: Any) -> None:
+    """Dismiss any open .MessageOperatePopWindowwrapper via Escape."""
+    try:
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        time.sleep(0.03)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        time.sleep(0.10)
+    except Exception:
+        pass
+
+
+def open_message_context_menu(cdp: Any, box_idx: int) -> Dict[str, Any]:
+    """
+    Tag the target .messageMessageBoxmessageBox, scroll its bubble into safe center,
+    right-click it, and read .MessageOperatePopWindowwrapper button items and emoji reactions.
+    Caller MUST call cdpmod.clear_element_tag(cdp, res.get('nonce')) in a finally block.
+    """
+    nonce = cdpmod.tag_element_by_js(
+        cdp, f"[...document.querySelectorAll('.messageMessageListlist .messageMessageBoxmessageBox')][{int(box_idx)}]"
+    )
+    if not nonce:
+        return {"ok": False, "error": "target_message_box_disappeared", "nonce": None}
+
+    scrolled = cdp.eval_js(f"""(() => {{
+        const box = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{nonce}"]');
+        if (!box) return false;
+        const area = box.querySelector('.MessageBoxContentactiveClickArea') || box;
+        area.scrollIntoView({{block: 'center', inline: 'nearest'}});
+        return true;
+    }})()""")
+    if not scrolled:
+        cdpmod.clear_element_tag(cdp, nonce)
+        return {"ok": False, "error": "target_message_scroll_failed", "nonce": None}
+    time.sleep(0.28)
+
+    area_pt = cdp.eval_js(f"""(() => {{
+        const box = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{nonce}"]');
+        if (!box) return null;
+        const area = box.querySelector('.MessageBoxContentactiveClickArea') || box;
+        const r = area.getBoundingClientRect();
+        if (r.width <= 4 || r.height <= 4) return null;
+        const cx = Math.max(r.left + 12, Math.min(r.right - 12, r.x + r.width / 2));
+        const cy = Math.max(120, Math.min(600, r.y + r.height / 2));
+        return {{x: +(cx.toFixed(1)), y: +(cy.toFixed(1))}};
+    }})()""")
+    if not area_pt:
+        cdpmod.clear_element_tag(cdp, nonce)
+        return {"ok": False, "error": "target_message_area_not_visible", "nonce": None}
+
+    cdp.bring_to_front()
+    time.sleep(0.06)
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": area_pt["x"], "y": area_pt["y"]})
+    time.sleep(0.05)
+    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": area_pt["x"], "y": area_pt["y"], "button": "right", "clickCount": 1})
+    time.sleep(0.04)
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": area_pt["x"], "y": area_pt["y"], "button": "right", "clickCount": 1})
+
+    menu = None
+    dl = time.time() + 1.8
+    while time.time() < dl:
+        time.sleep(0.10)
+        menu = _read_open_context_menu(cdp)
+        if menu and (menu.get("buttons") or menu.get("emojis")):
+            break
+
+    if not menu:
+        dismiss_context_menu(cdp)
+        cdpmod.clear_element_tag(cdp, nonce)
+        return {"ok": False, "error": "message_context_menu_not_found", "nonce": None}
+
+    return {
+        "ok": True,
+        "nonce": nonce,
+        "buttons": menu.get("buttons") or [],
+        "emojis": menu.get("emojis") or [],
+        "toggle_button": menu.get("toggle_button"),
+    }
+
+
+def _read_open_context_menu(cdp: Any) -> Optional[Dict[str, Any]]:
+    """Read buttons, quick-reply emoji cells, and expand toggle inside .MessageOperatePopWindowwrapper."""
+    return cdp.eval_js("""(() => {
+        const pop = document.querySelector('.MessageOperatePopWindowwrapper');
+        if (!pop) return null;
+        const pr = pop.getBoundingClientRect();
+        if (pr.width <= 10 || pr.height <= 10) return null;
+        const btnEls = [...pop.querySelectorAll('.MessageOperatePopBodybuttonItem')];
+        const buttons = btnEls.map((el, idx) => {
+            const r = el.getBoundingClientRect();
+            return {
+                idx,
+                label: (el.innerText || '').trim(),
+                x: +(r.x + r.width / 2).toFixed(1),
+                y: +(r.y + r.height / 2).toFixed(1),
+                visible: r.width > 4 && r.height > 4,
+            };
+        }).filter(b => b.label && b.visible);
+
+        // Live-verified Douyin /chat emoji quick-reply bar:
+        // .PopBodyEmojiQuickReplycollapsedRow -> .PopBodyEmojiQuickReplyemojiCell -> img.PopBodyEmojiQuickReplyemojiImg[title="[微笑]"]
+        let emojiNodes = [...pop.querySelectorAll('.PopBodyEmojiQuickReplyemojiCell')];
+        if (!emojiNodes.length) {
+            emojiNodes = [...pop.querySelectorAll('img.PopBodyEmojiQuickReplyemojiImg, [class*="PopBodyEmojiQuickReply"] img, [class*="emoji"] img, [class*="Emoji"] img, [class*="reaction"] img, [class*="emojiItem"], [class*="EmojiItem"]')];
+        }
+        const emojis = [];
+        const seenXY = new Set();
+        emojiNodes.forEach((el, idx) => {
+            const r = el.getBoundingClientRect();
+            if (r.width < 10 || r.height < 10) return;
+            const key = Math.round(r.x) + ',' + Math.round(r.y);
+            if (seenXY.has(key)) return;
+            seenXY.add(key);
+            const img = el.tagName === 'IMG' ? el : el.querySelector('img.PopBodyEmojiQuickReplyemojiImg, img');
+            const title = (img && img.getAttribute('title')) || el.getAttribute('title') || '';
+            const alt = (img && img.getAttribute('alt')) || '';
+            const label = (title || el.getAttribute('aria-label') || alt || (el.innerText || '').trim() || '').trim();
+            emojis.push({
+                idx,
+                label,
+                alt,
+                title,
+                x: +(r.x + r.width / 2).toFixed(1),
+                y: +(r.y + r.height / 2).toFixed(1),
+            });
+        });
+
+        let toggleButton = null;
+        const tog = pop.querySelector('.PopBodyEmojiQuickReplytoggleButton');
+        if (tog) {
+            const tr = tog.getBoundingClientRect();
+            if (tr.width > 6 && tr.height > 6) {
+                toggleButton = {x: +(tr.x + tr.width / 2).toFixed(1), y: +(tr.y + tr.height / 2).toFixed(1)};
+            }
+        }
+        return {buttons, emojis, toggle_button: toggleButton};
+    })()""")
+
+
+def react_to_message_in_open_chat(
+    cdp: Any,
+    chat_name: str,
+    target_query: str,
+    emoji_query: str,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """
+    React with an emoji to a specific message via right-click context menu
+    (.PopBodyEmojiQuickReplycollapsedRow -> .PopBodyEmojiQuickReplyemojiCell, expanding via
+    .PopBodyEmojiQuickReplytoggleButton if needed).
+    Default dry_run=True verifies target & emoji availability and dismisses cleanly with Escape.
+    """
+    collected = collect_chat_messages(cdp, chat_name, limit=30)
+    if not collected.get("ok"):
+        return {"ok": False, "error": collected.get("error") or "cannot_read_messages"}
+
+    target = select_quote_message_candidate(collected["messages"], target_query)
+    if not target:
+        return {
+            "ok": False,
+            "error": f"react_target_not_found:{target_query}",
+            "checked_messages": len(collected["messages"]),
+        }
+
+    menu = open_message_context_menu(cdp, int(target["box_idx"]))
+    if not menu.get("ok"):
+        return {"ok": False, "error": menu.get("error") or "context_menu_failed", "target": target}
+
+    nonce = menu.get("nonce")
+    try:
+        emojis = menu.get("emojis") or []
+        button_labels = [b["label"] for b in (menu.get("buttons") or [])]
+        toggle_btn = menu.get("toggle_button")
+        expanded_picker = False
+
+        if not emojis and not toggle_btn:
+            dismiss_context_menu(cdp)
+            return {
+                "ok": False,
+                "supported": False,
+                "error": "chat_emoji_reaction_not_supported_in_menu",
+                "available_menu_items": button_labels,
+                "target_msg_id": target.get("msg_id") or "",
+                "target_sender": target.get("sender") or "",
+            }
+
+        picked = select_emoji_reaction_candidate(emojis, emoji_query)
+        # If not in the 5-emoji collapsed row, expand full emoji picker via .PopBodyEmojiQuickReplytoggleButton
+        # (Expanding the picker is read-only and does not send any reaction.)
+        if not picked and toggle_btn:
+            if hasattr(cdp, "human_click"):
+                cdp.human_click(toggle_btn["x"], toggle_btn["y"])
+            else:
+                cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": toggle_btn["x"], "y": toggle_btn["y"], "button": "left", "clickCount": 1})
+                cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": toggle_btn["x"], "y": toggle_btn["y"], "button": "left", "clickCount": 1})
+            time.sleep(0.30)
+            expanded_menu = _read_open_context_menu(cdp) or {}
+            if expanded_menu.get("emojis"):
+                emojis = expanded_menu["emojis"]
+                expanded_picker = True
+                picked = select_emoji_reaction_candidate(emojis, emoji_query)
+
+        if not picked:
+            dismiss_context_menu(cdp)
+            return {
+                "ok": False,
+                "supported": True,
+                "expanded_picker": expanded_picker,
+                "error": f"emoji_reaction_not_found:{emoji_query}",
+                "available_emojis": [e.get("label") or e.get("alt") or e.get("title") for e in emojis[:40]],
+                "target_msg_id": target.get("msg_id") or "",
+            }
+
+        if dry_run:
+            dismiss_context_menu(cdp)
+            return {
+                "ok": True,
+                "supported": True,
+                "dry_run": True,
+                "reacted": False,
+                "expanded_picker": expanded_picker,
+                "target_msg_id": target.get("msg_id") or "",
+                "target_sender": target.get("sender") or "",
+                "matched_emoji": picked.get("label") or picked.get("alt") or emoji_query,
+                "available_emojis": [e.get("label") or e.get("alt") or e.get("title") for e in emojis[:20]],
+            }
+
+        try:
+            cdp.call("Network.enable")
+            cdp.events.clear()
+        except Exception:
+            pass
+
+        if hasattr(cdp, "human_click"):
+            cdp.human_click(picked["x"], picked["y"])
+        else:
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": picked["x"], "y": picked["y"], "button": "left", "clickCount": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": picked["x"], "y": picked["y"], "button": "left", "clickCount": 1})
+
+        cdp.pump_events(1.5)
+        react_xhrs = []
+        for ev in cdp.events:
+            if ev.get("method") == "Network.responseReceived":
+                resp = ev["params"].get("response", {})
+                u = resp.get("url", "")
+                if any(k in u for k in ("property", "reaction", "emoji", "/im/", "im_api")):
+                    react_xhrs.append({"status": resp.get("status"), "url": u.split("?")[0][-70:]})
+
+        # Check menu closed cleanly and check reaction badge on tagged message box
+        post = cdp.eval_js(f"""(() => {{
+            const pop = document.querySelector('.MessageOperatePopWindowwrapper');
+            const menuOpen = Boolean(pop && pop.getBoundingClientRect().width > 10);
+            const box = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{nonce}"]');
+            const hasBadge = Boolean(box && box.querySelector('[class*="property"], [class*="Property"], [class*="reaction"], [class*="Reaction"], [class*="emojiLike"], [class*="EmojiReply"]'));
+            return {{menu_open: menuOpen, has_reaction_badge: hasBadge}};
+        }})()""") or {}
+
+        http_ok = any(x.get("status") == 200 for x in react_xhrs) if react_xhrs else None
+        verified = bool((not post.get("menu_open")) and (post.get("has_reaction_badge") or http_ok is True or http_ok is None))
+        return {
+            "ok": verified,
+            "supported": True,
+            "dry_run": False,
+            "reacted": True,
+            "verified": verified,
+            "expanded_picker": expanded_picker,
+            "target_msg_id": target.get("msg_id") or "",
+            "target_sender": target.get("sender") or "",
+            "matched_emoji": picked.get("label") or picked.get("alt") or emoji_query,
+            "has_reaction_badge": bool(post.get("has_reaction_badge")),
+            "react_xhrs": react_xhrs[:6],
+        }
+    finally:
+        cdpmod.clear_element_tag(cdp, nonce)
+
+
+def recall_message_in_open_chat(
+    cdp: Any,
+    chat_name: str,
+    target_query: str = "last_me",
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """
+    Recall one of OUR OWN messages (is_from_me == True) via right-click -> "撤回".
+    Hard-refuses recalling any message not sent by self.
+    Default dry_run=True checks "撤回" availability and dismisses cleanly with Escape.
+    """
+    collected = collect_chat_messages(cdp, chat_name, limit=30)
+    if not collected.get("ok"):
+        return {"ok": False, "error": collected.get("error") or "cannot_read_messages"}
+
+    target = select_quote_message_candidate(collected["messages"], target_query)
+    if not target:
+        return {
+            "ok": False,
+            "error": f"recall_target_not_found:{target_query}",
+            "checked_messages": len(collected["messages"]),
+        }
+
+    # STRICT OWNERSHIP GUARD: never recall another user's message
+    if not target.get("is_from_me"):
+        return {
+            "ok": False,
+            "error": "cannot_recall_other_users_message",
+            "target_msg_id": target.get("msg_id") or "",
+            "target_sender": target.get("sender") or "",
+            "is_from_me": False,
+        }
+
+    menu = open_message_context_menu(cdp, int(target["box_idx"]))
+    if not menu.get("ok"):
+        return {"ok": False, "error": menu.get("error") or "context_menu_failed", "target_msg_id": target.get("msg_id") or ""}
+
+    nonce = menu.get("nonce")
+    try:
+        buttons = menu.get("buttons") or []
+        button_labels = [b["label"] for b in buttons]
+        recall_btn = next((b for b in buttons if b["label"] == "撤回"), None)
+        if not recall_btn:
+            dismiss_context_menu(cdp)
+            return {
+                "ok": False,
+                "error": "recall_option_not_available_maybe_expired",
+                "available_menu_items": button_labels,
+                "target_msg_id": target.get("msg_id") or "",
+                "target_text": str(target.get("text") or "")[:80],
+            }
+
+        if dry_run:
+            dismiss_context_menu(cdp)
+            return {
+                "ok": True,
+                "dry_run": True,
+                "recalled": False,
+                "recall_available": True,
+                "available_menu_items": button_labels,
+                "target_msg_id": target.get("msg_id") or "",
+                "target_text": str(target.get("text") or "")[:80],
+            }
+
+        try:
+            cdp.call("Network.enable")
+            cdp.events.clear()
+        except Exception:
+            pass
+
+        if hasattr(cdp, "human_click"):
+            cdp.human_click(recall_btn["x"], recall_btn["y"])
+        else:
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": recall_btn["x"], "y": recall_btn["y"], "button": "left", "clickCount": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": recall_btn["x"], "y": recall_btn["y"], "button": "left", "clickCount": 1})
+
+        # Handle optional confirmation dialog if Douyin asks to confirm recall
+        time.sleep(0.35)
+        confirm_pt = cdp.eval_js("""(() => {
+            const modals = [...document.querySelectorAll('[role="dialog"], .semi-modal, [class*="modal"], [class*="Modal"]')];
+            for (const m of modals) {
+                const mr = m.getBoundingClientRect();
+                if (mr.width < 100 || mr.height < 60) continue;
+                if (!/撤回/.test(m.innerText || '')) continue;
+                const btns = [...m.querySelectorAll('button, [role="button"]')];
+                const okBtn = btns.find(b => /^(确定|确认|撤回)$/.test((b.innerText || '').trim()));
+                if (okBtn) {
+                    const r = okBtn.getBoundingClientRect();
+                    if (r.width > 10 && r.height > 10) {
+                        return {x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)};
+                    }
+                }
+            }
+            return null;
+        })()""")
+        confirm_clicked = False
+        if confirm_pt:
+            if hasattr(cdp, "human_click"):
+                cdp.human_click(confirm_pt["x"], confirm_pt["y"])
+            else:
+                cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": confirm_pt["x"], "y": confirm_pt["y"], "button": "left", "clickCount": 1})
+                cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": confirm_pt["x"], "y": confirm_pt["y"], "button": "left", "clickCount": 1})
+            confirm_clicked = True
+
+        # Verify removal / recall notice in DOM & XHR
+        target_mid = str(target.get("msg_id") or "")
+        target_text = str(target.get("text") or "").strip()
+        removed = False
+        recall_notice_seen = False
+        dl = time.time() + 3.0
+        while time.time() < dl:
+            cdp.pump_events(0.35)
+            after_col = collect_chat_messages(cdp, chat_name, limit=30)
+            after_msgs = after_col.get("messages") or [] if after_col.get("ok") else []
+            if target_mid:
+                still_there = any(
+                    str(m.get("msg_id") or "") == target_mid
+                    and "撤回了一条消息" not in str(m.get("text") or "")
+                    and (not target_text or str(m.get("text") or "").strip() == target_text)
+                    for m in after_msgs
+                )
+            else:
+                still_there = any(
+                    m.get("is_from_me") and target_text and str(m.get("text") or "").strip() == target_text
+                    for m in after_msgs
+                )
+            recall_notice_seen = bool(cdp.eval_js("""(() => {
+                const list = document.querySelector('.messageMessageListlist');
+                return Boolean(list && /撤回了一条消息/.test(list.innerText || ''));
+            })()"""))
+            if not still_there or recall_notice_seen:
+                removed = True
+                break
+
+        recall_xhrs = []
+        for ev in cdp.events:
+            if ev.get("method") == "Network.responseReceived":
+                resp = ev["params"].get("response", {})
+                u = resp.get("url", "")
+                if any(k in u for k in ("recall", "message/recall", "/im/", "im_api")):
+                    recall_xhrs.append({"status": resp.get("status"), "url": u.split("?")[0][-70:]})
+
+        return {
+            "ok": removed,
+            "dry_run": False,
+            "recalled": True,
+            "verified": removed,
+            "recall_notice_seen": recall_notice_seen,
+            "confirm_clicked": confirm_clicked,
+            "target_msg_id": target_mid,
+            "target_text": target_text[:80],
+            "recall_xhrs": recall_xhrs[:6],
+        }
+    finally:
+        cdpmod.clear_element_tag(cdp, nonce)
+
+
+# ---------------------------------------------------------------------------
+# Initiate DM from User Profile (Strict Dual-Tab Isolation)
+# ---------------------------------------------------------------------------
+
+def locate_profile_dm_button(cdp_work: Any) -> Dict[str, Any]:
+    """
+    Locate the '私信' button on a Douyin user profile page (/user/<sec_uid>).
+    Live-verified selector: button.semi-button-secondary with text '私信' (opens in-page [data-e2e="im-dialog"]).
+    """
+    res = cdp_work.eval_js("""(() => {
+        const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+        const isVisibleDmBtn = (el) => {
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+            const t = (el.innerText || '').trim();
+            if (t !== '私信' && t !== '发私信') return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= 36 && r.height >= 22 && r.top >= 72 && r.top < vh && r.left >= 0 && r.right <= vw;
+        };
+        // Primary live-verified selector: button.semi-button-secondary
+        let cands = [...document.querySelectorAll('button.semi-button-secondary')].filter(isVisibleDmBtn);
+        if (!cands.length) {
+            cands = [...document.querySelectorAll('button, a, [role="button"], div, span')].filter(isVisibleDmBtn);
+        }
+        if (!cands.length) return {found: false};
+        cands.sort((a, b) => {
+            const score = (el) => (el.tagName === 'BUTTON' || el.tagName === 'A' ? 0 : 1) * 100 + el.children.length;
+            return score(a) - score(b);
+        });
+        const el = cands[0];
+        const r = el.getBoundingClientRect();
+        const a = el.closest('a');
+        return {
+            found: true,
+            text: (el.innerText || '').trim(),
+            tag: el.tagName,
+            href: a ? (a.getAttribute('href') || '') : '',
+            target_attr: a ? (a.getAttribute('target') || '') : '',
+            x: +(r.x + r.width / 2).toFixed(1),
+            y: +(r.y + r.height / 2).toFixed(1),
+            rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+        };
+    })()""") or {"found": False}
+    return res
+
+
+def inspect_inline_dm_drawer(cdp_work: Any) -> Dict[str, Any]:
+    """
+    Check if clicking '私信' opened Douyin's in-page [data-e2e="im-dialog"] modal (or inline IM drawer)
+    without leaving the profile URL.
+    """
+    return cdp_work.eval_js("""(() => {
+        const dialog = document.querySelector('[data-e2e="im-dialog"]');
+        if (dialog) {
+            const r = dialog.getBoundingClientRect();
+            if (r.width > 120 && r.height > 80) {
+                const header = dialog.querySelector('[class*="header"], [class*="Header"], [class*="title"], [class*="Title"]');
+                return {
+                    open: true,
+                    kind: 'im_dialog',
+                    dialog_title: header ? Array.from(String(header.innerText || '').trim()).slice(0, 60).join('') : '',
+                    has_composer: Boolean(dialog.querySelector('.messageEditorinputArea[contenteditable="true"], [contenteditable="true"], textarea')),
+                    has_msg_list: Boolean(dialog.querySelector('.messageMessageListlist, [class*="messageList"], [class*="MessageList"]')),
+                    rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+                };
+            }
+        }
+        const box = document.querySelector('.messageEditorinputArea[contenteditable="true"], [class*="im-panel"], [class*="ImPanel"], [class*="chatPanel"], [class*="ChatPanel"], .messageMessageListlist');
+        if (!box) return {open: false, kind: ''};
+        const r = box.getBoundingClientRect();
+        return {
+            open: r.width > 120 && r.height > 20,
+            kind: 'inline_drawer',
+            has_composer: Boolean(document.querySelector('.messageEditorinputArea[contenteditable="true"]')),
+            has_msg_list: Boolean(document.querySelector('.messageMessageListlist')),
+        };
+    })()""") or {"open": False, "kind": ""}

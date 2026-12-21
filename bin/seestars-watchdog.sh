@@ -26,29 +26,56 @@ if [ -n "${ALERTS}" ]; then
   sqlite3 "${DB}" "INSERT INTO events(level, action, detail) VALUES('WARN', 'watchdog', '${ALERTS}');" 2>/dev/null || true
 fi
 
-# Idle work-Tab auto-park safety net: if no task holds patrol.lock and a non-/chat work Tab
-# stays off about:blank for >= 10 minutes, park it cleanly to release video/worker RAM & CPU.
+# Chat-Tab self-healing & idle work-Tab auto-park safety net:
+# When Chromium is active and no task holds patrol.lock:
+#   1. If no page tab is on douyin.com/chat, auto-restore it via douyin-ctl.py ensure-chat.
+#   2. If a non-/chat work Tab stays off about:blank for >= 10 minutes, park it cleanly to release RAM & CPU.
 if [ "${CHROMIUM_OK}" = "active" ]; then
   if ( exec 9>"${LOCKFILE}" && flock -n 9 ) 2>/dev/null; then
-    WORK_URL="$(curl -fsS --max-time 2 http://127.0.0.1:9222/json/list 2>/dev/null | /opt/seestars/venv/bin/python -c '
+    TABS_JSON="$(curl -fsS --max-time 2 http://127.0.0.1:9222/json/list 2>/dev/null || true)"
+    HAS_CHAT=""
+    WORK_URL=""
+    if [ -n "${TABS_JSON}" ]; then
+      TAB_PROBE="$(printf '%s' "${TABS_JSON}" | /opt/seestars/venv/bin/python -c '
 import sys, json, urllib.parse
 try:
     tabs = json.load(sys.stdin)
 except Exception:
     sys.exit(0)
+if not isinstance(tabs, list):
+    sys.exit(0)
+has_chat = "0"
+work_url = ""
 for t in tabs:
     if t.get("type") != "page":
         continue
     u = t.get("url") or ""
-    if u.startswith(("devtools://", "chrome://", "chrome-extension://", "about:blank")):
+    if u.startswith(("devtools://", "chrome://", "chrome-extension://")):
         continue
     p = urllib.parse.urlparse(u)
     host = (p.hostname or "").lower()
     if (host == "douyin.com" or host.endswith(".douyin.com")) and (p.path == "/chat" or p.path.startswith("/chat/")):
+        has_chat = "1"
         continue
-    print(u)
-    break
+    if u.startswith("about:blank"):
+        continue
+    if not work_url:
+        work_url = u
+print(f"{has_chat}|{work_url}")
 ' 2>/dev/null || true)"
+      if [ -n "${TAB_PROBE}" ]; then
+        HAS_CHAT="${TAB_PROBE%%|*}"
+        WORK_URL="${TAB_PROBE#*|}"
+      fi
+    fi
+
+    if [ "${HAS_CHAT}" = "0" ]; then
+      if /opt/seestars/bin/run-with-lock.sh --busy-exit --owner watchdog-chat /opt/seestars/bin/douyin-ctl.py ensure-chat >/dev/null 2>&1; then
+        echo "${TS} INFO auto_restored_chat_tab" >> "${LOG}"
+        sqlite3 "${DB}" "INSERT INTO events(level, action, detail) VALUES('INFO', 'auto_restored_chat_tab', 'watchdog restored missing /chat tab');" 2>/dev/null || true
+      fi
+    fi
+
     NOW_EPOCH="$(date +%s)"
     if [ -n "${WORK_URL}" ]; then
       if [ -f "${UNPARK_STAMP}" ]; then

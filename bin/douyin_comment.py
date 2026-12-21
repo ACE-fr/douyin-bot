@@ -61,7 +61,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import websocket
+try:
+    import websocket  # type: ignore
+except ImportError:
+    websocket = None  # type: ignore
 
 # Ensure sibling modules in /opt/seestars/bin (e.g. douyin_actions) are importable
 _BIN_DIR = Path(__file__).resolve().parent
@@ -95,7 +98,15 @@ HEADER_SAFE_TOP = 72.0
 
 PUBLISH_URL_RE = re.compile(r"/aweme/v1/web/comment/publish/?(?:\?|$)")
 COMMENT_LIST_URL_RE = re.compile(r"/aweme/v1/web/comment/list/?(?:\?|$)")
+COMMENT_REPLY_LIST_URL_RE = re.compile(r"/aweme/v1/web/comment/list/reply/?(?:\?|$)")
 AWEME_DETAIL_URL_RE = re.compile(r"/aweme/v1/web/aweme/detail/?(?:\?|$)")
+
+COMMENT_RESTRICTED_DOM_RE = re.compile(
+    r"作者已关闭评论|评论已关闭|已关闭评论|评论功能已关闭|"
+    r"仅互关朋友可评论|仅好友可评论|仅作者关注的人可评论|仅互关可评论|仅朋友可评论|"
+    r"作者限制评论|作者已限制评论|作者设置了评论权限|"
+    r"由于作者隐私设置[，, ]*无法评论|当前作品暂不支持评论|暂不支持评论|暂不可评论|暂时无法评论"
+)
 
 SENSITIVE_PATTERNS = [
     r"100\.\d{1,3}\.\d{1,3}\.\d{1,3}",   # Tailscale IPs
@@ -201,7 +212,7 @@ def extract_aweme_id(text: str) -> Optional[str]:
     if re.fullmatch(r"\d{10,25}", s):
         return s
     for pat in (
-        r"/(?:note|video|slides)/(\d{10,25})",
+        r"/(?:note|video|slides|article)/(\d{10,25})",
         r"[?&](?:modal_id|aweme_id|item_id)=(\d{10,25})",
     ):
         m = re.search(pat, s)
@@ -246,6 +257,8 @@ def parse_target(target: str, work_type: str = "auto") -> Tuple[str, Optional[st
             return f"https://www.douyin.com/{work_type}/{aweme_id}", aweme_id, work_type
         if re.search(r"/(?:note|slides)/\d{10,25}", path):
             return f"https://www.douyin.com/note/{aweme_id}", aweme_id, "note"
+        if re.search(r"/article/\d{10,25}", path):
+            return f"https://www.douyin.com/article/{aweme_id}", aweme_id, "video"
         if re.search(r"/video/\d{10,25}", path):
             return f"https://www.douyin.com/video/{aweme_id}", aweme_id, "video"
         # e.g. ?modal_id=<id> on /jingxuan or /user/... -> canonicalize to /video/<id> (Douyin auto-handles notes)
@@ -681,6 +694,191 @@ def evaluate_ledger_precheck(
     }
 
 
+def resolve_comment_ledger_key(
+    aweme_id: str,
+    reply_to: str = "",
+    target_cid: str = "",
+) -> Tuple[str, str]:
+    """
+    Compute (ledger_target_key, ledger_action_type) for douyin_actions.
+      - Top-level comment: (aweme_id, "comment")
+      - Sub-reply (--reply-to): (f"{aweme_id}:{scope}", "comment_reply")
+        so replying to a specific comment NEVER collides with a top-level comment
+        or a reply to another comment on the same work.
+    """
+    rt = (reply_to or "").strip()
+    cid = (target_cid or "").strip()
+    if not rt and not cid:
+        return aweme_id, "comment"
+    if not cid and re.fullmatch(r"\d{15,22}", rt):
+        cid = rt
+    scope = cid if cid else f"q:{normalize_comment_text(rt)[:48]}"
+    return f"{aweme_id}:{scope}", "comment_reply"
+
+
+def select_reply_target_comment(
+    comments: List[Dict[str, Any]],
+    query: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Match a target comment for sub-reply (--reply-to) deterministically:
+      1. Exact cid (15..22 digits)
+      2. "author:snippet" (or fullwidth "author：snippet")
+      3. Exact normalized author match
+      4. Author substring match
+      5. Comment text snippet match (also falls back here if colon was part of text)
+    """
+    q = (query or "").strip()
+    if not q or not comments:
+        return None
+
+    # 1. Exact cid (15..22 digits)
+    if re.fullmatch(r"\d{15,22}", q):
+        for c in comments:
+            if str(c.get("cid") or "").strip() == q:
+                return c
+        return None
+
+    # 2. "author:snippet" or "author：snippet"
+    if ":" in q or "：" in q:
+        sep = "：" if "：" in q else ":"
+        a_part, t_part = q.split(sep, 1)
+        ap = normalize_comment_text(a_part).lower()
+        tp = normalize_comment_text(t_part).lower()
+        if ap and tp:
+            for c in comments:
+                ca = normalize_comment_text(str(c.get("author") or "")).lower()
+                ct = normalize_comment_text(str(c.get("text") or "")).lower()
+                cr = normalize_comment_text(str(c.get("raw_text") or "")).lower()
+                if ap in ca and (tp in ct or (cr and tp in cr)):
+                    return c
+
+    ql = normalize_comment_text(q).lower()
+    if not ql:
+        return None
+
+    # 3. Exact normalized author match
+    for c in comments:
+        ca = normalize_comment_text(str(c.get("author") or "")).lower()
+        if ca and ca == ql:
+            return c
+
+    # 4. Author substring match
+    for c in comments:
+        ca = normalize_comment_text(str(c.get("author") or "")).lower()
+        if ca and ql in ca:
+            return c
+
+    # 5. Comment text snippet match
+    for c in comments:
+        ct = normalize_comment_text(str(c.get("text") or "")).lower()
+        cr = normalize_comment_text(str(c.get("raw_text") or "")).lower()
+        if (ct and ql in ct) or (cr and ql in cr):
+            return c
+
+    return None
+
+
+def evaluate_comment_restriction(
+    detail_info: Optional[Dict[str, Any]],
+    dom_restriction: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Pure pre-submit comment restriction evaluator combining:
+      - aweme/detail XHR fields (status.allow_comment, aweme_control.can_comment, comment_permission_info)
+      - visible comment panel DOM text & disabled input signals
+    Returns dict with restricted (bool), error_category, human_message, retryable, source, reason, detail.
+    """
+    xhr_restricted = False
+    xhr_reason = ""
+    xhr_msg = ""
+    xhr_detail = ""
+
+    if isinstance(detail_info, dict):
+        allow_comment = detail_info.get("allow_comment")
+        aweme_ctrl = detail_info.get("aweme_control") if isinstance(detail_info.get("aweme_control"), dict) else {}
+        cpi = detail_info.get("comment_permission_info") if isinstance(detail_info.get("comment_permission_info"), dict) else {}
+        toast_guide = str(cpi.get("toast_guide") or "").strip()
+
+        if allow_comment is False or allow_comment == 0:
+            xhr_restricted = True
+            xhr_reason = "aweme_detail_allow_comment_false"
+            xhr_msg = "作者已关闭评论（该作品不允许评论）"
+            xhr_detail = f"allow_comment={allow_comment}"
+        elif aweme_ctrl.get("can_comment") is False:
+            xhr_restricted = True
+            xhr_reason = "aweme_control_can_comment_false"
+            xhr_msg = toast_guide or "作者限制评论（仅好友/部分用户可评或该作品已限制评论）"
+            xhr_detail = "aweme_control.can_comment=False"
+        elif aweme_ctrl.get("can_show_comment") is False:
+            xhr_restricted = True
+            xhr_reason = "aweme_control_can_show_comment_false"
+            xhr_msg = toast_guide or "作者已关闭评论（该作品评论区不可见）"
+            xhr_detail = "aweme_control.can_show_comment=False"
+        elif cpi.get("can_comment") is False:
+            xhr_restricted = True
+            xhr_reason = "comment_permission_info_can_comment_false"
+            xhr_msg = toast_guide or "作者限制评论（仅好友/部分用户可评或该作品已限制评论）"
+            xhr_detail = f"comment_permission_info.can_comment=False,status={cpi.get('comment_permission_status')}"
+        elif toast_guide and COMMENT_RESTRICTED_DOM_RE.search(toast_guide):
+            xhr_restricted = True
+            xhr_reason = "comment_permission_info_toast_guide"
+            xhr_msg = toast_guide
+            xhr_detail = f"toast_guide={toast_guide}"
+
+    dom_restricted = False
+    dom_reason = ""
+    dom_msg = ""
+    dom_detail = ""
+    if isinstance(dom_restriction, dict):
+        matched_phrase = str(dom_restriction.get("matched_text") or "").strip()
+        input_disabled = bool(dom_restriction.get("input_disabled"))
+        disabled_text = str(dom_restriction.get("disabled_text") or "").strip()
+        if not matched_phrase:
+            for candidate_txt in (disabled_text, str(dom_restriction.get("panel_notice") or "")):
+                m = COMMENT_RESTRICTED_DOM_RE.search(candidate_txt)
+                if m:
+                    matched_phrase = m.group(0)
+                    break
+        if matched_phrase:
+            dom_restricted = True
+            dom_reason = "dom_comment_restricted_text"
+            dom_msg = f"作者限制评论（页面提示：{matched_phrase}）"
+            dom_detail = matched_phrase
+        elif input_disabled:
+            dom_restricted = True
+            dom_reason = "dom_comment_input_disabled"
+            dom_msg = f"作者限制评论（输入框已禁用{('：' + disabled_text) if disabled_text else ''}）"
+            dom_detail = disabled_text or "input_disabled=True"
+
+    if xhr_restricted or dom_restricted:
+        source = "both" if (xhr_restricted and dom_restricted) else ("aweme_detail" if xhr_restricted else "dom")
+        reason = xhr_reason or dom_reason
+        human_message = dom_msg if (dom_restricted and not xhr_restricted) else (xhr_msg or dom_msg)
+        detail = "; ".join(p for p in (xhr_detail, dom_detail) if p)
+        return {
+            "restricted": True,
+            "reason": reason,
+            "source": source,
+            "error_code": None,
+            "error_category": "permission_denied",
+            "human_message": human_message,
+            "retryable": False,
+            "detail": detail,
+        }
+
+    return {
+        "restricted": False,
+        "reason": "",
+        "source": "",
+        "error_code": None,
+        "error_category": None,
+        "human_message": "",
+        "retryable": False,
+        "detail": "",
+    }
+
+
 def parse_publish_payload(payload: Any, http_status: int) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         return {
@@ -689,7 +887,10 @@ def parse_publish_payload(payload: Any, http_status: int) -> Dict[str, Any]:
             "status_msg": "",
             "cid": "",
             "aweme_id": "",
+            "reply_id": "",
+            "reply_to_reply_id": "",
             "is_captcha_error": False,
+            "is_rate_limit": False,
             "parse_ok": False,
         }
     status_code = payload.get("status_code")
@@ -702,6 +903,12 @@ def parse_publish_payload(payload: Any, http_status: int) -> Dict[str, Any]:
     comment_obj = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
     cid = str(comment_obj.get("cid") or payload.get("cid") or "").strip()
     aweme_id = str(comment_obj.get("aweme_id") or payload.get("aweme_id") or "").strip()
+    reply_id = str(comment_obj.get("reply_id") or payload.get("reply_id") or "").strip()
+    reply_to_reply_id = str(comment_obj.get("reply_to_reply_id") or payload.get("reply_to_reply_id") or "").strip()
+    if reply_id == "0":
+        reply_id = ""
+    if reply_to_reply_id == "0":
+        reply_to_reply_id = ""
     is_captcha_err = bool(status_code not in (None, 0) and CAPTCHA_MSG_RE.search(status_msg))
     is_rate_limit = bool(
         status_code in cdpmod.RATE_LIMIT_ERROR_CODES
@@ -713,6 +920,8 @@ def parse_publish_payload(payload: Any, http_status: int) -> Dict[str, Any]:
         "status_msg": status_msg[:160],
         "cid": cid,
         "aweme_id": aweme_id,
+        "reply_id": reply_id,
+        "reply_to_reply_id": reply_to_reply_id,
         "is_captcha_error": is_captcha_err,
         "is_rate_limit": is_rate_limit,
         "parse_ok": True,
@@ -725,15 +934,18 @@ def classify_publish_outcome(
     post_captcha: bool = False,
     post_login_expired: bool = False,
     post_drifted: bool = False,
+    toast_text: str = "",
+    action: str = "comment",
 ) -> Dict[str, Any]:
     """
     Combine POST /aweme/v1/web/comment/publish receipt + visible comment-list DOM read-back
-    into deterministic ledger status & exit code.
+    + visible toast translation into deterministic ledger status, exit code & human_message.
     """
     http_status = (publish_res or {}).get("http_status")
     status_code = (publish_res or {}).get("status_code")
     status_msg = (publish_res or {}).get("status_msg") or ""
     cid = (publish_res or {}).get("cid") or ""
+    reply_id = (publish_res or {}).get("reply_id") or ""
     is_captcha_err = bool((publish_res or {}).get("is_captcha_error"))
     is_rate_limit = bool((publish_res or {}).get("is_rate_limit"))
 
@@ -751,7 +963,22 @@ def classify_publish_outcome(
 
     # 1. Explicit backend rejection MUST override optimistic DOM insertion!
     if xhr_explicit_reject:
-        pause = bool(post_captcha or post_login_expired or is_captcha_err)
+        translated = cdpmod.translate_douyin_error(
+            status_code,
+            status_msg=status_msg or (f"HTTP {http_status}" if isinstance(http_status, int) else ""),
+            toast_text=toast_text,
+            action=action,
+        )
+        pause = bool(
+            post_captcha
+            or post_login_expired
+            or is_captcha_err
+            or translated.get("pause_for_human")
+        )
+        rate_limited = bool(
+            is_rate_limit
+            or translated.get("error_category") == "rate_limited"
+        )
         if status_code not in (None, 0):
             reason = f"publish_rejected:code={status_code}:{status_msg[:80]}"
         else:
@@ -761,12 +988,18 @@ def classify_publish_outcome(
             "ledger_status": da.STATUS_FAILED_DEFINITE,
             "exit_code": EXIT_CAPTCHA_OR_AUTH if pause else EXIT_FAILED_DEFINITE,
             "cid": None,
+            "reply_id": None,
             "xhr_confirmed": False,
             "dom_confirmed": dom_confirmed,
             "dual_verified": False,
-            "rate_limited": is_rate_limit,
+            "rate_limited": rate_limited,
             "pause_for_human": pause,
             "reason": reason,
+            "error_code": translated.get("error_code"),
+            "error_category": translated.get("error_category"),
+            "human_message": translated.get("human_message", ""),
+            "retryable": bool(translated.get("retryable", False)),
+            "toast_text": translated.get("toast_text", toast_text or ""),
         }
 
     # 2. Confirmed via XHR receipt or clean DOM appearance (with no XHR rejection)
@@ -783,26 +1016,44 @@ def classify_publish_outcome(
             "ledger_status": da.STATUS_CONFIRMED,
             "exit_code": EXIT_CAPTCHA_OR_AUTH if pause else EXIT_OK,
             "cid": cid or None,
+            "reply_id": reply_id or None,
             "xhr_confirmed": xhr_confirmed,
             "dom_confirmed": dom_confirmed,
             "dual_verified": dual_verified,
             "rate_limited": False,
             "pause_for_human": pause,
             "reason": f"{reason}_but_post_captcha" if pause else reason,
+            "error_code": None,
+            "error_category": ("captcha_required" if post_captcha else "auth_required") if pause else None,
+            "human_message": ("提交后触发安全验证，请人工处理" if post_captcha else "提交后登录态失效，请重新登录") if pause else "",
+            "retryable": False,
+            "toast_text": toast_text or "",
         }
 
     if post_captcha or post_login_expired:
+        cat = "captcha_required" if post_captcha else "auth_required"
+        hmsg = "触发安全验证，请人工处理" if post_captcha else "登录态失效或需要重新登录"
+        if toast_text:
+            tr = cdpmod.translate_douyin_error(None, "", toast_text=toast_text, action=action)
+            if tr.get("human_message"):
+                hmsg = tr["human_message"]
         return {
             "ok": False,
             "ledger_status": da.STATUS_FAILED_DEFINITE,
             "exit_code": EXIT_CAPTCHA_OR_AUTH,
             "cid": None,
+            "reply_id": None,
             "xhr_confirmed": False,
             "dom_confirmed": False,
             "dual_verified": False,
             "rate_limited": False,
             "pause_for_human": True,
             "reason": "captcha_after_submit" if post_captcha else "login_expired_after_submit",
+            "error_code": None,
+            "error_category": cat,
+            "human_message": hmsg,
+            "retryable": False,
+            "toast_text": toast_text or "",
         }
 
     reason_parts = []
@@ -819,16 +1070,28 @@ def classify_publish_outcome(
     if not dom_confirmed:
         reason_parts.append("dom_not_matched")
 
+    tr = cdpmod.translate_douyin_error(None, "", toast_text=toast_text, action=action) if toast_text else None
     return {
         "ok": False,
         "ledger_status": da.STATUS_UNKNOWN_NEED_AUDIT,
         "exit_code": EXIT_UNKNOWN_AUDIT,
         "cid": None,
+        "reply_id": None,
         "xhr_confirmed": False,
         "dom_confirmed": False,
         "dual_verified": False,
+        "rate_limited": bool(tr and tr.get("error_category") == "rate_limited"),
         "pause_for_human": False,
         "reason": "+".join(reason_parts),
+        "error_code": tr.get("error_code") if tr else None,
+        "error_category": (tr.get("error_category") if tr else None) or "unknown",
+        "human_message": (
+            tr.get("human_message")
+            if (tr and tr.get("human_message"))
+            else "提交结果未知（未捕获明确回执且评论区未回读到新评论），请先只读审计"
+        ),
+        "retryable": False,
+        "toast_text": (tr.get("toast_text") if tr else "") or (toast_text or ""),
     }
 
 
@@ -920,6 +1183,8 @@ class CDPClient:
         target_id: str = "",
         tab_url: str = "",
     ):
+        if websocket is None:
+            raise RuntimeError("Missing 'websocket-client' package; install via requirements.txt")
         self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
         self.seq = 0
         self.events: List[Dict[str, Any]] = []
@@ -959,6 +1224,7 @@ class CDPClient:
         self.call("Page.bringToFront")
 
     def pump_events(self, duration: float = 0.25) -> None:
+        ws_timeout_exc = getattr(websocket, "WebSocketTimeoutException", TimeoutError)
         end = time.time() + duration
         while time.time() < end:
             rem = max(0.03, end - time.time())
@@ -968,7 +1234,7 @@ class CDPClient:
                 msg = json.loads(raw)
                 if "method" in msg:
                     self.events.append(msg)
-            except websocket.WebSocketTimeoutException:
+            except ws_timeout_exc:
                 break
             except Exception:
                 break
@@ -1130,6 +1396,7 @@ class CommentNetworkCapture:
         self.finished: set = set()
         self.fetched: set = set()
         self.comment_lists: List[Dict[str, Any]] = []
+        self.reply_lists: List[Dict[str, Any]] = []
         self.details: List[Dict[str, Any]] = []
         self.publish_requests: List[Dict[str, Any]] = []
         self.publish_responses: List[Dict[str, Any]] = []
@@ -1165,6 +1432,8 @@ class CommentNetworkCapture:
                     continue
                 if PUBLISH_URL_RE.search(url):
                     self.pending[rid] = {"kind": "publish", "url": url, "status": status}
+                elif status == 200 and COMMENT_REPLY_LIST_URL_RE.search(url):
+                    self.pending[rid] = {"kind": "reply_list", "url": url, "status": status}
                 elif status == 200 and COMMENT_LIST_URL_RE.search(url):
                     self.pending[rid] = {"kind": "comment_list", "url": url, "status": status}
                 elif status == 200 and AWEME_DETAIL_URL_RE.search(url):
@@ -1211,6 +1480,8 @@ class CommentNetworkCapture:
                     self.publish_responses.append(parsed)
                 elif kind == "comment_list" and isinstance(payload, dict):
                     self.comment_lists.append(payload)
+                elif kind == "reply_list" and isinstance(payload, dict):
+                    self.reply_lists.append(payload)
                 elif kind == "detail" and isinstance(payload, dict):
                     self.details.append(payload)
             except Exception:
@@ -1220,10 +1491,136 @@ class CommentNetworkCapture:
                     parsed["url"] = meta["url"].split("?")[0]
                     self.publish_responses.append(parsed)
 
+    def get_detail_for_aweme(self, aweme_id: str) -> Optional[Dict[str, Any]]:
+        for d in reversed(self.details):
+            if d.get("status_code") != 0:
+                continue
+            ad = d.get("aweme_detail")
+            if not isinstance(ad, dict):
+                continue
+            if aweme_id and str(ad.get("aweme_id") or "") != str(aweme_id):
+                continue
+            status_obj = ad.get("status") if isinstance(ad.get("status"), dict) else {}
+            cpi = ad.get("comment_permission_info") if isinstance(ad.get("comment_permission_info"), dict) else {}
+            ctrl = ad.get("aweme_control") if isinstance(ad.get("aweme_control"), dict) else {}
+            return {
+                "aweme_id": str(ad.get("aweme_id") or ""),
+                "allow_comment": status_obj.get("allow_comment"),
+                "in_reviewing": status_obj.get("in_reviewing"),
+                "private_status": status_obj.get("private_status"),
+                "comment_permission_info": cpi,
+                "item_comment_settings": ad.get("item_comment_settings"),
+                "aweme_control": ctrl,
+            }
+        return None
+
+    def get_replies_for_cid(self, parent_cid: str) -> List[Dict[str, Any]]:
+        target = str(parent_cid or "").strip()
+        if not target:
+            return []
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for pl in self.reply_lists:
+            if pl.get("status_code") != 0:
+                continue
+            for c in pl.get("comments") or []:
+                rid = str(c.get("reply_id") or "").strip()
+                r2r = str(c.get("reply_to_reply_id") or "").strip()
+                if rid != target and r2r != target:
+                    continue
+                cid = str(c.get("cid") or "").strip()
+                if cid and cid in seen:
+                    continue
+                if cid:
+                    seen.add(cid)
+                user = c.get("user") or {}
+                out.append({
+                    "cid": cid,
+                    "reply_id": rid,
+                    "reply_to_reply_id": r2r,
+                    "author": (user.get("nickname") or "").strip(),
+                    "text": (c.get("text") or "").strip()[:300],
+                    "user_digged": c.get("user_digged"),
+                    "digg_count": c.get("digg_count"),
+                    "source": "xhr_reply",
+                })
+        return out
+
 
 # ---------------------------------------------------------------------------
 # Page Interaction Helpers (Safety, Playback, Comments, Input Box, Draft.js)
 # ---------------------------------------------------------------------------
+
+def check_comment_restriction(
+    cdp: CDPClient,
+    net: CommentNetworkCapture,
+    aweme_id: str,
+) -> Dict[str, Any]:
+    """
+    Pre-submit comment restriction check combining captured aweme/detail XHR fields
+    and visible comment area / input DOM indicators (excluding user comment items).
+    """
+    net.collect(cdp)
+    detail_info = net.get_detail_for_aweme(aweme_id)
+    try:
+        raw_dom = cdp.eval_js("""(() => {
+            const restrictRe = /作者已关闭评论|评论已关闭|已关闭评论|评论功能已关闭|仅互关朋友可评论|仅好友可评论|仅作者关注的人可评论|仅互关可评论|仅朋友可评论|作者限制评论|作者已限制评论|作者设置了评论权限|由于作者隐私设置[，, ]*无法评论|当前作品暂不支持评论|暂不支持评论|暂不可评论|暂时无法评论/;
+            const vis = (el) => {
+                if (!el) return false;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 10 && r.height > 10;
+            };
+            let matchedText = '';
+            let inputDisabled = false;
+            let disabledText = '';
+            let panelNotice = '';
+
+            const inputBoxes = [...document.querySelectorAll('#comment-input-container, .comment-input-container, .comment-input-inner-container')].filter(vis);
+            for (const box of inputBoxes) {
+                const txt = String(box.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+                const m = txt.match(restrictRe);
+                if (m) {
+                    matchedText = m[0];
+                    disabledText = txt;
+                }
+                const cls = String(box.className || '');
+                const cs = getComputedStyle(box);
+                const hasDisabledAttr = box.hasAttribute('disabled') || box.getAttribute('aria-disabled') === 'true' || /disabled/i.test(cls);
+                if (hasDisabledAttr || (cs.pointerEvents === 'none' && m)) {
+                    inputDisabled = true;
+                    if (!disabledText) disabledText = txt;
+                }
+            }
+
+            if (!matchedText) {
+                const panels = [...document.querySelectorAll('#merge-all-comment-container, [data-e2e="comment-list"]')].filter(vis);
+                for (const p of panels) {
+                    const clone = p.cloneNode(true);
+                    clone.querySelectorAll('[data-e2e="comment-item"]').forEach(n => n.remove());
+                    const txt = String(clone.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 600);
+                    const m = txt.match(restrictRe);
+                    if (m) {
+                        matchedText = m[0];
+                        panelNotice = txt.slice(0, 160);
+                        break;
+                    }
+                }
+            }
+
+            return {
+                matched_text: matchedText,
+                input_disabled: inputDisabled,
+                disabled_text: disabledText,
+                panel_notice: panelNotice,
+            };
+        })()""", timeout=5.0)
+    except Exception:
+        raw_dom = None
+    dom_res = raw_dom if isinstance(raw_dom, dict) else {}
+    return evaluate_comment_restriction(detail_info, dom_res)
+
 
 def check_safety(cdp: CDPClient) -> Dict[str, Any]:
     try:
@@ -1889,22 +2286,27 @@ def click_and_wait_three_signals(
     }
 
 
-def clear_draft_editor(cdp: CDPClient, idx: int) -> bool:
+def clear_draft_editor(cdp: CDPClient, idx: int, target_nonce: Optional[str] = None) -> bool:
     """Clear Draft.js editor content cleanly via Ctrl+A + Backspace (with Selection fallback) and blur."""
-    state = read_draft_signals(cdp, idx)
+    state = read_draft_signals(cdp, idx, target_nonce=target_nonce)
     if not state.get("draft_mounted"):
         return True
+    el_js = (
+        f"document.querySelector('[{cdpmod.TARGET_TAG_ATTR}={target_nonce}]') "
+        f"|| [...document.querySelectorAll('.comment-input-inner-container')][{idx}]"
+        if target_nonce
+        else f"[...document.querySelectorAll('.comment-input-inner-container')][{idx}]"
+    )
     if normalize_comment_text(state.get("draft_text") or ""):
         cdp.dispatch_key("a", "KeyA", 65, modifiers=2)
         time.sleep(0.05)
         cdp.dispatch_key("Backspace", "Backspace", 8)
         time.sleep(0.15)
-        state2 = read_draft_signals(cdp, idx)
+        state2 = read_draft_signals(cdp, idx, target_nonce=target_nonce)
         if normalize_comment_text(state2.get("draft_text") or ""):
             # Fallback: explicitly select all children in Draft editor and press Backspace
             cdp.eval_js(f"""(() => {{
-                const nodes = [...document.querySelectorAll('.comment-input-inner-container')];
-                const el = nodes[{idx}];
+                const el = {el_js};
                 const container = el ? (el.closest('.comment-input-container') || el) : null;
                 const ed = container ? container.querySelector('.public-DraftEditor-content[contenteditable="true"]') : null;
                 if (!ed) return false;
@@ -1919,13 +2321,605 @@ def clear_draft_editor(cdp: CDPClient, idx: int) -> bool:
             time.sleep(0.05)
             cdp.dispatch_key("Backspace", "Backspace", 8)
             time.sleep(0.15)
-    after = read_draft_signals(cdp, idx)
+    after = read_draft_signals(cdp, idx, target_nonce=target_nonce)
     cleared = normalize_comment_text(after.get("draft_text") or "") == ""
     try:
         cdp.eval_js("if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); true;")
     except Exception:
         pass
     return cleared
+
+
+# ---------------------------------------------------------------------------
+# Comment Item Discovery, Tagging & Sub-Reply Helpers (Live DOM Verified)
+# ---------------------------------------------------------------------------
+
+def collect_dom_comment_items_with_meta(
+    cdp: CDPClient,
+    include_nested: bool = True,
+) -> Dict[str, Any]:
+    """
+    Enumerate visible [data-e2e="comment-item"] nodes inside visible [data-e2e="comment-list"],
+    extracting React fiber metadata (cid, author, text, isDigged, diggCount) from each item's
+    own like <p> / item fiber alongside cleaned DOM text.
+    """
+    raw = cdp.eval_js(f"""(() => {{
+        const includeNested = {'true' if include_nested else 'false'};
+        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {{
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        }});
+        if (!lists.length) return {{found_list: false, reached_end: false, items: []}};
+        const list = lists[0];
+        const listText = list.innerText || '';
+        const reachedEnd = /暂时没有更多评论|没有更多评论|暂无评论/.test(listText);
+        const allNodes = [...list.querySelectorAll('[data-e2e="comment-item"]')];
+        const items = [];
+
+        const readFiberInfo = (itemEl) => {{
+            const probes = [];
+            const ownPs = [...itemEl.querySelectorAll('p')].filter(p => p.closest('[data-e2e="comment-item"]') === itemEl && p.querySelector('svg[viewBox="0 0 20 20"]'));
+            if (ownPs.length) probes.push(ownPs[0]);
+            probes.push(itemEl);
+            for (const target of probes) {{
+                try {{
+                    const fk = Object.keys(target).find(k => k.startsWith('__reactFiber'));
+                    let f = fk ? target[fk] : null;
+                    for (let d = 0; d < 16 && f; d++, f = f.return) {{
+                        const p = f.memoizedProps || {{}};
+                        const ci = p.commentInfo || p.comment || p.data;
+                        if (ci && typeof ci === 'object' && (ci.cid || ci.comment_id)) {{
+                            const u = ci.user || {{}};
+                            return {{
+                                cid: String(ci.cid || ci.comment_id || ''),
+                                author: String(u.nickname || ci.nickname || '').trim(),
+                                text: String(ci.text || '').trim().slice(0, 300),
+                                reply_id: String(ci.reply_id || ci.replyId || ''),
+                                root_comment_id: String(ci.root_comment_id || ''),
+                                is_digged: typeof p.isDigged === 'boolean' ? p.isDigged : (ci.user_digged === 1 ? true : (ci.user_digged === 0 ? false : null)),
+                                digg_count: typeof ci.digg_count === 'number' ? ci.digg_count : (typeof p.otherDiggCount === 'number' ? p.otherDiggCount : null),
+                            }};
+                        }}
+                    }}
+                }} catch (_) {{}}
+            }}
+            return null;
+        }};
+
+        for (let i = 0; i < allNodes.length; i++) {{
+            const it = allNodes[i];
+            if (it.closest('.comment-input-container, .comment-input-inner-container')) continue;
+            const isNested = Boolean(it.parentElement && it.parentElement.closest('[data-e2e="comment-item"]'));
+            if (!includeNested && isNested) continue;
+            const r = it.getBoundingClientRect();
+            const cs = getComputedStyle(it);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || r.width <= 0 || r.height <= 0) continue;
+
+            const clone = it.cloneNode(true);
+            clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
+            const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
+            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多|收起|留下你的精彩评论吧)$/.test(l));
+            const domAuthor = cleaned.length ? cleaned[0].slice(0, 60) : '';
+            const domText = cleaned.length > 1 ? cleaned.slice(1).join(' ').slice(0, 300) : (cleaned[0] || '').slice(0, 300);
+            const rawText = cleaned.join(' ').slice(0, 360);
+            const fi = readFiberInfo(it);
+
+            items.push({{
+                dom_idx: i,
+                is_nested: isNested,
+                cid: (fi && fi.cid) || '',
+                author: (fi && fi.author) || domAuthor,
+                text: (fi && fi.text) || domText,
+                raw_text: rawText,
+                reply_id: (fi && fi.reply_id && fi.reply_id !== '0') ? fi.reply_id : '',
+                is_digged: fi ? fi.is_digged : null,
+                digg_count: fi ? fi.digg_count : null,
+                source: (fi && fi.cid) ? 'dom_fiber' : 'dom',
+            }});
+        }}
+        return {{found_list: true, reached_end: reachedEnd, total_nodes: allNodes.length, items}};
+    }})()""")
+    return raw if isinstance(raw, dict) else {"found_list": False, "reached_end": False, "items": []}
+
+
+def _collect_xhr_comments_from_net(net: Any, aweme_id: str) -> List[Dict[str, Any]]:
+    """Extract XHR comments from CommentNetworkCapture or ReactNetworkCapture."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    lists = list(getattr(net, "comment_lists", []) or []) + list(getattr(net, "reply_lists", []) or [])
+    for pl in lists:
+        if not isinstance(pl, dict) or pl.get("status_code") != 0:
+            continue
+        for c in pl.get("comments") or []:
+            if aweme_id and str(c.get("aweme_id") or "") not in ("", str(aweme_id)):
+                continue
+            cid = str(c.get("cid") or "").strip()
+            if cid and cid in seen:
+                continue
+            if cid:
+                seen.add(cid)
+            user = c.get("user") or {}
+            out.append({
+                "cid": cid,
+                "author": (user.get("nickname") or "").strip(),
+                "text": (c.get("text") or "").strip()[:300],
+                "user_digged": c.get("user_digged"),
+                "digg_count": c.get("digg_count"),
+                "reply_id": str(c.get("reply_id") or "").strip(),
+                "reply_to_reply_id": str(c.get("reply_to_reply_id") or "").strip(),
+                "source": "xhr",
+            })
+    return out
+
+
+def _enrich_dom_items_with_xhr(
+    dom_items: List[Dict[str, Any]],
+    xhr_comments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Attach XHR cid / user_digged / digg_count metadata onto matching DOM items."""
+    by_cid = {c["cid"]: c for c in xhr_comments if c.get("cid")}
+    enriched: List[Dict[str, Any]] = []
+    for d in dom_items:
+        item = dict(d)
+        matched_x = by_cid.get(item.get("cid", "")) if item.get("cid") else None
+        if not matched_x:
+            da_norm = normalize_comment_text(item.get("author") or "").lower()
+            dt_norm = normalize_comment_text(item.get("text") or "")
+            for x in xhr_comments:
+                xa_norm = normalize_comment_text(x.get("author") or "").lower()
+                xt_norm = normalize_comment_text(x.get("text") or "")
+                author_ok = bool(da_norm and xa_norm and (da_norm == xa_norm or da_norm in xa_norm or xa_norm in da_norm))
+                if author_ok and _comment_text_matches(xt_norm, dt_norm):
+                    matched_x = x
+                    break
+        if matched_x:
+            if not item.get("cid") and matched_x.get("cid"):
+                item["cid"] = matched_x["cid"]
+            if matched_x.get("user_digged") is not None:
+                item["user_digged"] = matched_x["user_digged"]
+            if matched_x.get("digg_count") is not None:
+                item["digg_count"] = matched_x["digg_count"]
+            item["xhr_match"] = matched_x
+        enriched.append(item)
+    return enriched
+
+
+def scroll_and_find_comment_item(
+    cdp: CDPClient,
+    net: Any,
+    aweme_id: str,
+    query: str,
+    max_scrolls: int = 6,
+) -> Dict[str, Any]:
+    """
+    Locate target comment item matching `query` (exact cid, 'author:snippet', author, or text),
+    scrolling the comment list if needed, and tag the winning [data-e2e="comment-item"] with
+    cdpmod.tag_element_by_js to prevent virtual-list index drift.
+    """
+    checked_count = 0
+    for step in range(max_scrolls + 1):
+        net.collect(cdp)
+        dom_snap = collect_dom_comment_items_with_meta(cdp, include_nested=True)
+        xhr_comments = _collect_xhr_comments_from_net(net, aweme_id)
+        enriched = _enrich_dom_items_with_xhr(dom_snap.get("items") or [], xhr_comments)
+        checked_count = max(checked_count, len(enriched))
+
+        matched = select_reply_target_comment(enriched, query)
+        if not matched and xhr_comments:
+            # Fallback: query matched in XHR (e.g. cid when fiber didn't expose it) -> correlate by author+text
+            xhr_hit = select_reply_target_comment(xhr_comments, query)
+            if xhr_hit:
+                xa = normalize_comment_text(xhr_hit.get("author") or "").lower()
+                xt = normalize_comment_text(xhr_hit.get("text") or "")
+                for d in enriched:
+                    da_n = normalize_comment_text(d.get("author") or "").lower()
+                    dt_n = normalize_comment_text(d.get("text") or "")
+                    if da_n and xa and (da_n == xa or da_n in xa or xa in da_n) and _comment_text_matches(dt_n, xt):
+                        matched = dict(d)
+                        if not matched.get("cid") and xhr_hit.get("cid"):
+                            matched["cid"] = xhr_hit["cid"]
+                        if matched.get("user_digged") is None and xhr_hit.get("user_digged") is not None:
+                            matched["user_digged"] = xhr_hit["user_digged"]
+                        matched["xhr_match"] = xhr_hit
+                        break
+
+        if matched is not None:
+            dom_idx = int(matched["dom_idx"])
+            tag_js = (
+                "(() => { const lists = [...document.querySelectorAll('[data-e2e=\"comment-list\"]')].filter(el => {"
+                " const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);"
+                " return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; });"
+                f" return lists.length ? ([...lists[0].querySelectorAll('[data-e2e=\"comment-item\"]')][{dom_idx}] || null) : null; }})()"
+            )
+            item_nonce = cdpmod.tag_element_by_js(cdp, tag_js)
+            if item_nonce:
+                return {
+                    "found": True,
+                    "target_comment": {
+                        "cid": str(matched.get("cid") or ""),
+                        "author": str(matched.get("author") or ""),
+                        "text": str(matched.get("text") or "")[:200],
+                        "is_nested": bool(matched.get("is_nested")),
+                        "user_digged": matched.get("user_digged"),
+                        "is_digged": matched.get("is_digged"),
+                        "digg_count": matched.get("digg_count"),
+                        "dom_idx": dom_idx,
+                        "source": str(matched.get("source") or "dom"),
+                    },
+                    "xhr_comment": matched.get("xhr_match"),
+                    "item_nonce": item_nonce,
+                    "scroll_steps": step,
+                    "checked_count": checked_count,
+                }
+
+        if dom_snap.get("reached_end") or step >= max_scrolls:
+            break
+
+        sc = cdpmod.human_scroll(cdp, delta_y=480, target_selector='[data-e2e="comment-list"]')
+        cdp.pump_events(0.45)
+        net.collect(cdp)
+        if not sc.get("moved") and sc.get("reached_edge"):
+            break
+
+    return {
+        "found": False,
+        "target_comment": None,
+        "xhr_comment": None,
+        "item_nonce": None,
+        "scroll_steps": max_scrolls,
+        "checked_count": checked_count,
+        "reason": "comment_item_not_found",
+    }
+
+
+def read_thread_replies_for_item(
+    cdp: CDPClient,
+    net: CommentNetworkCapture,
+    item_nonce: str,
+    target_cid: str,
+) -> Dict[str, Any]:
+    """Read existing sub-replies belonging specifically to the target comment thread (for scoped dedupe)."""
+    net.collect(cdp)
+    xhr_replies = net.get_replies_for_cid(target_cid) if target_cid else []
+    raw = cdp.eval_js(f"""(() => {{
+        const item = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
+        if (!item) return {{exists: false, collapsed_expand_btn: false, items: []}};
+        const expandBtn = item.querySelector('button.comment-reply-expand-btn');
+        const expandTxt = expandBtn ? String(expandBtn.innerText || '').trim() : '';
+        const collapsed = Boolean(expandBtn && /展开\\d+条回复|展开更多/.test(expandTxt));
+        const nested = [...item.querySelectorAll('[data-e2e="comment-item"]')].filter(n => n !== item && !n.closest('.comment-input-container, .comment-input-inner-container'));
+        const items = [];
+        for (const n of nested) {{
+            const clone = n.cloneNode(true);
+            clone.querySelectorAll('.comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(x => x.remove());
+            const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
+            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多|收起)$/.test(l));
+            if (!cleaned.length) continue;
+            items.push({{
+                cid: '',
+                author: cleaned[0].slice(0, 60),
+                text: (cleaned.slice(1).join(' ') || cleaned[0]).slice(0, 300),
+                raw_text: cleaned.join(' ').slice(0, 360),
+                source: 'dom',
+            }});
+        }}
+        return {{exists: true, collapsed_expand_btn: collapsed, items}};
+    }})()""")
+    dom_info = raw if isinstance(raw, dict) else {"exists": False, "collapsed_expand_btn": False, "items": []}
+    dom_items = dom_info.get("items") or []
+    merged = _merge_xhr_and_dom_comments(xhr_replies, dom_items)
+    audit_reliable = bool(dom_info.get("exists") and (not dom_info.get("collapsed_expand_btn") or len(xhr_replies) > 0))
+    return {
+        "replies": merged,
+        "dom_items": dom_items,
+        "xhr_count": len(xhr_replies),
+        "collapsed_expand_btn": bool(dom_info.get("collapsed_expand_btn")),
+        "audit_reliable": audit_reliable,
+    }
+
+
+def locate_and_prepare_reply_button(
+    cdp: CDPClient,
+    item_nonce: str,
+) -> Dict[str, Any]:
+    """
+    Locate & tag the comment item's own '回复' button (live DOM: wrapper div with
+    <svg viewBox="0 0 36 36"> + <span>回复</span> belonging directly to the tagged comment-item),
+    scroll into view, run strict occlusion check + #douyin-header compensation.
+    """
+    find_btn_js = f"""(() => {{
+        const item = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
+        if (!item) return null;
+        const spans = [...item.querySelectorAll('span, div, button')].filter(el => {{
+            if (el.closest('[data-e2e="comment-item"]') !== item) return false;
+            if (el.closest('.comment-input-container, .comment-input-inner-container')) return false;
+            if (el.children.length > 0) return false;
+            const t = (el.textContent || '').trim();
+            if (t !== '回复') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 8 && r.height > 8;
+        }});
+        if (!spans.length) return null;
+        const sp = spans[0];
+        // Prefer wrapper div containing <svg viewBox="0 0 36 36"> + <span>回复</span>
+        const wrap = sp.parentElement;
+        if (wrap && wrap.closest('[data-e2e="comment-item"]') === item && wrap.querySelector('svg[viewBox="0 0 36 36"]')) {{
+            return wrap;
+        }}
+        return sp;
+    }})()"""
+
+    btn_nonce = cdpmod.tag_element_by_js(cdp, find_btn_js)
+    if not btn_nonce:
+        return {"found": False, "reason": "reply_button_not_found_in_comment_item"}
+
+    rect_info = cdp.eval_js(f"""(() => {{
+        const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return {{
+            viewport: {{width: window.innerWidth || 1280, height: window.innerHeight || 720}},
+            rect: {{x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right}},
+        }};
+    }})()""")
+    if not isinstance(rect_info, dict) or not rect_info.get("rect"):
+        cdpmod.clear_element_tag(cdp, btn_nonce)
+        return {"found": False, "reason": "reply_button_rect_missing"}
+
+    vp = rect_info["viewport"]
+    rect_before = rect_info["rect"]
+    scrolled = False
+    if needs_scroll_into_view(rect_before, vp):
+        cdp.eval_js(f"""(() => {{
+            const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+            if (!el) return false;
+            el.scrollIntoView({{block: 'center', inline: 'nearest'}});
+            return true;
+        }})()""")
+        scrolled = True
+        time.sleep(0.30)
+
+    def _measure_and_occ() -> Dict[str, Any]:
+        r = cdp.eval_js(f"""(() => {{
+            const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+            if (!el) return null;
+            const b = el.getBoundingClientRect();
+            return {{x: b.x, y: b.y, width: b.width, height: b.height, top: b.top, bottom: b.bottom, left: b.left, right: b.right}};
+        }})()""")
+        if not isinstance(r, dict) or r.get("width", 0) <= 0 or r.get("height", 0) <= 0:
+            return {"missing": True}
+        pt = {"x": round(float(r["x"]) + float(r["width"]) / 2.0, 1), "y": round(float(r["y"]) + float(r["height"]) / 2.0, 1)}
+        occ = cdpmod.check_strict_occlusion_at_point(cdp, pt["x"], pt["y"], nonce=btn_nonce)
+        return {"rect": r, "click_point": pt, "occlusion": occ}
+
+    m = _measure_and_occ()
+    if m.get("missing"):
+        cdpmod.clear_element_tag(cdp, btn_nonce)
+        return {"found": False, "reason": "reply_button_disappeared_after_scroll"}
+
+    if not (m.get("occlusion") or {}).get("ok") and (m.get("occlusion") or {}).get("in_header"):
+        comp = cdpmod.compensate_header_occlusion(cdp, nonce=btn_nonce)
+        if not comp.get("adjusted"):
+            cdp.eval_js(f"""(() => {{
+                const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+                if (el) el.scrollIntoView({{block: 'end', inline: 'nearest'}});
+                return Boolean(el);
+            }})()""")
+            time.sleep(0.30)
+        scrolled = True
+        m = _measure_and_occ()
+
+    r_after = m["rect"]
+    return {
+        "found": True,
+        "btn_nonce": btn_nonce,
+        "scrolled": scrolled,
+        "rect_before": [round(rect_before["x"], 1), round(rect_before["y"], 1), round(rect_before["width"], 1), round(rect_before["height"], 1)],
+        "rect_after": [round(r_after["x"], 1), round(r_after["y"], 1), round(r_after["width"], 1), round(r_after["height"], 1)],
+        "click_point": m["click_point"],
+        "occlusion": m["occlusion"],
+    }
+
+
+def click_reply_and_wait_composer(
+    cdp: CDPClient,
+    item_nonce: str,
+    reply_btn_loc: Dict[str, Any],
+    target_author: str = "",
+    timeout_sec: float = 2.5,
+) -> Dict[str, Any]:
+    """
+    Click the comment's '回复' button and wait for the inline reply composer
+    (.comment-input-inner-container.comment-input-container-focus inside the tagged comment-item,
+    with .public-DraftEditorPlaceholder-inner containing '回复' and Draft.js 3 signals ready).
+    """
+    t0 = time.time()
+    cdp.bring_to_front()
+    time.sleep(0.08)
+    pt = reply_btn_loc["click_point"]
+    cdp.human_click(pt["x"], pt["y"])
+
+    dl = time.time() + timeout_sec
+    last_probe: Dict[str, Any] = {}
+    while time.time() < dl:
+        time.sleep(0.12)
+        raw = cdp.eval_js(f"""(() => {{
+            const item = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
+            const allInputs = [...document.querySelectorAll('.comment-input-inner-container')];
+            // Priority 1: inline reply composer mounted directly inside the tagged comment-item (live verified)
+            let box = null;
+            let mode = '';
+            if (item) {{
+                const inlines = [...item.querySelectorAll('.comment-input-inner-container')].filter(el => {{
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width >= {INPUT_MIN_WIDTH} && r.height >= {INPUT_MIN_HEIGHT} && r.height <= {INPUT_MAX_HEIGHT} && cs.display !== 'none' && cs.visibility !== 'hidden';
+                }});
+                if (inlines.length) {{
+                    box = inlines[0];
+                    mode = 'inline';
+                }}
+            }}
+            // Priority 2: fallback focused composer whose placeholder contains '回复'
+            if (!box) {{
+                for (const cand of allInputs) {{
+                    const r = cand.getBoundingClientRect();
+                    if (r.width < {INPUT_MIN_WIDTH} || r.height < {INPUT_MIN_HEIGHT} || r.height > {INPUT_MAX_HEIGHT}) continue;
+                    const ph = cand.querySelector('.public-DraftEditorPlaceholder-inner');
+                    const phTxt = String((ph ? ph.innerText : cand.innerText) || '').trim();
+                    if (/回复/.test(phTxt)) {{
+                        box = cand;
+                        mode = 'shared';
+                        break;
+                    }}
+                }}
+            }}
+            if (!box) return {{mounted: false, ready: false, focus_class: false, draft_mounted: false, active_focused: false, mode: '', placeholder: ''}};
+            const idx = allInputs.indexOf(box);
+            const container = box.closest('.comment-input-container') || box;
+            const focusClass = Boolean(
+                container.classList.contains('comment-input-container-focus')
+                || box.classList.contains('comment-input-container-focus')
+                || box.closest('.comment-input-container-focus')
+            );
+            const editor = container.querySelector('.public-DraftEditor-content[contenteditable="true"]')
+                || box.querySelector('.public-DraftEditor-content[contenteditable="true"]');
+            const draftMounted = Boolean(editor);
+            const ae = document.activeElement;
+            const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
+            const phEl = container.querySelector('.public-DraftEditorPlaceholder-inner') || box.querySelector('.public-DraftEditorPlaceholder-inner');
+            const placeholder = String((phEl ? phEl.innerText : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+            const replyModeOk = (mode === 'inline') || /回复/.test(placeholder);
+            const r = box.getBoundingClientRect();
+            const rightCt = box.querySelector('.commentInput-right-ct');
+            const rr = rightCt ? rightCt.getBoundingClientRect() : null;
+            return {{
+                mounted: true,
+                idx,
+                mode,
+                placeholder,
+                reply_mode_ok: replyModeOk,
+                focus_class: focusClass,
+                draft_mounted: draftMounted,
+                active_focused: activeFocused,
+                ready: Boolean(replyModeOk && focusClass && draftMounted && activeFocused),
+                rect: {{x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right}},
+                right_ct_rect: rr ? {{x: rr.x, y: rr.y, width: rr.width, height: rr.height, left: rr.left, right: rr.right}} : null,
+            }};
+        }})()""")
+        if isinstance(raw, dict):
+            last_probe = raw
+            if raw.get("mounted") and not raw.get("active_focused") and raw.get("rect") and (time.time() - t0) > 0.6:
+                # Gently click left text zone once if inline box mounted but didn't auto-focus
+                pt_in = compute_safe_click_point(raw["rect"], raw.get("right_ct_rect"))
+                cdp.human_click(pt_in["x"], pt_in["y"])
+            if raw.get("ready"):
+                idx = int(raw["idx"])
+                in_nonce = cdpmod.tag_element_by_js(
+                    cdp,
+                    f"(() => {{ const it = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{item_nonce}\"]');"
+                    f" return (it && it.querySelector('.comment-input-inner-container')) || [...document.querySelectorAll('.comment-input-inner-container')][{idx}] || null; }})()",
+                )
+                return {
+                    **raw,
+                    "target_nonce": in_nonce,
+                    "click_point": compute_safe_click_point(raw["rect"], raw.get("right_ct_rect")) if raw.get("rect") else pt,
+                    "ready_ms": round((time.time() - t0) * 1000, 1),
+                    "target_author": target_author,
+                }
+
+    return {
+        **last_probe,
+        "ready": False,
+        "ready_ms": round((time.time() - t0) * 1000, 1),
+        "target_author": target_author,
+    }
+
+
+def close_reply_composer_cleanly(
+    cdp: CDPClient,
+    input_idx: int,
+    input_nonce: Optional[str] = None,
+    item_nonce: Optional[str] = None,
+    reply_btn_nonce: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Dry-run cleanup for inline reply composer:
+      1. Clear Draft.js draft text and blur
+      2. Press Escape
+      3. If inline reply box is still mounted inside the tagged comment-item,
+         re-click the '回复' button to toggle it closed cleanly (live DOM verified).
+    """
+    cleared = clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
+    try:
+        cdp.dispatch_key("Escape", "Escape", 27)
+        time.sleep(0.10)
+    except Exception:
+        pass
+    closed = True
+    if item_nonce:
+        still_open = bool(cdp.eval_js(f"""(() => {{
+            const it = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
+            if (!it) return false;
+            const box = it.querySelector('.comment-input-inner-container');
+            if (!box) return false;
+            const r = box.getBoundingClientRect();
+            return r.width >= {INPUT_MIN_WIDTH} && r.height >= {INPUT_MIN_HEIGHT};
+        }})()"""))
+        if still_open and reply_btn_nonce:
+            btn_rect = cdp.eval_js(f"""(() => {{
+                const b = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{reply_btn_nonce}"]');
+                if (!b) return null;
+                const r = b.getBoundingClientRect();
+                return (r.width > 8 && r.height > 8) ? {{x: r.x + r.width / 2, y: r.y + r.height / 2}} : null;
+            }})()""")
+            if isinstance(btn_rect, dict):
+                occ = cdpmod.check_strict_occlusion_at_point(cdp, btn_rect["x"], btn_rect["y"], nonce=reply_btn_nonce)
+                if occ.get("ok"):
+                    cdp.human_click(btn_rect["x"], btn_rect["y"])
+                    time.sleep(0.15)
+            still_open = bool(cdp.eval_js(f"""(() => {{
+                const it = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
+                if (!it) return false;
+                const box = it.querySelector('.comment-input-inner-container');
+                return Boolean(box && box.getBoundingClientRect().width >= {INPUT_MIN_WIDTH});
+            }})()"""))
+        closed = not still_open
+    return {"cleared": cleared, "closed": closed}
+
+
+def count_matching_all_dom_comments(
+    cdp: CDPClient,
+    target_text: str,
+    item_nonce: Optional[str] = None,
+) -> int:
+    """
+    Count visible [data-e2e="comment-item"] entries (including nested sub-replies, strictly
+    excluding composer input boxes) whose text matches `target_text`.
+    When `item_nonce` is provided, counts inside that parent comment-item (falling back to whole list).
+    """
+    scope_js = (
+        f"document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{item_nonce}\"]') || document.querySelector('[data-e2e=\"comment-list\"]')"
+        if item_nonce
+        else "document.querySelector('[data-e2e=\"comment-list\"]')"
+    )
+    raw = cdp.eval_js(f"""(() => {{
+        const root = {scope_js};
+        if (!root) return [];
+        const nodes = [...root.querySelectorAll('[data-e2e="comment-item"]')].filter(n => !n.closest('.comment-input-container, .comment-input-inner-container'));
+        const out = [];
+        for (const n of nodes) {{
+            const clone = n.cloneNode(true);
+            clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(x => x.remove());
+            const txt = String(clone.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (txt) out.push(txt.slice(0, 360));
+        }}
+        return out;
+    }})()""")
+    if not isinstance(raw, list):
+        return 0
+    return sum(1 for t in raw if _comment_text_matches(str(t), target_text))
 
 
 # ---------------------------------------------------------------------------
@@ -1975,6 +2969,9 @@ def run_comment(
 
     want_send = bool(getattr(args, "send", False))
     task_id = (getattr(args, "task_id", None) or "").strip()
+    reply_to = (getattr(args, "reply_to", None) or "").strip()
+    is_reply = bool(reply_to)
+    reply_to_is_cid = bool(is_reply and re.fullmatch(r"\d{15,22}", reply_to))
 
     if want_send and not task_id:
         return {
@@ -2015,12 +3012,18 @@ def run_comment(
             "task_id": task_id,
         }, EXIT_CAPTCHA_OR_AUTH
 
-    # 2. Early ledger pre-check when both task_id & expected_id are already known
+    # 2. Early ledger pre-check when task_id & deterministic ledger key are already known
     ledger_precheck: Optional[Dict[str, Any]] = None
-    if task_id and expected_id:
+    ledger_target_key = ""
+    ledger_action_type = "comment_reply" if is_reply else "comment"
+    can_early_ledger_check = bool(task_id and expected_id and (not is_reply or reply_to_is_cid))
+    if can_early_ledger_check:
+        ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
+            expected_id or "", reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
+        )
         if real_send:
             da.init_schema(db_path)
-        existing_row = da.get_action(task_id, expected_id, "comment", db_path=db_path) if db_path.exists() else None
+        existing_row = da.get_action(task_id, ledger_target_key, ledger_action_type, db_path=db_path) if db_path.exists() else None
         ledger_precheck = evaluate_ledger_precheck(
             existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
         )
@@ -2034,6 +3037,9 @@ def run_comment(
                     "already_confirmed": True,
                     "aweme_id": expected_id,
                     "task_id": task_id,
+                    "reply_to": reply_to or None,
+                    "ledger_target": ledger_target_key,
+                    "ledger_action_type": ledger_action_type,
                     "cid": ledger_precheck.get("cid"),
                     "ledger_precheck": ledger_precheck,
                     "ms": round((time.time() - t0) * 1000, 1),
@@ -2046,6 +3052,9 @@ def run_comment(
                     "error": "blocked_by_ledger_state",
                     "aweme_id": expected_id,
                     "task_id": task_id,
+                    "reply_to": reply_to or None,
+                    "ledger_target": ledger_target_key,
+                    "ledger_action_type": ledger_action_type,
                     "ledger_precheck": ledger_precheck,
                     "hint": "UNKNOWN_NEED_AUDIT/SENDING never auto-retries; pass --audit-retry only to perform read-only audit first.",
                     "ms": round((time.time() - t0) * 1000, 1),
@@ -2063,6 +3072,11 @@ def run_comment(
     enter_dispatched = False
     aweme_id = expected_id or ""
     input_idx: Optional[int] = None
+    input_nonce: Optional[str] = None
+    item_nonce: Optional[str] = None
+    reply_btn_nonce: Optional[str] = None
+    reply_target_info: Optional[Dict[str, Any]] = None
+    reply_mode_info: Optional[Dict[str, Any]] = None
     result_payload: Dict[str, Any] = {"ok": False, "error": "uninitialized"}
     result_code: int = EXIT_RUNTIME_ERR
 
@@ -2120,8 +3134,9 @@ def run_comment(
                         const r = e.getBoundingClientRect();
                         return r.width >= 120 && r.height >= 24 && r.height <= 200;
                     });
+                    const hasCommentList = Boolean(document.querySelector('[data-e2e="comment-list"]'));
                     const hasPlayer = Boolean(document.querySelector('xg-icon.xgplayer-play, video'));
-                    return (hasVisibleVideoInfo && hasPlayer) || hasVisibleInput;
+                    return (hasVisibleVideoInfo && hasPlayer) || hasVisibleInput || (p.startsWith('/article/') && hasCommentList);
                 })()""")
             except RuntimeError as exc:
                 if _is_transient_nav_error(exc):
@@ -2222,10 +3237,13 @@ def run_comment(
                 return result_payload, result_code
             aweme_id = actual_id
             # Run deferred ledger pre-check for short URLs now that aweme_id is locked
-            if task_id:
+            if task_id and (not is_reply or reply_to_is_cid):
+                ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
+                    aweme_id, reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
+                )
                 if real_send:
                     da.init_schema(db_path)
-                existing_row = da.get_action(task_id, aweme_id, "comment", db_path=db_path) if db_path.exists() else None
+                existing_row = da.get_action(task_id, ledger_target_key, ledger_action_type, db_path=db_path) if db_path.exists() else None
                 ledger_precheck = evaluate_ledger_precheck(
                     existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
                 )
@@ -2239,6 +3257,9 @@ def run_comment(
                             "already_confirmed": True,
                             "aweme_id": aweme_id,
                             "task_id": task_id,
+                            "reply_to": reply_to or None,
+                            "ledger_target": ledger_target_key,
+                            "ledger_action_type": ledger_action_type,
                             "cid": ledger_precheck.get("cid"),
                             "ledger_precheck": ledger_precheck,
                         }, EXIT_OK)
@@ -2251,9 +3272,17 @@ def run_comment(
                             "error": "blocked_by_ledger_state",
                             "aweme_id": aweme_id,
                             "task_id": task_id,
+                            "reply_to": reply_to or None,
+                            "ledger_target": ledger_target_key,
+                            "ledger_action_type": ledger_action_type,
                             "ledger_precheck": ledger_precheck,
                         }, EXIT_BLOCKED_GATE)
                         return result_payload, result_code
+
+        if not ledger_target_key:
+            ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
+                aweme_id, reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
+            )
 
         # 6. Read-first playback stop & disable autoplay
         playback = read_and_stop_playback(cdp)
@@ -2262,14 +3291,46 @@ def run_comment(
         page_type = detect_page_type(cdp)
         panel_info = expand_comment_section(cdp, net, page_type)
 
-        # 8. Read baseline comments & run dedupe audit
+        # 7B. Pre-submit comment restriction precheck (aweme/detail + visible comment panel DOM)
+        restriction = check_comment_restriction(cdp, net, aweme_id=aweme_id)
+        if restriction.get("restricted"):
+            if real_send and task_id:
+                da.init_schema(db_path)
+                da.mark(
+                    task_id,
+                    ledger_target_key,
+                    ledger_action_type,
+                    da.STATUS_FAILED_DEFINITE,
+                    detail=f"comment_restricted:{restriction['reason']}",
+                    upsert=True,
+                    db_path=db_path,
+                )
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "sent": False,
+                "error": "comment_restricted",
+                "reason": restriction["reason"],
+                "error_code": restriction.get("error_code"),
+                "error_category": "permission_denied",
+                "human_message": restriction.get("human_message") or "作者限制评论（仅好友/部分用户可评或该作品已限制评论）",
+                "retryable": False,
+                "toast_text": "",
+                "aweme_id": aweme_id,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url,
+                "ledger_status": da.STATUS_FAILED_DEFINITE if (real_send and task_id) else None,
+                "ledger_target": ledger_target_key,
+                "ledger_action_type": ledger_action_type,
+                "restriction": restriction,
+                "playback": playback,
+                "comment_panel": panel_info,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        # 8. Read baseline comments & run dedupe audit (or locate reply target for --reply-to)
         snap_before = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
-        dedupe = check_duplicate_comments(
-            snap_before["comments"],
-            author_substr=args.author,
-            target_text=text,
-            mode=args.dedupe,
-        )
         comments_before_summary = {
             "xhr_total": snap_before["xhr_total"],
             "dom_item_count": snap_before["dom_item_count"],
@@ -2278,11 +3339,104 @@ def run_comment(
             "checked_count": len(snap_before["comments"]),
         }
 
+        if is_reply:
+            # 8-REPLY: Locate & tag target comment item (scrolling comment list if needed)
+            find_res = scroll_and_find_comment_item(cdp, net, aweme_id=aweme_id, query=reply_to)
+            if not find_res.get("found"):
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "reply_target_not_found",
+                    "reason": find_res.get("reason", "comment_item_not_found"),
+                    "error_code": None,
+                    "error_category": "target_missing",
+                    "human_message": f"未在评论区找到匹配 --reply-to={reply_to!r} 的目标评论",
+                    "retryable": False,
+                    "toast_text": "",
+                    "aweme_id": aweme_id,
+                    "task_id": task_id,
+                    "reply_to": reply_to,
+                    "page_type": page_type,
+                    "url": cur_url,
+                    "comments_before": comments_before_summary,
+                    "reply_search": find_res,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+
+            item_nonce = find_res.get("item_nonce")
+            reply_target_info = find_res.get("target_comment") or {}
+            resolved_target_cid = (reply_target_info.get("cid") or "").strip()
+            ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
+                aweme_id, reply_to=reply_to, target_cid=resolved_target_cid
+            )
+
+            # Deferred ledger pre-check when --reply-to was non-cid (or short URL)
+            if task_id and (ledger_precheck is None or not reply_to_is_cid):
+                if real_send:
+                    da.init_schema(db_path)
+                existing_row = da.get_action(task_id, ledger_target_key, ledger_action_type, db_path=db_path) if db_path.exists() else None
+                ledger_precheck = evaluate_ledger_precheck(
+                    existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
+                )
+                if real_send:
+                    if ledger_precheck["action"] == "skip_confirmed":
+                        _set_result({
+                            "ok": True,
+                            "dry_run": False,
+                            "sent": False,
+                            "skipped": True,
+                            "already_confirmed": True,
+                            "aweme_id": aweme_id,
+                            "task_id": task_id,
+                            "reply_to": reply_to,
+                            "reply_target": reply_target_info,
+                            "ledger_target": ledger_target_key,
+                            "ledger_action_type": ledger_action_type,
+                            "cid": ledger_precheck.get("cid"),
+                            "ledger_precheck": ledger_precheck,
+                        }, EXIT_OK)
+                        return result_payload, result_code
+                    if ledger_precheck["action"] == "block":
+                        _set_result({
+                            "ok": False,
+                            "dry_run": False,
+                            "sent": False,
+                            "error": "blocked_by_ledger_state",
+                            "aweme_id": aweme_id,
+                            "task_id": task_id,
+                            "reply_to": reply_to,
+                            "reply_target": reply_target_info,
+                            "ledger_target": ledger_target_key,
+                            "ledger_action_type": ledger_action_type,
+                            "ledger_precheck": ledger_precheck,
+                        }, EXIT_BLOCKED_GATE)
+                        return result_payload, result_code
+
+            # Scoped dedupe: ONLY check replies within this target comment's thread!
+            thread_snap = read_thread_replies_for_item(cdp, net, item_nonce or "", resolved_target_cid)
+            dedupe = check_duplicate_comments(
+                thread_snap["replies"],
+                author_substr=args.author,
+                target_text=text,
+                mode=args.dedupe,
+            )
+            dedupe["scope"] = "reply_thread"
+            dedupe["thread_replies_checked"] = len(thread_snap["replies"])
+            comments_before_summary["thread_audit_reliable"] = thread_snap["audit_reliable"]
+        else:
+            dedupe = check_duplicate_comments(
+                snap_before["comments"],
+                author_substr=args.author,
+                target_text=text,
+                mode=args.dedupe,
+            )
+
         if dedupe["duplicate"]:
             matched_cid = (dedupe.get("matched_comment") or {}).get("cid") or None
             if real_send and task_id:
                 da.mark(
-                    task_id, aweme_id, "comment", da.STATUS_CONFIRMED,
+                    task_id, ledger_target_key, ledger_action_type, da.STATUS_CONFIRMED,
                     cid=matched_cid,
                     detail=f"audit_existing_{args.dedupe}",
                     upsert=True,
@@ -2296,6 +3450,10 @@ def run_comment(
                 "reason": f"duplicate_comment_{args.dedupe}",
                 "aweme_id": aweme_id,
                 "task_id": task_id,
+                "reply_to": reply_to or None,
+                "reply_target": reply_target_info,
+                "ledger_target": ledger_target_key,
+                "ledger_action_type": ledger_action_type,
                 "page_type": page_type,
                 "url": cur_url,
                 "cid": matched_cid,
@@ -2308,106 +3466,223 @@ def run_comment(
             }, EXIT_OK)
             return result_payload, result_code
 
-        # 9. Locate input box (semantic-first + geometry-filtered), scrollIntoView center, occlusion check
-        loc = locate_and_prepare_input_box(cdp, expected_aweme_id=aweme_id)
-        if not loc.get("found"):
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "comment_input_not_found",
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "page_type": page_type,
-                "url": cur_url,
-                "input_locate": loc,
-                "comments_before": comments_before_summary,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
-
-        occ = loc.get("occlusion") or {}
-        if not occ.get("ok"):
-            occ_safety = check_safety(cdp)
-            if occ.get("hit_is_login_or_captcha") or occ_safety["captcha_detected"] or occ_safety["login_expired"]:
-                reason = (
-                    "occluded_by_login_or_captcha_refused"
-                    if occ.get("hit_is_login_or_captcha")
-                    else ("captcha_detected" if occ_safety["captcha_detected"] else "login_expired")
-                )
-                log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=db_path)
+        # 9 & 10. Open & focus composer (sub-reply '回复' flow OR top-level input box flow)
+        if is_reply:
+            loc = locate_and_prepare_reply_button(cdp, item_nonce or "")
+            if not loc.get("found"):
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
                     "sent": False,
-                    "error": reason,
+                    "error": "reply_button_not_found",
                     "aweme_id": aweme_id,
+                    "task_id": task_id,
+                    "reply_to": reply_to,
+                    "reply_target": reply_target_info,
+                    "page_type": page_type,
+                    "url": cur_url,
                     "input_locate": loc,
-                    "safety": occ_safety,
-                }, EXIT_CAPTCHA_OR_AUTH)
+                    "comments_before": comments_before_summary,
+                }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "comment_input_occluded",
-                "aweme_id": aweme_id,
-                "page_type": page_type,
-                "input_locate": loc,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
 
-        input_idx = int(loc["idx"])
-
-        # Re-check URL drift right before clicking
-        cur_url_pre_click = str(cdp.eval_js("location.href") or "")
-        if extract_aweme_id(cur_url_pre_click) != aweme_id:
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "url_aweme_id_drifted",
-                "drifted": True,
-                "expected_aweme_id": aweme_id,
-                "actual_aweme_id": extract_aweme_id(cur_url_pre_click),
-                "url": cur_url_pre_click,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
-
-        # 10. Click left zone & poll 3 signals for Draft.js ready
-        input_nonce = loc.get("target_nonce")
-        signals = click_and_wait_three_signals(cdp, input_idx, loc["click_point"], target_nonce=input_nonce)
-        if not signals.get("ready"):
-            sig_safety = check_safety(cdp)
-            if sig_safety["captcha_detected"] or sig_safety["login_expired"]:
-                reason = "captcha_detected" if sig_safety["captcha_detected"] else "login_expired"
-                log_safety_pause(f"comment_click_{reason}", f"aweme={aweme_id}", db_path=db_path)
+            reply_btn_nonce = loc.get("btn_nonce")
+            occ = loc.get("occlusion") or {}
+            if not occ.get("ok"):
+                occ_safety = check_safety(cdp)
+                if occ.get("hit_is_login_or_captcha") or occ_safety["captcha_detected"] or occ_safety["login_expired"]:
+                    reason = (
+                        "occluded_by_login_or_captcha_refused"
+                        if occ.get("hit_is_login_or_captcha")
+                        else ("captcha_detected" if occ_safety["captcha_detected"] else "login_expired")
+                    )
+                    log_safety_pause(f"comment_reply_{reason}", f"aweme={aweme_id}", db_path=db_path)
+                    _set_result({
+                        "ok": False,
+                        "dry_run": not real_send,
+                        "sent": False,
+                        "error": reason,
+                        "aweme_id": aweme_id,
+                        "reply_to": reply_to,
+                        "reply_target": reply_target_info,
+                        "input_locate": loc,
+                        "safety": occ_safety,
+                    }, EXIT_CAPTCHA_OR_AUTH)
+                    return result_payload, result_code
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
                     "sent": False,
-                    "error": reason,
+                    "error": "reply_button_occluded",
                     "aweme_id": aweme_id,
-                    "signals": signals,
-                    "safety": sig_safety,
-                }, EXIT_CAPTCHA_OR_AUTH)
+                    "reply_to": reply_to,
+                    "reply_target": reply_target_info,
+                    "page_type": page_type,
+                    "input_locate": loc,
+                }, EXIT_FAILED_DEFINITE)
                 return result_payload, result_code
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "draft_editor_not_ready",
-                "aweme_id": aweme_id,
-                "page_type": page_type,
-                "input_locate": loc,
-                "signals": signals,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
+
+            cur_url_pre_click = str(cdp.eval_js("location.href") or "")
+            if extract_aweme_id(cur_url_pre_click) != aweme_id:
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "url_aweme_id_drifted",
+                    "drifted": True,
+                    "expected_aweme_id": aweme_id,
+                    "actual_aweme_id": extract_aweme_id(cur_url_pre_click),
+                    "url": cur_url_pre_click,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+
+            signals = click_reply_and_wait_composer(
+                cdp,
+                item_nonce=item_nonce or "",
+                reply_btn_loc=loc,
+                target_author=str((reply_target_info or {}).get("author") or ""),
+            )
+            reply_mode_info = {
+                "mode": signals.get("mode"),
+                "placeholder": signals.get("placeholder"),
+                "reply_mode_ok": bool(signals.get("reply_mode_ok")),
+            }
+            if not signals.get("ready"):
+                sig_safety = check_safety(cdp)
+                if sig_safety["captcha_detected"] or sig_safety["login_expired"]:
+                    reason = "captcha_detected" if sig_safety["captcha_detected"] else "login_expired"
+                    log_safety_pause(f"comment_reply_click_{reason}", f"aweme={aweme_id}", db_path=db_path)
+                    _set_result({
+                        "ok": False,
+                        "dry_run": not real_send,
+                        "sent": False,
+                        "error": reason,
+                        "aweme_id": aweme_id,
+                        "reply_to": reply_to,
+                        "reply_target": reply_target_info,
+                        "signals": signals,
+                        "safety": sig_safety,
+                    }, EXIT_CAPTCHA_OR_AUTH)
+                    return result_payload, result_code
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "reply_composer_not_ready",
+                    "aweme_id": aweme_id,
+                    "reply_to": reply_to,
+                    "reply_target": reply_target_info,
+                    "page_type": page_type,
+                    "input_locate": loc,
+                    "signals": signals,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+
+            input_idx = int(signals.get("idx", 0))
+            input_nonce = signals.get("target_nonce")
+            composer_click_pt = signals.get("click_point") or loc["click_point"]
+        else:
+            # 9. Locate top-level input box (semantic-first + geometry-filtered), scrollIntoView center, occlusion check
+            loc = locate_and_prepare_input_box(cdp, expected_aweme_id=aweme_id)
+            if not loc.get("found"):
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "comment_input_not_found",
+                    "aweme_id": aweme_id,
+                    "task_id": task_id,
+                    "page_type": page_type,
+                    "url": cur_url,
+                    "input_locate": loc,
+                    "comments_before": comments_before_summary,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+
+            occ = loc.get("occlusion") or {}
+            if not occ.get("ok"):
+                occ_safety = check_safety(cdp)
+                if occ.get("hit_is_login_or_captcha") or occ_safety["captcha_detected"] or occ_safety["login_expired"]:
+                    reason = (
+                        "occluded_by_login_or_captcha_refused"
+                        if occ.get("hit_is_login_or_captcha")
+                        else ("captcha_detected" if occ_safety["captcha_detected"] else "login_expired")
+                    )
+                    log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=db_path)
+                    _set_result({
+                        "ok": False,
+                        "dry_run": not real_send,
+                        "sent": False,
+                        "error": reason,
+                        "aweme_id": aweme_id,
+                        "input_locate": loc,
+                        "safety": occ_safety,
+                    }, EXIT_CAPTCHA_OR_AUTH)
+                    return result_payload, result_code
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "comment_input_occluded",
+                    "aweme_id": aweme_id,
+                    "page_type": page_type,
+                    "input_locate": loc,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+
+            input_idx = int(loc["idx"])
+
+            # Re-check URL drift right before clicking
+            cur_url_pre_click = str(cdp.eval_js("location.href") or "")
+            if extract_aweme_id(cur_url_pre_click) != aweme_id:
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "url_aweme_id_drifted",
+                    "drifted": True,
+                    "expected_aweme_id": aweme_id,
+                    "actual_aweme_id": extract_aweme_id(cur_url_pre_click),
+                    "url": cur_url_pre_click,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+
+            # 10. Click left zone & poll 3 signals for Draft.js ready
+            input_nonce = loc.get("target_nonce")
+            composer_click_pt = loc["click_point"]
+            signals = click_and_wait_three_signals(cdp, input_idx, composer_click_pt, target_nonce=input_nonce)
+            if not signals.get("ready"):
+                sig_safety = check_safety(cdp)
+                if sig_safety["captcha_detected"] or sig_safety["login_expired"]:
+                    reason = "captcha_detected" if sig_safety["captcha_detected"] else "login_expired"
+                    log_safety_pause(f"comment_click_{reason}", f"aweme={aweme_id}", db_path=db_path)
+                    _set_result({
+                        "ok": False,
+                        "dry_run": not real_send,
+                        "sent": False,
+                        "error": reason,
+                        "aweme_id": aweme_id,
+                        "signals": signals,
+                        "safety": sig_safety,
+                    }, EXIT_CAPTCHA_OR_AUTH)
+                    return result_payload, result_code
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "sent": False,
+                    "error": "draft_editor_not_ready",
+                    "aweme_id": aweme_id,
+                    "page_type": page_type,
+                    "input_locate": loc,
+                    "signals": signals,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
 
         # 11. Clear stale draft if any, insertText, and verify .public-DraftEditor-content.innerText
-        pre_state = read_draft_signals(cdp, input_idx)
+        pre_state = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
         if normalize_comment_text(pre_state.get("draft_text") or ""):
-            clear_draft_editor(cdp, input_idx)
-            signals = click_and_wait_three_signals(cdp, input_idx, loc["click_point"], target_nonce=input_nonce)
+            clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
+            signals = click_and_wait_three_signals(cdp, input_idx, composer_click_pt, target_nonce=input_nonce)
             if not signals.get("ready"):
                 _set_result({
                     "ok": False,
@@ -2421,16 +3696,21 @@ def run_comment(
 
         cdp.call("Input.insertText", {"text": text})
         time.sleep(0.28)
-        after_type_state = read_draft_signals(cdp, input_idx)
+        after_type_state = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
         draft_check = verify_draft_text(after_type_state.get("draft_text") or "", text)
         if not draft_check["matched"]:
-            clear_draft_editor(cdp, input_idx)
+            if is_reply:
+                close_reply_composer_cleanly(cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce)
+            else:
+                clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
                 "sent": False,
                 "error": "draft_text_mismatch",
                 "aweme_id": aweme_id,
+                "reply_to": reply_to or None,
+                "reply_target": reply_target_info,
                 "page_type": page_type,
                 "input_locate": loc,
                 "signals": signals,
@@ -2448,8 +3728,16 @@ def run_comment(
                 shot_info = cdp.capture_jpeg(Path(shot_arg), quality=75)
 
             draft_cleared = False
+            reply_closed = None
             if not getattr(args, "keep_draft", False):
-                draft_cleared = clear_draft_editor(cdp, input_idx)
+                if is_reply:
+                    cleanup = close_reply_composer_cleanly(
+                        cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce
+                    )
+                    draft_cleared = bool(cleanup.get("cleared"))
+                    reply_closed = bool(cleanup.get("closed"))
+                else:
+                    draft_cleared = clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
 
             snap_after_dry = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
             comments_after_summary = {
@@ -2469,6 +3757,11 @@ def run_comment(
                 "blocked_by": blocked_by,
                 "aweme_id": aweme_id,
                 "task_id": task_id,
+                "reply_to": reply_to or None,
+                "reply_target": reply_target_info,
+                "reply_mode": reply_mode_info,
+                "ledger_target": ledger_target_key,
+                "ledger_action_type": ledger_action_type,
                 "page_type": page_type,
                 "url": cur_url_end,
                 "drifted": extract_aweme_id(cur_url_end) != aweme_id,
@@ -2478,7 +3771,7 @@ def run_comment(
                 "ledger_precheck": ledger_precheck,
                 "input_locate": loc,
                 "signals": signals,
-                "draft_verify": {**draft_check, "cleared": draft_cleared},
+                "draft_verify": {**draft_check, "cleared": draft_cleared, **({"reply_closed": reply_closed} if is_reply else {})},
                 "comments_before": comments_before_summary,
                 "comments_after": comments_after_summary,
                 "screenshot": shot_info,
@@ -2487,8 +3780,12 @@ def run_comment(
 
         # 13. REAL SEND PATH: audit-retry release (if requested) -> claim() -> Enter -> dual verify -> mark()
         if ledger_precheck and ledger_precheck["action"] == "audit_then_release":
-            if not snap_before["audit_reliable"]:
-                clear_draft_editor(cdp, input_idx)
+            audit_ok = bool(comments_before_summary.get("thread_audit_reliable") if is_reply else snap_before["audit_reliable"])
+            if not audit_ok:
+                if is_reply:
+                    close_reply_composer_cleanly(cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce)
+                else:
+                    clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
                 _set_result({
                     "ok": False,
                     "dry_run": False,
@@ -2496,29 +3793,35 @@ def run_comment(
                     "error": "audit_not_reliable_refuse_retry",
                     "aweme_id": aweme_id,
                     "task_id": task_id,
+                    "reply_to": reply_to or None,
+                    "ledger_target": ledger_target_key,
+                    "ledger_action_type": ledger_action_type,
                     "ledger_precheck": ledger_precheck,
                     "comments_before": comments_before_summary,
                 }, EXIT_BLOCKED_GATE)
                 return result_payload, result_code
             da.release_for_retry_after_audit(
                 task_id,
-                aweme_id,
-                "comment",
+                ledger_target_key,
+                ledger_action_type,
                 audit_detail=f"audit_absent_before_retry:{args.dedupe}",
                 db_path=db_path,
             )
 
         claim_res = da.claim(
             task_id,
-            aweme_id,
-            "comment",
+            ledger_target_key,
+            ledger_action_type,
             detail=f"sending:{normalize_comment_text(text)[:40]}",
             allow_retry_failed=True,
             max_attempts=args.max_attempts,
             db_path=db_path,
         )
         if not claim_res.get("can_send"):
-            clear_draft_editor(cdp, input_idx)
+            if is_reply:
+                close_reply_composer_cleanly(cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce)
+            else:
+                clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
             _set_result({
                 "ok": False,
                 "dry_run": False,
@@ -2526,6 +3829,9 @@ def run_comment(
                 "error": "ledger_claim_rejected",
                 "aweme_id": aweme_id,
                 "task_id": task_id,
+                "reply_to": reply_to or None,
+                "ledger_target": ledger_target_key,
+                "ledger_action_type": ledger_action_type,
                 "claim": claim_res,
             }, EXIT_BLOCKED_GATE)
             return result_payload, result_code
@@ -2538,8 +3844,8 @@ def run_comment(
         pre_send_safety = check_safety(cdp)
         if pre_send_safety["captcha_detected"] or pre_send_safety["login_expired"]:
             reason = "captcha_before_enter" if pre_send_safety["captcha_detected"] else "login_expired_before_enter"
-            clear_draft_editor(cdp, input_idx)
-            da.mark(task_id, aweme_id, "comment", da.STATUS_FAILED_DEFINITE, detail=reason, db_path=db_path)
+            clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
+            da.mark(task_id, ledger_target_key, ledger_action_type, da.STATUS_FAILED_DEFINITE, detail=reason, db_path=db_path)
             log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=db_path)
             _set_result({
                 "ok": False,
@@ -2548,6 +3854,9 @@ def run_comment(
                 "error": reason,
                 "aweme_id": aweme_id,
                 "task_id": task_id,
+                "reply_to": reply_to or None,
+                "ledger_target": ledger_target_key,
+                "ledger_action_type": ledger_action_type,
                 "claim": claim_res,
                 "safety": pre_send_safety,
             }, EXIT_CAPTCHA_OR_AUTH)
@@ -2555,7 +3864,7 @@ def run_comment(
 
         cur_url_pre_enter = pre_send_safety["url"] or str(cdp.eval_js("location.href") or "")
         if extract_aweme_id(cur_url_pre_enter) != aweme_id:
-            da.mark(task_id, aweme_id, "comment", da.STATUS_FAILED_DEFINITE, detail="drifted_before_enter", db_path=db_path)
+            da.mark(task_id, ledger_target_key, ledger_action_type, da.STATUS_FAILED_DEFINITE, detail="drifted_before_enter", db_path=db_path)
             _set_result({
                 "ok": False,
                 "dry_run": False,
@@ -2569,10 +3878,10 @@ def run_comment(
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
-        pre_enter_sig = read_draft_signals(cdp, input_idx)
+        pre_enter_sig = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
         if not check_three_signals(pre_enter_sig) or not verify_draft_text(pre_enter_sig.get("draft_text") or "", text)["matched"]:
-            clear_draft_editor(cdp, input_idx)
-            da.mark(task_id, aweme_id, "comment", da.STATUS_FAILED_DEFINITE, detail="lost_focus_or_text_before_enter", db_path=db_path)
+            clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
+            da.mark(task_id, ledger_target_key, ledger_action_type, da.STATUS_FAILED_DEFINITE, detail="lost_focus_or_text_before_enter", db_path=db_path)
             _set_result({
                 "ok": False,
                 "dry_run": False,
@@ -2580,15 +3889,21 @@ def run_comment(
                 "error": "lost_focus_or_text_before_enter",
                 "aweme_id": aweme_id,
                 "task_id": task_id,
+                "reply_to": reply_to or None,
+                "ledger_target": ledger_target_key,
+                "ledger_action_type": ledger_action_type,
                 "claim": claim_res,
             }, EXIT_FAILED_DEFINITE)
             return result_payload, result_code
 
         # Count matching-text DOM comments before Enter so post-Enter DOM read-back checks for NEW appearance
-        before_same_text_dom = sum(
-            1 for item in snap_before["dom_items"]
-            if _comment_text_matches(item.get("text") or "", text)
-        )
+        if is_reply:
+            before_same_text_dom = count_matching_all_dom_comments(cdp, text, item_nonce=item_nonce)
+        else:
+            before_same_text_dom = sum(
+                1 for item in snap_before["dom_items"]
+                if _comment_text_matches(item.get("text") or "", text)
+            )
 
         # Arm network capture & press Enter
         cdp.events.clear()
@@ -2598,6 +3913,7 @@ def run_comment(
 
         # Dual-verification wait loop (publish XHR receipt + visible comment-list DOM read-back)
         publish_res: Optional[Dict[str, Any]] = None
+        toast_text = ""
         dom_matched = False
         post_safety: Dict[str, Any] = {}
         post_drifted = False
@@ -2611,14 +3927,18 @@ def run_comment(
                 publish_res = net.publish_responses[-1]
                 got_xhr_ts = time.time()
                 if publish_res.get("status_code") not in (None, 0):
-                    time.sleep(0.5)
+                    time.sleep(0.35)
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
                     break
 
-            snap_now = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
-            after_same_text_dom = sum(
-                1 for item in snap_now["dom_items"]
-                if _comment_text_matches(item.get("text") or "", text)
-            )
+            if is_reply:
+                after_same_text_dom = count_matching_all_dom_comments(cdp, text, item_nonce=item_nonce)
+            else:
+                snap_now = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
+                after_same_text_dom = sum(
+                    1 for item in snap_now["dom_items"]
+                    if _comment_text_matches(item.get("text") or "", text)
+                )
             if after_same_text_dom > before_same_text_dom:
                 dom_matched = True
 
@@ -2631,11 +3951,16 @@ def run_comment(
         net.collect(cdp, include_unfinished_publish=True)
         if net.publish_responses:
             publish_res = net.publish_responses[-1]
+        if not toast_text and (not publish_res or publish_res.get("status_code") != 0):
+            toast_text = cdpmod.capture_visible_toast(cdp)
         snap_post = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
-        after_same_text_dom = sum(
-            1 for item in snap_post["dom_items"]
-            if _comment_text_matches(item.get("text") or "", text)
-        )
+        if is_reply:
+            after_same_text_dom = count_matching_all_dom_comments(cdp, text, item_nonce=item_nonce)
+        else:
+            after_same_text_dom = sum(
+                1 for item in snap_post["dom_items"]
+                if _comment_text_matches(item.get("text") or "", text)
+            )
         if after_same_text_dom > before_same_text_dom:
             dom_matched = True
 
@@ -2649,13 +3974,15 @@ def run_comment(
             post_captcha=bool(post_safety.get("captcha_detected")),
             post_login_expired=bool(post_safety.get("login_expired")),
             post_drifted=post_drifted,
+            toast_text=toast_text,
+            action=ledger_action_type,
         )
 
         # Persist outcome in douyin_actions ledger
         da.mark(
             task_id,
-            aweme_id,
-            "comment",
+            ledger_target_key,
+            ledger_action_type,
             outcome["ledger_status"],
             cid=outcome["cid"],
             detail=outcome["reason"],
@@ -2684,16 +4011,27 @@ def run_comment(
             "sent": True,
             "aweme_id": aweme_id,
             "task_id": task_id,
+            "reply_to": reply_to or None,
+            "reply_target": reply_target_info,
+            "reply_mode": reply_mode_info,
+            "ledger_target": ledger_target_key,
+            "ledger_action_type": ledger_action_type,
             "page_type": page_type,
             "url": post_url,
             "drifted": post_drifted,
             "cid": outcome["cid"],
+            "reply_id": outcome.get("reply_id"),
             "ledger_status": outcome["ledger_status"],
             "xhr_confirmed": outcome["xhr_confirmed"],
             "dom_confirmed": outcome["dom_confirmed"],
             "dual_verified": outcome["dual_verified"],
             "rate_limited": bool(outcome.get("rate_limited", False)),
             "reason": outcome["reason"],
+            "error_code": outcome.get("error_code"),
+            "error_category": outcome.get("error_category"),
+            "human_message": outcome.get("human_message", ""),
+            "retryable": bool(outcome.get("retryable", False)),
+            "toast_text": outcome.get("toast_text", ""),
             "claim": claim_res,
             "publish_xhr": publish_res,
             "publish_requests": net.publish_requests,
@@ -2714,13 +4052,13 @@ def run_comment(
         return result_payload, result_code
 
     except Exception as e:
-        if claimed_row and task_id and aweme_id:
+        if claimed_row and task_id and ledger_target_key:
             try:
                 fallback_status = da.STATUS_UNKNOWN_NEED_AUDIT if enter_dispatched else da.STATUS_FAILED_DEFINITE
                 da.mark(
                     task_id,
-                    aweme_id,
-                    "comment",
+                    ledger_target_key,
+                    ledger_action_type,
                     fallback_status,
                     detail=f"exception:{repr(e)[:200]}",
                     db_path=db_path,
@@ -2734,11 +4072,17 @@ def run_comment(
             "error": repr(e)[:300],
             "aweme_id": aweme_id,
             "task_id": task_id,
+            "reply_to": reply_to or None,
+            "ledger_target": ledger_target_key or None,
+            "ledger_action_type": ledger_action_type,
             "ledger_status": (da.STATUS_UNKNOWN_NEED_AUDIT if enter_dispatched else da.STATUS_FAILED_DEFINITE) if claimed_row else None,
         }, EXIT_UNKNOWN_AUDIT if (claimed_row and enter_dispatched) else EXIT_RUNTIME_ERR)
         return result_payload, result_code
 
     finally:
+        for _nonce in (input_nonce, reply_btn_nonce, item_nonce):
+            if _nonce:
+                cdpmod.clear_element_tag(cdp, _nonce)
         if not getattr(args, "no_park", False):
             try:
                 park_info = park_work_and_refocus_chat(cdp, cdp.target_id)
@@ -2758,6 +4102,11 @@ def add_comment_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--target", dest="target_opt", default=None, help="目标作品 aweme_id 或 URL")
     parser.add_argument("--text", dest="text_opt", default=None, help="评论文本")
     parser.add_argument("--task-id", default="", help="幂等账本 task_id（--send 时必填；dry-run 时用于只读预检）")
+    parser.add_argument(
+        "--reply-to",
+        default="",
+        help="楼中楼回复指定评论（支持 cid、'作者:片段'、作者昵称或评论文本片段）",
+    )
     parser.add_argument("--type", choices=["auto", "note", "video"], default="auto", help="作品页类型提示（默认 auto）")
 
     mode_group = parser.add_mutually_exclusive_group()

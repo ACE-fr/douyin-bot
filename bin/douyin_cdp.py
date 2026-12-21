@@ -28,7 +28,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import websocket
+try:
+    import websocket  # type: ignore
+except ImportError:
+    websocket = None  # type: ignore
 
 CDP_HTTP = "http://127.0.0.1:9222"
 CHAT_URL = "https://www.douyin.com/chat"
@@ -61,11 +64,238 @@ SENSITIVE_PATTERNS = [
 
 CAPTCHA_MSG_RE = re.compile(r"验证|滑块|安全|风控|登录|未登录|请先登录", re.IGNORECASE)
 RATE_LIMIT_MSG_RE = re.compile(
-    r"频繁|太快|稍后再试|操作过快|休息一下|限流|rate\s*limit|too\s*fast|too\s*many",
+    r"频繁|太快|手速|稍后再试|操作过快|休息一下|限流|rate\s*limit|too\s*fast|too\s*many",
     re.IGNORECASE,
 )
 AUTH_ERROR_CODES = {8, 9, 2002, 2003, 2145, 2146, 3001, 3002, 10008, 10009}
-RATE_LIMIT_ERROR_CODES = {2032, 2154, 2155, 2166, 3002057, 3002060}
+RATE_LIMIT_ERROR_CODES = {2032, 2154, 2155, 2166, 3002057, 3002060, 3009007, 3009008}
+
+_EXPLICIT_CAPTCHA_RE = re.compile(
+    r"滑块|安全验证|安全校验|人机验证|请完成.*验证|验证后继续|请验证|触发验证|captcha",
+    re.IGNORECASE,
+)
+_CAPTCHA_VERIFY_RE = re.compile(
+    r"滑块|安全验证|安全校验|人机|风控|请完成.*验证|验证后继续|验证码|验证|captcha|verify",
+    re.IGNORECASE,
+)
+_AUTH_LOGIN_RE = re.compile(
+    r"扫码登录|验证码登录|未登录|请先登录|请登录|重新登录|登录过期|登录失效|登录已失效|"
+    r"账号异常|session\s*expired|login\s*required|not\s*log(?:ged)?\s*in",
+    re.IGNORECASE,
+)
+_PERMISSION_TEXT_RE = re.compile(
+    r"关闭评论|限制评论|评论权限|仅好友|仅互关|互关朋友|不能评论|无法评论|不允许评论|"
+    r"禁止评论|作者已关闭|作者限制|无权(?:评论|操作)|评论已关闭|permission\s*denied",
+    re.IGNORECASE,
+)
+_BLOCKED_PRIVACY_RE = re.compile(
+    r"拉黑|黑名单|隐私设置|私密账号|对方设置|已将你|无法关注|无法私信|无法互动|blocked|privacy",
+    re.IGNORECASE,
+)
+_CONTENT_BLOCKED_RE = re.compile(
+    r"敏感词|敏感内容|违规|违禁|审核|不符合.*规范|包含不当|内容.*限制|友善发言|不合规|"
+    r"社区规范|content\s*blocked|sensitive",
+    re.IGNORECASE,
+)
+_TARGET_MISSING_RE = re.compile(
+    r"不存在|已删除|已被删除|找不到了|已下架|不可见|作品已失效|not\s*found|deleted",
+    re.IGNORECASE,
+)
+
+DOUYIN_ERROR_MAP: Dict[int, Dict[str, Any]] = {
+    # Comment permission / restriction
+    3002123: {
+        "error_category": "permission_denied",
+        "human_message": "作者限制评论（仅好友/部分用户可评或该作品已限制评论）",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002122: {
+        "error_category": "permission_denied",
+        "human_message": "作者已关闭或限制评论",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002124: {
+        "error_category": "permission_denied",
+        "human_message": "作者已关闭或限制评论",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002039: {
+        "error_category": "permission_denied",
+        "human_message": "作者已关闭或限制评论",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    2149: {
+        "error_category": "permission_denied",
+        "human_message": "作者已关闭或限制评论",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    # Content moderation / sensitive content
+    3002043: {
+        "error_category": "content_blocked",
+        "human_message": "评论内容触发平台审核限制，请调整文案",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002044: {
+        "error_category": "content_blocked",
+        "human_message": "评论内容触发平台审核限制，请调整文案",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002050: {
+        "error_category": "content_blocked",
+        "human_message": "评论内容触发平台审核限制，请调整文案",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    # Blocked / privacy by target user
+    2053: {
+        "error_category": "blocked_by_user",
+        "human_message": "由于对方隐私或拉黑设置，当前无法互动",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    2150: {
+        "error_category": "blocked_by_user",
+        "human_message": "由于对方隐私或拉黑设置，当前无法互动",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    2151: {
+        "error_category": "blocked_by_user",
+        "human_message": "由于对方隐私或拉黑设置，当前无法互动",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    # Target missing / deleted
+    3002001: {
+        "error_category": "target_missing",
+        "human_message": "目标作品或评论不存在/已被删除",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002002: {
+        "error_category": "target_missing",
+        "human_message": "目标作品或评论不存在/已被删除",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    # Rate limited
+    2032: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    2154: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    2155: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    2166: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002057: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3002060: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3009007: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    3009008: {
+        "error_category": "rate_limited",
+        "human_message": "操作过于频繁触发限流，请稍后再试",
+        "retryable": False,
+        "pause_for_human": False,
+    },
+    # Auth required
+    8: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    9: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    2002: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    2003: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    2145: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    2146: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    3001: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    3002: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    10008: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+    10009: {
+        "error_category": "auth_required",
+        "human_message": "登录态失效或需要重新登录",
+        "retryable": False,
+        "pause_for_human": True,
+    },
+}
 
 KEY_SPECS: Dict[str, Tuple[str, int]] = {
     "Enter": ("Enter", 13),
@@ -106,6 +336,251 @@ def sanitize_surrogates(obj: Any) -> Any:
 def out_json(obj: Any, code: int = 0) -> None:
     print(json.dumps(sanitize_surrogates(obj), ensure_ascii=False))
     sys.exit(code)
+
+
+def emit_heartbeat(
+    stage: str,
+    elapsed_s: float,
+    detail: str = "",
+    enabled: bool = True,
+) -> None:
+    """Write a progress heartbeat line to stderr only (never stdout)."""
+    if not enabled:
+        return
+    clean_stage = str(sanitize_surrogates(stage or "")).strip()
+    clean_detail = str(sanitize_surrogates(detail or "")).strip()
+    try:
+        elapsed_val = float(elapsed_s)
+    except (ValueError, TypeError):
+        elapsed_val = 0.0
+    line = f"[douyin-ctl] {elapsed_val:.1f}s {clean_stage}"
+    if clean_detail:
+        line = f"{line} {clean_detail}"
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _format_heuristic_message(base_msg: str, detail: str) -> str:
+    d = (detail or "").strip()[:120]
+    if not d or d == base_msg or d in base_msg:
+        return base_msg
+    return f"{base_msg}（{d}）"
+
+
+def translate_douyin_error(
+    status_code: Any,
+    status_msg: str = "",
+    toast_text: str = "",
+    action: str = "",
+) -> Dict[str, Any]:
+    """
+    Translate a Douyin API status_code + status_msg + visible toast text into a structured,
+    human-readable error descriptor.
+    """
+    code: Optional[int] = None
+    if status_code is not None and not isinstance(status_code, bool):
+        try:
+            code = int(str(status_code).strip())
+        except (ValueError, TypeError):
+            code = None
+
+    clean_msg = str(sanitize_surrogates(status_msg or "")).strip()
+    clean_toast = str(sanitize_surrogates(toast_text or "")).strip()
+    clean_action = str(sanitize_surrogates(action or "")).strip()
+    combined = " ".join(p for p in (clean_msg, clean_toast) if p).strip()
+    detail_fallback = clean_toast or clean_msg
+
+    if code is not None and code in DOUYIN_ERROR_MAP:
+        entry = DOUYIN_ERROR_MAP[code]
+        if not entry["pause_for_human"] and combined and _EXPLICIT_CAPTCHA_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "captcha_required",
+                "human_message": _format_heuristic_message(
+                    "触发平台安全验证/风控，需要人工介入处理", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": True,
+                "toast_text": clean_toast,
+            }
+        return {
+            "error_code": code,
+            "error_category": str(entry["error_category"]),
+            "human_message": str(entry["human_message"]),
+            "retryable": bool(entry["retryable"]),
+            "pause_for_human": bool(entry["pause_for_human"]),
+            "toast_text": clean_toast,
+        }
+
+    if combined:
+        if _EXPLICIT_CAPTCHA_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "captcha_required",
+                "human_message": _format_heuristic_message(
+                    "触发平台安全验证/风控，需要人工介入处理", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": True,
+                "toast_text": clean_toast,
+            }
+        if _AUTH_LOGIN_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "auth_required",
+                "human_message": _format_heuristic_message(
+                    "登录态失效或需要重新登录", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": True,
+                "toast_text": clean_toast,
+            }
+        if _CAPTCHA_VERIFY_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "captcha_required",
+                "human_message": _format_heuristic_message(
+                    "触发平台安全验证/风控，需要人工介入处理", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": True,
+                "toast_text": clean_toast,
+            }
+        if RATE_LIMIT_MSG_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "rate_limited",
+                "human_message": _format_heuristic_message(
+                    "操作过于频繁触发限流，请稍后再试", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": False,
+                "toast_text": clean_toast,
+            }
+        if _PERMISSION_TEXT_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "permission_denied",
+                "human_message": _format_heuristic_message(
+                    "作者已关闭或限制评论", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": False,
+                "toast_text": clean_toast,
+            }
+        if _BLOCKED_PRIVACY_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "blocked_by_user",
+                "human_message": _format_heuristic_message(
+                    "由于对方隐私或拉黑设置，当前无法互动", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": False,
+                "toast_text": clean_toast,
+            }
+        if _CONTENT_BLOCKED_RE.search(combined):
+            return {
+                "error_category": "content_blocked",
+                "error_code": code,
+                "human_message": _format_heuristic_message(
+                    "评论内容触发平台审核限制，请调整文案", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": False,
+                "toast_text": clean_toast,
+            }
+        if _TARGET_MISSING_RE.search(combined):
+            return {
+                "error_code": code,
+                "error_category": "target_missing",
+                "human_message": _format_heuristic_message(
+                    "目标作品或评论不存在/已被删除", detail_fallback
+                ),
+                "retryable": False,
+                "pause_for_human": False,
+                "toast_text": clean_toast,
+            }
+        return {
+            "error_code": code,
+            "error_category": "unknown",
+            "human_message": detail_fallback[:160],
+            "retryable": False,
+            "pause_for_human": False,
+            "toast_text": clean_toast,
+        }
+
+    if code == 0:
+        return {
+            "error_code": 0,
+            "error_category": "none",
+            "human_message": "",
+            "retryable": False,
+            "pause_for_human": False,
+            "toast_text": clean_toast,
+        }
+
+    prefix = f"{clean_action}操作" if clean_action else "操作"
+    if code is not None:
+        fallback_msg = f"{prefix}被平台拒绝（错误码 {code}）"
+    else:
+        fallback_msg = f"{prefix}被平台拒绝（未知错误）"
+    return {
+        "error_code": code,
+        "error_category": "unknown",
+        "human_message": fallback_msg,
+        "retryable": False,
+        "pause_for_human": False,
+        "toast_text": clean_toast,
+    }
+
+
+def capture_visible_toast(cdp: Optional["CDPClient"]) -> str:
+    """
+    Non-throwing JS probe reading visible Douyin toast/alert text from the active page.
+    Sanitizes lone UTF-16 surrogates and deduplicates nested wrapper matches.
+    """
+    if cdp is None:
+        return ""
+    try:
+        raw = cdp.eval_js(
+            """(() => {
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 720;
+                const sels = '.semi-toast, .semi-toast-content, [role="alert"], [class*="toast"], [class*="Toast"], [class*="ux-toast"]';
+                const nodes = [...document.querySelectorAll(sels)];
+                const cands = [];
+                for (const el of nodes) {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 10 || r.height <= 10) continue;
+                    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+                    const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (txt.length < 2 || txt.length > 200) continue;
+                    cands.push({txt, area: r.width * r.height});
+                }
+                cands.sort((a, b) => a.area - b.area);
+                const out = [];
+                for (const c of cands) {
+                    if (out.some(prev => prev === c.txt || prev.includes(c.txt) || c.txt.includes(prev))) {
+                        continue;
+                    }
+                    out.push(c.txt);
+                    if (out.length >= 3) break;
+                }
+                return out.join(' | ');
+            })()""",
+            timeout=3.0,
+        )
+    except Exception:
+        return ""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    clean = str(sanitize_surrogates(raw))
+    return re.sub(r"\s+", " ", clean).strip()[:200]
 
 
 def is_chat_url(url: str) -> bool:
@@ -413,6 +888,8 @@ class CDPClient:
         target_id: str = "",
         tab_url: str = "",
     ):
+        if websocket is None:
+            raise RuntimeError("Missing 'websocket-client' package; install via requirements.txt")
         self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
         self.seq = 0
         self.events: List[Dict[str, Any]] = []
@@ -451,6 +928,7 @@ class CDPClient:
             pass
 
     def pump_events(self, duration: float = 0.25) -> None:
+        ws_timeout_exc = getattr(websocket, "WebSocketTimeoutException", TimeoutError)
         end = time.time() + duration
         while time.time() < end:
             rem = max(0.03, end - time.time())
@@ -460,7 +938,7 @@ class CDPClient:
                 msg = json.loads(raw)
                 if "method" in msg:
                     self.events.append(msg)
-            except websocket.WebSocketTimeoutException:
+            except ws_timeout_exc:
                 break
             except Exception:
                 break
@@ -614,6 +1092,149 @@ def get_chat_tab(create_if_missing: bool = True) -> Dict[str, Any]:
     if not create_if_missing:
         raise RuntimeError("No chat tab found")
     return _create_tab(CHAT_URL)
+
+
+def ensure_chat_tab(
+    wait_hydrated: bool = True,
+    timeout: float = 12.0,
+    poll_interval: float = 0.25,
+) -> Dict[str, Any]:
+    """
+    Ensure a dedicated Douyin /chat tab exists and (when wait_hydrated=True) wait until
+    its DOM layout is hydrated or a login/captcha safety condition is detected.
+    """
+    t0 = time.time()
+    created = False
+    try:
+        pages = list_page_tabs()
+        chat_pages = [t for t in pages if is_chat_url(t.get("url", ""))]
+        if chat_pages:
+            tab = chat_pages[0]
+        else:
+            tab = _create_tab(CHAT_URL)
+            created = True
+    except Exception as exc:
+        return {
+            "ok": False,
+            "created": created,
+            "hydrated": False,
+            "safety_hit": False,
+            "target_id": "",
+            "url": "",
+            "ms": round((time.time() - t0) * 1000, 1),
+            "error": str(sanitize_surrogates(str(exc)))[:200],
+        }
+
+    target_id = str(tab.get("id") or "")
+    url = str(tab.get("url") or CHAT_URL)
+    ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+
+    if not wait_hydrated:
+        return {
+            "ok": bool(target_id),
+            "created": created,
+            "hydrated": False,
+            "safety_hit": False,
+            "target_id": target_id,
+            "url": url,
+            "ms": round((time.time() - t0) * 1000, 1),
+        }
+
+    if not ws_url:
+        return {
+            "ok": False,
+            "created": created,
+            "hydrated": False,
+            "safety_hit": False,
+            "target_id": target_id,
+            "url": url,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "error": "missing_ws_url",
+        }
+
+    hydrated = False
+    safety_hit = False
+    probe_js = """(() => {
+        const readyState = document.readyState || '';
+        const href = location.href || '';
+        const isChatPath = location.pathname === '/chat' || location.pathname.startsWith('/chat/');
+        const body = document.body ? Array.from(String(document.body.innerText || '')).slice(0, 3000).join('') : '';
+        const hasCaptcha = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证|验证后继续访问/.test(body);
+        const hasLoginModal = /扫码登录|验证码登录|登录后免费畅享/.test(body)
+            && !document.querySelector('[data-e2e=user-info]')
+            && !document.querySelector('.messageMessageListlist');
+        const hasMsgList = Boolean(document.querySelector('.messageMessageListlist, [class*="messageList"], [class*="MessageList"]'));
+        const hasComposer = Boolean(document.querySelector('.messageEditorinputArea, [contenteditable="true"], textarea'));
+        const hasConvContainer = Boolean(document.querySelector('[class*="conversation"], [class*="Conversation"], [class*="chat-list"], [class*="ChatList"], [class*="im-panel"], [class*="session"]'));
+        const hasLeftRows = [...document.querySelectorAll('div,li')].some(e => {
+            const r = e.getBoundingClientRect();
+            return r.left >= 0 && r.left < 360 && r.top >= 40 && r.width >= 160 && r.height >= 44 && r.height <= 110 && (e.innerText || '').trim().length > 0;
+        });
+        const layoutReady = Boolean(hasMsgList || hasComposer || hasConvContainer || hasLeftRows);
+        return {
+            ready_state: readyState,
+            url: href,
+            is_chat_path: isChatPath,
+            layout_ready: layoutReady,
+            safety_hit: Boolean(hasCaptcha || hasLoginModal),
+        };
+    })()"""
+
+    deadline = time.time() + max(0.1, float(timeout))
+    sleep_step = max(0.01, float(poll_interval))
+    cdp: Optional[CDPClient] = None
+    try:
+        cdp = CDPClient(
+            ws_url,
+            timeout=min(8.0, max(2.0, float(timeout))),
+            role="chat",
+            target_id=target_id,
+            tab_url=url,
+        )
+        while True:
+            try:
+                probe = cdp.eval_js(probe_js, timeout=4.0) or {}
+                if probe.get("url"):
+                    url = str(probe["url"])
+                if probe.get("safety_hit"):
+                    safety_hit = True
+                    break
+                if (
+                    probe.get("ready_state") == "complete"
+                    and probe.get("is_chat_path")
+                    and probe.get("layout_ready")
+                ):
+                    hydrated = True
+                    break
+            except Exception:
+                pass
+            if time.time() >= deadline:
+                break
+            time.sleep(min(sleep_step, max(0.01, deadline - time.time())))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "created": created,
+            "hydrated": False,
+            "safety_hit": False,
+            "target_id": target_id,
+            "url": url,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "error": str(sanitize_surrogates(str(exc)))[:200],
+        }
+    finally:
+        if cdp is not None:
+            cdp.close()
+
+    return {
+        "ok": bool(target_id and (hydrated or safety_hit or is_chat_url(url))),
+        "created": created,
+        "hydrated": hydrated,
+        "safety_hit": safety_hit,
+        "target_id": target_id,
+        "url": url,
+        "ms": round((time.time() - t0) * 1000, 1),
+    }
 
 
 def get_work_tab(create_if_missing: bool = True) -> Dict[str, Any]:

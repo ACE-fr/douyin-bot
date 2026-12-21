@@ -1,12 +1,16 @@
 #!/opt/seestars/venv/bin/python
-"""Offline unit tests for douyin_browse.py (feed/profile/search/engage)."""
+"""Offline unit tests for douyin_browse.py (feed/profile/search/notifications/follow/engage)."""
 import argparse
+import contextlib
+import io
 import sys
+import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
+import douyin_actions as da
 import douyin_browse as dbrowse
 import douyin_cdp as cdpmod
 
@@ -19,7 +23,30 @@ class TestDouyinBrowsePure(unittest.TestCase):
         with self.assertRaises(ValueError):
             dbrowse.normalize_profile_url("https://www.douyin.com/chat")
 
-    def test_extract_works_from_post_and_search_payloads(self):
+    def test_normalize_follow_target(self):
+        url, uid = dbrowse.normalize_follow_target("MS4wLjABAAAA_test_creator_01")
+        self.assertEqual(url, "https://www.douyin.com/user/MS4wLjABAAAA_test_creator_01")
+        self.assertEqual(uid, "MS4wLjABAAAA_test_creator_01")
+
+        url2, uid2 = dbrowse.normalize_follow_target(
+            "https://www.douyin.com/user/MS4wLjABAAAA_test_creator_02?from_tab_name=main"
+        )
+        self.assertEqual(url2, "https://www.douyin.com/user/MS4wLjABAAAA_test_creator_02")
+        self.assertEqual(uid2, "MS4wLjABAAAA_test_creator_02")
+
+        url3, uid3 = dbrowse.normalize_follow_target("/user/MS4wLjABAAAA_test_creator_03")
+        self.assertEqual(url3, "https://www.douyin.com/user/MS4wLjABAAAA_test_creator_03")
+        self.assertEqual(uid3, "MS4wLjABAAAA_test_creator_03")
+
+        for bad in (
+            "", "self", "/user/self", "https://www.douyin.com/user/self",
+            "https://www.douyin.com/chat", "https://example.com/user/abc123456",
+            "https://www.douyin.com/video/7000000000000000001", "short",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                dbrowse.normalize_follow_target(bad)
+
+    def test_extract_works_from_post_and_search_payloads_enriched(self):
         post_pl = [{
             "aweme_list": [
                 {
@@ -29,7 +56,11 @@ class TestDouyinBrowsePure(unittest.TestCase):
                     "is_top": True,
                     "user_digged": 1,
                     "collect_stat": 0,
-                    "author": {"nickname": "测试作者"},
+                    "author": {
+                        "nickname": "测试作者",
+                        "sec_uid": "MS4wLjABAAAA_author_01",
+                        "unique_id": "creator_demo_01",
+                    },
                     "statistics": {"digg_count": 11000, "comment_count": 236, "collect_count": 1500},
                 },
                 {
@@ -45,24 +76,950 @@ class TestDouyinBrowsePure(unittest.TestCase):
         works = dbrowse.extract_works_from_post_payloads(post_pl, limit=5)
         self.assertEqual(len(works), 2)
         self.assertEqual(works[0]["type"], "video")
+        self.assertEqual(works[0]["author_sec_uid"], "MS4wLjABAAAA_author_01")
+        self.assertEqual(works[0]["author_unique_id"], "creator_demo_01")
         self.assertTrue(works[0]["is_top"])
         self.assertTrue(works[0]["is_liked"])
         self.assertFalse(works[0]["is_collected"])
         self.assertEqual(works[1]["type"], "note")
+        self.assertEqual(works[1]["author_sec_uid"], "")
+        self.assertEqual(works[1]["author_unique_id"], "")
         self.assertEqual(works[1]["url"], "https://www.douyin.com/note/7000000000000000002")
 
         search_pl = [{"data": [{"aweme_info": post_pl[0]["aweme_list"][0]}]}]
         sworks = dbrowse.extract_works_from_search_payloads(search_pl, limit=5)
         self.assertEqual(len(sworks), 1)
         self.assertEqual(sworks[0]["aweme_id"], "7000000000000000001")
+        self.assertEqual(sworks[0]["author_sec_uid"], "MS4wLjABAAAA_author_01")
+        self.assertEqual(sworks[0]["author_unique_id"], "creator_demo_01")
+
+    def test_user_search_xhr_parsing_and_exact_match(self):
+        payloads = [{
+            "status_code": 0,
+            "user_list": [
+                {
+                    "user_info": {
+                        "nickname": "DemoCreatorAlpha",
+                        "sec_uid": "MS4wLjABAAAA_user_001",
+                        "unique_id": "Alpha_ID_88",
+                        "short_id": "10088001",
+                        "uid": "100000001",
+                        "follower_count": 12500,
+                        "signature": "分享编程与摄影",
+                        "custom_verify": "优质科技创作者",
+                        "follow_status": 1,
+                        "follower_status": 1,
+                    }
+                },
+                {
+                    "user_info": {
+                        "nickname": "DemoCreatorAlpha高仿号",
+                        "sec_uid": "MS4wLjABAAAA_user_002",
+                        "unique_id": "fake_alpha_99",
+                        "short_id": "10088002",
+                        "uid": "100000002",
+                        "follower_count": 42,
+                        "signature": "",
+                        "custom_verify": "",
+                        "follow_status": 0,
+                        "follower_status": 0,
+                    }
+                },
+            ],
+        }]
+
+        # 1. Exact match by unique_id (case-insensitive)
+        u_by_uid = dbrowse.extract_users_from_search_payloads(payloads, query="alpha_id_88", limit=10)
+        self.assertEqual(len(u_by_uid), 2)
+        self.assertTrue(u_by_uid[0]["exact_match"])
+        self.assertEqual(u_by_uid[0]["exact_match_field"], "unique_id")
+        self.assertEqual(u_by_uid[0]["follow_status"], 2)
+        self.assertEqual(u_by_uid[0]["follow_label"], "互相关注")
+        self.assertEqual(u_by_uid[0]["verified"], "优质科技创作者")
+        self.assertEqual(u_by_uid[0]["profile_url"], "https://www.douyin.com/user/MS4wLjABAAAA_user_001")
+        self.assertFalse(u_by_uid[1]["exact_match"])
+        self.assertIsNone(u_by_uid[1]["exact_match_field"])
+        self.assertEqual(u_by_uid[1]["follow_status"], 0)
+
+        # 2. Exact match by short_id
+        u_by_sid = dbrowse.extract_users_from_search_payloads(payloads, query="10088002", limit=10)
+        self.assertFalse(u_by_sid[0]["exact_match"])
+        self.assertTrue(u_by_sid[1]["exact_match"])
+        self.assertEqual(u_by_sid[1]["exact_match_field"], "short_id")
+
+        # 3. Exact match by nickname (case-insensitive)
+        u_by_nick = dbrowse.extract_users_from_search_payloads(payloads, query="democreatoralpha", limit=10)
+        self.assertTrue(u_by_nick[0]["exact_match"])
+        self.assertEqual(u_by_nick[0]["exact_match_field"], "nickname")
+        self.assertFalse(u_by_nick[1]["exact_match"])
+
+        # 4. Embedded user card inside general search data[]
+        gen_payloads = [{
+            "data": [
+                {
+                    "type": 4,
+                    "user_list": [{
+                        "user_info": {
+                            "nickname": "嵌入式博主",
+                            "sec_uid": "MS4wLjABAAAA_embed_01",
+                            "unique_id": "embed_01",
+                            "short_id": "20001",
+                            "uid": "200001",
+                            "follower_count": 999,
+                            "follow_status": 1,
+                            "follower_status": 0,
+                        }
+                    }],
+                }
+            ]
+        }]
+        matched = dbrowse.extract_users_from_search_payloads(gen_payloads, query="embed_01", limit=5)
+        self.assertEqual(len(matched), 1)
+        self.assertTrue(matched[0]["exact_match"])
+        self.assertEqual(matched[0]["exact_match_field"], "unique_id")
+        self.assertEqual(matched[0]["follow_status"], 1)
+        self.assertEqual(matched[0]["follow_label"], "已关注")
+
+    def test_rich_profile_parsing_and_private_tab_detection(self):
+        prof_pl = [{
+            "status_code": 0,
+            "user": {
+                "nickname": "创作者样例",
+                "sec_uid": "MS4wLjABAAAA_prof_01",
+                "unique_id": "sample_uid_01",
+                "signature": "记录日常与技术",
+                "ip_location": "IP属地：上海",
+                "follower_count": 3200,
+                "following_count": 128,
+                "total_favorited": 45600,
+                "aweme_count": 64,
+                "follow_status": 1,
+                "follower_status": 0,
+                "show_favorite_list": False,
+            },
+        }]
+        prof = dbrowse.parse_profile_detail(prof_pl, dom_profile={"nickname": "DOM回退名"}, is_self=False)
+        self.assertEqual(prof["nickname"], "创作者样例")
+        self.assertEqual(prof["sec_uid"], "MS4wLjABAAAA_prof_01")
+        self.assertEqual(prof["unique_id"], "sample_uid_01")
+        self.assertEqual(prof["ip_location"], "IP属地：上海")
+        self.assertEqual(prof["follower_count"], 3200)
+        self.assertEqual(prof["following_count"], 128)
+        self.assertEqual(prof["total_favorited"], 45600)
+        self.assertEqual(prof["aweme_count"], 64)
+        self.assertEqual(prof["follow_status"], 1)
+        self.assertEqual(prof["follow_label"], "已关注")
+
+        # Self profile
+        prof_self = dbrowse.parse_profile_detail(
+            [],
+            dom_profile={"nickname": "我的测试主页", "unique_id": "my_id"},
+            is_self=True,
+        )
+        self.assertEqual(prof_self["nickname"], "我的测试主页")
+        self.assertIsNone(prof_self["follow_status"])
+        self.assertEqual(prof_self["follow_label"], "自己")
+
+        # Private likes via profile show_favorite_list=False
+        is_priv, msg = dbrowse.detect_private_tab("likes", [], profile_xhr_user=prof_pl[0]["user"])
+        self.assertTrue(is_priv)
+        self.assertIn("隐藏", msg)
+
+        # Private likes via XHR status_code != 0
+        is_priv2, msg2 = dbrowse.detect_private_tab("likes", [{"status_code": 2150, "status_msg": "喜欢列表仅自己可见"}])
+        self.assertTrue(is_priv2)
+        self.assertIn("仅自己可见", msg2)
+
+        # Private favorites via DOM notice
+        is_priv3, msg3 = dbrowse.detect_private_tab("favorites", [], dom_notice="由于该用户隐私设置，收藏内容不可见")
+        self.assertTrue(is_priv3)
+        self.assertIn("不可见", msg3)
+
+        # Private likes via profile favorite_permission == 1 or tab lock icon (other user)
+        is_priv_perm, _ = dbrowse.detect_private_tab("likes", [], profile_xhr_user={"favorite_permission": 1}, is_self=False)
+        self.assertTrue(is_priv_perm)
+        is_priv_lock, _ = dbrowse.detect_private_tab("likes", [], has_lock_icon=True, is_self=False)
+        self.assertTrue(is_priv_lock)
+
+        # Own profile (/user/self): lock icon + show_favorite_list=False MUST NOT be treated as private!
+        is_self_priv, _ = dbrowse.detect_private_tab(
+            "likes",
+            [],
+            profile_xhr_user={"show_favorite_list": False, "favorite_permission": 1},
+            has_lock_icon=True,
+            is_self=True,
+        )
+        self.assertFalse(is_self_priv)
+
+        # Article type (aweme_type=163) parsed cleanly
+        art = dbrowse.parse_aweme_item_dict({
+            "aweme_id": "7000000000000000099",
+            "aweme_type": 163,
+            "desc": "长图文示例标题",
+            "author": {"nickname": "专栏作者", "sec_uid": "MS4wLjAB_art_1", "unique_id": "art_uid"},
+            "statistics": {"digg_count": 120},
+        })
+        self.assertEqual(art["type"], "article")
+        self.assertEqual(art["url"], "https://www.douyin.com/article/7000000000000000099")
+
+        # Public posts never marked private
+        is_priv4, _ = dbrowse.detect_private_tab("posts", [], dom_notice="私密")
+        self.assertFalse(is_priv4)
+
+    def test_notifications_xhr_parsing_and_filtering(self):
+        payloads = [{
+            "status_code": 0,
+            "total_unread": 3,
+            "notice_list_v2": [
+                {
+                    "nid_str": "n_like_1",
+                    "type": 41,
+                    "create_time": 1700000100,
+                    "has_read": False,
+                    "digg": {
+                        "from_user": [{"nickname": "粉丝甲", "sec_uid": "MS4wLjAB_f1", "unique_id": "fan_01"}],
+                        "aweme": {"aweme_id": "7000000000000000001", "aweme_type": 0},
+                        "content": "赞了你的作品",
+                    },
+                },
+                {
+                    "nid_str": "n_comment_1",
+                    "type": 31,
+                    "create_time": 1700000200,
+                    "has_read": False,
+                    "comment": {
+                        "from_user": {"nickname": "粉丝乙", "sec_uid": "MS4wLjAB_f2", "unique_id": "fan_02"},
+                        "comment": {"cid": "7000000000000000111", "text": "拍得太好了！", "aweme_id": "7000000000000000002"},
+                        "aweme": {"aweme_id": "7000000000000000002", "aweme_type": 68, "images": [{"uri": "x"}]},
+                    },
+                },
+                {
+                    "nid_str": "n_at_1",
+                    "type": 45,
+                    "create_time": 1700000300,
+                    "has_read": True,
+                    "at": {
+                        "from_user": {"nickname": "粉丝丙", "sec_uid": "MS4wLjAB_f3", "unique_id": "fan_03"},
+                        "content": "@你 一起来看",
+                        "aweme": {"aweme_id": "7000000000000000003", "aweme_type": 0},
+                        "cid": "7000000000000000222",
+                    },
+                },
+                {
+                    "nid_str": "n_follow_1",
+                    "type": 33,
+                    "create_time": 1700000400,
+                    "has_read": False,
+                    "follow": {
+                        "from_user": {"nickname": "粉丝丁", "sec_uid": "MS4wLjAB_f4", "unique_id": "fan_04"},
+                        "content": "关注了你",
+                    },
+                },
+                # Duplicate notice_id should be deduped
+                {
+                    "nid_str": "n_follow_1",
+                    "type": 33,
+                    "create_time": 1700000400,
+                    "has_read": False,
+                    "follow": {
+                        "from_user": {"nickname": "粉丝丁", "sec_uid": "MS4wLjAB_f4", "unique_id": "fan_04"},
+                        "content": "关注了你",
+                    },
+                },
+                # type=9009 interactive_notice (recommend)
+                {
+                    "nid_str": "n_rec_1",
+                    "type": 9009,
+                    "create_time": 1700000500,
+                    "has_read": True,
+                    "interactive_notice": {
+                        "from_user": [{"nickname": "粉丝戊", "sec_uid": "MS4wLjAB_f5", "unique_id": "fan_05"}],
+                        "aweme": {"aweme_id": "7000000000000000004", "aweme_type": 0},
+                        "content": "",
+                        "title": {"title": "推荐了你的作品"},
+                    },
+                },
+            ],
+        }]
+
+        res_all = dbrowse.extract_notifications_from_payloads(payloads, category="all", limit=20)
+        self.assertEqual(res_all["unread_count"], 3)
+        self.assertEqual(len(res_all["items"]), 5)
+        self.assertEqual(res_all["items"][-1]["type"], "other")
+        self.assertEqual(res_all["items"][-1]["content"], "推荐了你的作品")
+
+        res_comment = dbrowse.extract_notifications_from_payloads(payloads, category="comment", limit=20)
+        self.assertEqual(len(res_comment["items"]), 1)
+        c_item = res_comment["items"][0]
+        self.assertEqual(c_item["type"], "comment")
+        self.assertEqual(c_item["from_user"]["nickname"], "粉丝乙")
+        self.assertEqual(c_item["cid"], "7000000000000000111")
+        self.assertEqual(c_item["work_url"], "https://www.douyin.com/note/7000000000000000002")
+        self.assertEqual(c_item["content"], "拍得太好了！")
+        self.assertTrue(c_item["is_unread"])
+
+        res_at_unread = dbrowse.extract_notifications_from_payloads(payloads, category="at", limit=20, unread_only=True)
+        self.assertEqual(len(res_at_unread["items"]), 0)
+
+        res_unread = dbrowse.extract_notifications_from_payloads(payloads, category="all", limit=2, unread_only=True)
+        self.assertEqual(len(res_unread["items"]), 2)
+        self.assertTrue(all(x["is_unread"] for x in res_unread["items"]))
+
+    def test_follow_state_evaluation_and_outcome_classification(self):
+        # Consistent not_following
+        st1 = dbrowse.evaluate_follow_state(
+            {"found": True, "text": "关注"},
+            profile_xhr={"follow_status": 0, "follower_status": 0},
+        )
+        self.assertEqual(st1["state"], "not_following")
+        self.assertTrue(st1["reliable"])
+        self.assertFalse(dbrowse.is_follow_state_satisfied(st1["state"], unfollow=False))
+        self.assertTrue(dbrowse.is_follow_state_satisfied(st1["state"], unfollow=True))
+
+        # Consistent mutual
+        st2 = dbrowse.evaluate_follow_state(
+            {"found": True, "text": "互相关注"},
+            profile_xhr={"follow_status": 1, "follower_status": 1},
+        )
+        self.assertEqual(st2["state"], "mutual")
+        self.assertTrue(dbrowse.is_follow_state_satisfied(st2["state"], unfollow=False))
+        self.assertFalse(dbrowse.is_follow_state_satisfied(st2["state"], unfollow=True))
+
+        # DOM vs XHR conflict -> unclear (MUST refuse blind toggle!)
+        st_conflict = dbrowse.evaluate_follow_state(
+            {"found": True, "text": "已关注"},
+            profile_xhr={"follow_status": 0, "follower_status": 0},
+        )
+        self.assertEqual(st_conflict["state"], "unclear")
+        self.assertFalse(st_conflict["reliable"])
+        self.assertIsNone(dbrowse.is_follow_state_satisfied(st_conflict["state"], unfollow=False))
+
+        # Outcome: dual verified follow (exercises real cdpmod.translate_douyin_error)
+        ok_out = dbrowse.classify_follow_outcome(
+            action_type="follow",
+            unfollow=False,
+            submit_res={"http_status": 200, "status_code": 0, "status_msg": "", "follow_status": 1},
+            submit_failures=[],
+            state_after={"state": "following"},
+        )
+        self.assertTrue(ok_out["ok"])
+        self.assertEqual(ok_out["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertTrue(ok_out["dual_verified"])
+        self.assertEqual(ok_out["exit_code"], cdpmod.EXIT_OK)
+
+        # Outcome: explicit backend rejection with real cdpmod.translate_douyin_error
+        rej_out = dbrowse.classify_follow_outcome(
+            action_type="follow",
+            unfollow=False,
+            submit_res={"http_status": 200, "status_code": 2053, "status_msg": "privacy_blocked"},
+            submit_failures=[],
+            state_after={"state": "not_following"},
+            toast_text="由于对方隐私设置，无法关注",
+        )
+        self.assertFalse(rej_out["ok"])
+        self.assertEqual(rej_out["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(rej_out["exit_code"], cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertEqual(rej_out["error_code"], 2053)
+        self.assertEqual(rej_out["error_category"], "blocked_by_user")
+        self.assertIn("隐私", rej_out["human_message"])
+        self.assertFalse(rej_out["retryable"])
+        self.assertEqual(rej_out["toast_text"], "由于对方隐私设置，无法关注")
+
+        # Outcome: auth error -> pause_for_human + EXIT_CAPTCHA_OR_AUTH
+        auth_out = dbrowse.classify_follow_outcome(
+            action_type="follow",
+            unfollow=False,
+            submit_res={"http_status": 200, "status_code": 8, "status_msg": "未登录"},
+            submit_failures=[],
+            state_after={"state": "not_following"},
+        )
+        self.assertFalse(auth_out["ok"])
+        self.assertTrue(auth_out["pause_for_human"])
+        self.assertEqual(auth_out["error_category"], "auth_required")
+        self.assertEqual(auth_out["exit_code"], cdpmod.EXIT_CAPTCHA_OR_AUTH)
+
+        # Outcome: ambiguous (no XHR & no DOM flip) -> UNKNOWN_NEED_AUDIT
+        amb_out = dbrowse.classify_follow_outcome(
+            action_type="follow",
+            unfollow=False,
+            submit_res=None,
+            submit_failures=[],
+            state_after={"state": "not_following"},
+        )
+        self.assertFalse(amb_out["ok"])
+        self.assertEqual(amb_out["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(amb_out["exit_code"], cdpmod.EXIT_UNKNOWN_AUDIT)
 
     def test_is_feed_item_live(self):
         self.assertTrue(dbrowse.is_feed_item_live({"has_live_el": True, "live_hint_text": ""}))
         self.assertTrue(dbrowse.is_feed_item_live({"has_live_el": False, "live_hint_text": "CCTV6 点击进入直播间"}))
         self.assertFalse(dbrowse.is_feed_item_live({"has_live_el": False, "live_hint_text": "正常短视频标题"}))
 
-    def test_engage_single_load_and_captcha_abort(self):
-        # 1. Clean single-load combo (like -> favorite -> comment): verifies reuse_if_loaded=True on steps 2 & 3!
+    def test_parse_chunked_search_stream_and_anchored_notice_regex(self):
+        # 1. Hex-length-framed chunked JSON from /aweme/v1/web/general/search/stream/
+        chunked_raw = (
+            '12a\r\n'
+            '{"status_code":0,"data":[{"aweme_info":{"aweme_id":"7000000000000000051","aweme_type":0,'
+            '"desc":"流式搜索测试","author":{"nickname":"流式作者","sec_uid":"MS4wLjAB_s1","unique_id":"stream_u1"},'
+            '"statistics":{"digg_count":99}}}]}\r\n'
+            '8f\r\n'
+            '{"status_code":0,"data":[{"user_list":[{"user_info":{"nickname":"流式用户","sec_uid":"MS4wLjAB_s2",'
+            '"unique_id":"stream_u2","follow_status":0}}]}]}\r\n'
+            '0\r\n\r\n'
+        )
+        parsed = dbrowse.parse_json_or_chunked_stream(chunked_raw)
+        self.assertEqual(len(parsed), 2)
+        works = dbrowse.extract_works_from_search_payloads(parsed, limit=5)
+        self.assertEqual(len(works), 1)
+        self.assertEqual(works[0]["author_sec_uid"], "MS4wLjAB_s1")
+        self.assertEqual(works[0]["author_unique_id"], "stream_u1")
+        users = dbrowse.extract_users_from_search_payloads(parsed, query="stream_u2", limit=5)
+        self.assertEqual(len(users), 1)
+        self.assertTrue(users[0]["exact_match"])
+
+        # 2. Anchored NOTIFICATIONS_URL_RE rejects sub-endpoints like /notice/count/
+        self.assertIsNotNone(dbrowse.NOTIFICATIONS_URL_RE.search(
+            "https://www.douyin.com/aweme/v1/web/notice/?notice_group=960&count=10&is_mark_read=1"
+        ))
+        self.assertIsNone(dbrowse.NOTIFICATIONS_URL_RE.search(
+            "https://www.douyin.com/aweme/v1/web/notice/count/?source=web"
+        ))
+        self.assertIsNone(dbrowse.NOTIFICATIONS_URL_RE.search(
+            "https://www.douyin.com/aweme/v1/web/notice/unread/"
+        ))
+        self.assertFalse(dbrowse._has_notice_list_payload([{"status_code": 0, "count": 5}]))
+        self.assertTrue(dbrowse._has_notice_list_payload([{"status_code": 0, "notice_list_v2": []}]))
+
+
+class _FakeCDPClient:
+    def __init__(self, url: str, target_id: str = "T_WORK"):
+        self.url = url
+        self.target_id = target_id
+        self.events = []
+        self.clicks = []
+        self.closed = False
+
+    def call(self, method, params=None, timeout=15.0):
+        if method == "Page.navigate" and params and params.get("url"):
+            self.url = params["url"]
+        return {}
+
+    def bring_to_front(self):
+        pass
+
+    def pause_media(self):
+        return 0
+
+    def pump_events(self, duration=0.25):
+        pass
+
+    def eval_js(self, expr, await_promise=False, timeout=15.0):
+        if expr.strip() == "location.href":
+            return self.url
+        return None
+
+    def human_click(self, x, y, **kwargs):
+        self.clicks.append((x, y))
+
+    def close(self):
+        self.closed = True
+
+
+class TestDouyinBrowseWorkflows(unittest.TestCase):
+    def _make_follow_args(self, **overrides):
+        base = {
+            "target": "MS4wLjABAAAA_target_01",
+            "unfollow": False,
+            "task_id": "task_follow_01",
+            "send": False,
+            "dry_run": False,
+            "audit_retry": False,
+            "max_attempts": 2,
+            "no_park": False,
+            "reuse_if_loaded": False,
+            "no_lock": True,
+        }
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_run_search_user_and_general_workflows(self):
+        # 1. User search returns structured users with exact_match
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/search/creator_demo?type=user")
+
+        class _FakeUserSearchNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["user_search"]:
+                    self.payloads["user_search"].append({
+                        "status_code": 0,
+                        "user_list": [
+                            {
+                                "user_info": {
+                                    "nickname": "示范达人",
+                                    "sec_uid": "MS4wLjABAAAA_demo_1",
+                                    "unique_id": "Creator_Demo",
+                                    "short_id": "88001",
+                                    "uid": "90001",
+                                    "follower_count": 5000,
+                                    "signature": "测试签名",
+                                    "custom_verify": "认证达人",
+                                    "follow_status": 0,
+                                }
+                            }
+                        ],
+                    })
+
+        ns_user = argparse.Namespace(keyword="creator_demo", search_type="user", limit=5, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park, \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeUserSearchNet):
+            res, code = dbrowse.run_search(ns_user)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["search_type"], "user")
+        self.assertEqual(res["source"], "xhr")
+        self.assertEqual(res["exact_match_count"], 1)
+        self.assertEqual(res["users"][0]["index"], 1)
+        self.assertTrue(res["users"][0]["exact_match"])
+        self.assertEqual(res["users"][0]["exact_match_field"], "unique_id")
+        mock_park.assert_called_once()
+
+        # 2. General search returns enriched works AND matched_users
+        fake_cdp2 = _FakeCDPClient("https://www.douyin.com/search/python?type=general")
+
+        class _FakeGenSearchNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["search"]:
+                    self.payloads["search"].append({
+                        "status_code": 0,
+                        "data": [
+                            {
+                                "user_list": [{
+                                    "user_info": {
+                                        "nickname": "Python讲师",
+                                        "sec_uid": "MS4wLjABAAAA_py_1",
+                                        "unique_id": "python",
+                                        "short_id": "12345",
+                                        "uid": "12345",
+                                        "follower_count": 2000,
+                                        "follow_status": 0,
+                                    }
+                                }],
+                            },
+                            {
+                                "aweme_info": {
+                                    "aweme_id": "7000000000000000010",
+                                    "aweme_type": 0,
+                                    "desc": "Python技巧合集",
+                                    "author": {
+                                        "nickname": "Python讲师",
+                                        "sec_uid": "MS4wLjABAAAA_py_1",
+                                        "unique_id": "python",
+                                    },
+                                    "statistics": {"digg_count": 321},
+                                }
+                            },
+                        ],
+                    })
+
+        ns_gen = argparse.Namespace(keyword="python", search_type="general", limit=5, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp2), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp2.url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeGenSearchNet):
+            res2, code2 = dbrowse.run_search(ns_gen)
+
+        self.assertEqual(code2, cdpmod.EXIT_OK)
+        self.assertEqual(res2["count"], 1)
+        self.assertEqual(res2["works"][0]["author_sec_uid"], "MS4wLjABAAAA_py_1")
+        self.assertEqual(res2["works"][0]["author_unique_id"], "python")
+        self.assertEqual(len(res2["matched_users"]), 1)
+        self.assertTrue(res2["matched_users"][0]["exact_match"])
+
+    def test_run_profile_rich_and_private_likes_tab(self):
+        prof_url = "https://www.douyin.com/user/MS4wLjABAAAA_priv_01"
+        fake_cdp = _FakeCDPClient(prof_url)
+
+        class _FakeProfileNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["profile"]:
+                    self.payloads["profile"].append({
+                        "status_code": 0,
+                        "user": {
+                            "nickname": "隐私测试博主",
+                            "sec_uid": "MS4wLjABAAAA_priv_01",
+                            "unique_id": "priv_demo_01",
+                            "signature": "简介文本",
+                            "ip_location": "IP属地：北京",
+                            "follower_count": 888,
+                            "following_count": 20,
+                            "total_favorited": 9999,
+                            "aweme_count": 12,
+                            "follow_status": 0,
+                            "show_favorite_list": False,
+                        },
+                    })
+                if not self.payloads["posts"]:
+                    self.payloads["posts"].append({"status_code": 0, "aweme_list": []})
+
+        ns = argparse.Namespace(target="MS4wLjABAAAA_priv_01", tab="likes", limit=10, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park, \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeProfileNet), \
+             mock.patch.object(dbrowse, "_read_profile_dom_info", return_value={"nickname": "隐私测试博主", "url": prof_url}), \
+             mock.patch.object(dbrowse, "_click_profile_tab", return_value={"found": True, "text": "喜欢"}), \
+             mock.patch.object(dbrowse, "_read_profile_tab_dom_works", return_value={"items": [], "notice_text": "该用户喜欢列表不可见", "url": prof_url}):
+            res, code = dbrowse.run_profile(ns)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["profile_name"], "隐私测试博主")
+        self.assertEqual(res["profile"]["ip_location"], "IP属地：北京")
+        self.assertEqual(res["profile"]["follower_count"], 888)
+        self.assertEqual(res["tab"], "likes")
+        self.assertTrue(res["tab_private"])
+        self.assertTrue(len(res["tab_message"]) > 0)
+        self.assertEqual(res["works"], [])
+        self.assertEqual(res["count"], 0)
+        mock_park.assert_called_once()
+
+    def test_run_profile_self_likes_ignores_owner_lock_icon(self):
+        prof_url = "https://www.douyin.com/user/self"
+        fake_cdp = _FakeCDPClient(prof_url)
+
+        class _FakeSelfLikesNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["profile"]:
+                    self.payloads["profile"].append({
+                        "status_code": 0,
+                        "user": {
+                            "nickname": "本人测试号",
+                            "sec_uid": "MS4wLjAB_self_1",
+                            "show_favorite_list": False,
+                            "favorite_permission": 1,
+                        },
+                    })
+                if not self.payloads["posts"]:
+                    self.payloads["posts"].append({"status_code": 0, "aweme_list": []})
+                if not self.payloads["likes"]:
+                    self.payloads["likes"].append({
+                        "status_code": 0,
+                        "has_more": 0,
+                        "aweme_list": [
+                            {"aweme_id": "7000000000000000061", "aweme_type": 0, "desc": "自己喜欢的视频", "author": {"nickname": "创作者X"}},
+                        ],
+                    })
+
+        ns = argparse.Namespace(target="self", tab="likes", limit=5, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeSelfLikesNet), \
+             mock.patch.object(dbrowse, "_read_profile_dom_info", return_value={"nickname": "本人测试号", "url": prof_url}), \
+             mock.patch.object(dbrowse, "_click_profile_tab", return_value={"found": True, "has_lock_icon": True, "text": "喜欢"}), \
+             mock.patch.object(dbrowse, "_read_profile_tab_dom_works", return_value={"items": [], "notice_text": "", "url": prof_url}):
+            res, code = dbrowse.run_profile(ns)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tab"], "likes")
+        self.assertFalse(res["tab_private"])
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["works"][0]["aweme_id"], "7000000000000000061")
+
+    def test_run_profile_favorites_tab_with_inertial_scroll(self):
+        prof_url = "https://www.douyin.com/user/self"
+        fake_cdp = _FakeCDPClient(prof_url)
+        scroll_calls = []
+
+        class _FakeFavNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["profile"]:
+                    self.payloads["profile"].append({
+                        "status_code": 0,
+                        "user": {"nickname": "测试本人", "sec_uid": "MS4wLjAB_self", "aweme_count": 5},
+                    })
+                if not self.payloads["posts"]:
+                    self.payloads["posts"].append({"status_code": 0, "aweme_list": []})
+                if len(scroll_calls) == 0 and not self.payloads["favorites"]:
+                    self.payloads["favorites"].append({
+                        "status_code": 0,
+                        "has_more": 1,
+                        "aweme_list": [
+                            {"aweme_id": "7000000000000000021", "aweme_type": 0, "desc": "收藏1", "author": {"nickname": "作者1"}},
+                        ],
+                    })
+                elif len(scroll_calls) >= 1 and len(self.payloads["favorites"]) < 2:
+                    self.payloads["favorites"].append({
+                        "status_code": 0,
+                        "has_more": 0,
+                        "aweme_list": [
+                            {"aweme_id": "7000000000000000022", "aweme_type": 0, "desc": "收藏2", "author": {"nickname": "作者2"}},
+                        ],
+                    })
+
+        def fake_scroll(cdp, delta_y=680, **kw):
+            scroll_calls.append(delta_y)
+            return {"ok": True, "moved": True, "reached_edge": False}
+
+        ns = argparse.Namespace(target="self", tab="favorites", limit=2, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+             mock.patch.object(dbrowse.cdpmod, "human_scroll", side_effect=fake_scroll), \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeFavNet), \
+             mock.patch.object(dbrowse, "_read_profile_dom_info", return_value={"nickname": "测试本人", "url": prof_url}), \
+             mock.patch.object(dbrowse, "_click_profile_tab", return_value={"found": True, "has_lock_icon": False, "text": "收藏"}), \
+             mock.patch.object(dbrowse, "_read_profile_tab_dom_works", return_value={"items": [], "notice_text": "", "url": prof_url}):
+            res, code = dbrowse.run_profile(ns)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertEqual(res["tab"], "favorites")
+        self.assertFalse(res["tab_private"])
+        self.assertEqual(res["count"], 2)
+        self.assertEqual([w["aweme_id"] for w in res["works"]], ["7000000000000000021", "7000000000000000022"])
+        self.assertEqual(len(scroll_calls), 1)
+
+    def test_run_notifications_workflow_work_tab_only(self):
+        fake_cdp = _FakeCDPClient("https://www.douyin.com/user/self")
+
+        class _FakeNotifNet(dbrowse.MultiNetworkCapture):
+            def collect(self, cdp, include_unfinished_submit=False):
+                if not self.payloads["notice"]:
+                    self.payloads["notice"].append({
+                        "status_code": 0,
+                        "total_unread": 2,
+                        "notice_list_v2": [
+                            {
+                                "nid_str": "nid_101",
+                                "type": 31,
+                                "create_time": 1700001000,
+                                "has_read": False,
+                                "comment": {
+                                    "from_user": {"nickname": "互动用户A", "sec_uid": "MS4wLjAB_a1", "unique_id": "u_a1"},
+                                    "comment": {"cid": "7000000000000000501", "text": "写得真清晰", "aweme_id": "7000000000000000005"},
+                                    "aweme": {"aweme_id": "7000000000000000005", "aweme_type": 0},
+                                },
+                            },
+                            {
+                                "nid_str": "nid_102",
+                                "type": 41,
+                                "create_time": 1700001100,
+                                "has_read": True,
+                                "digg": {
+                                    "from_user": [{"nickname": "互动用户B", "sec_uid": "MS4wLjAB_b1", "unique_id": "u_b1"}],
+                                    "aweme": {"aweme_id": "7000000000000000005", "aweme_type": 0},
+                                    "content": "赞了你的作品",
+                                },
+                            },
+                        ],
+                    })
+
+        ns = argparse.Namespace(category="comment", limit=20, unread_only=True, no_park=False)
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}) as mock_park, \
+             mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeNotifNet), \
+             mock.patch.object(dbrowse, "_trigger_notifications_panel", return_value={"found": True, "x": 1120.0, "y": 32.0}):
+            # Header hydration check returns True immediately
+            fake_cdp.eval_js = lambda expr, **kw: True
+            res, code = dbrowse.run_notifications(ns)
+
+        self.assertEqual(code, cdpmod.EXIT_OK)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["unread_count"], 2)
+        self.assertEqual(res["category"], "comment")
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["items"][0]["notice_id"], "nid_101")
+        self.assertEqual(res["items"][0]["cid"], "7000000000000000501")
+        self.assertTrue(res["items"][0]["is_unread"])
+        mock_park.assert_called_once()
+
+    def test_run_follow_gates_already_dryrun_send_unfollow_and_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            send_env = Path(td) / "send.env"
+            send_env.write_text("SEESTARS_ALLOW_SEND=0\n", encoding="utf-8")
+
+            # 1. --send without --task-id -> EXIT_INVALID_ARG
+            res, code = dbrowse.run_follow(
+                self._make_follow_args(send=True, task_id=""),
+                db_path=db_path,
+                send_env_file=send_env,
+            )
+            self.assertEqual(code, cdpmod.EXIT_INVALID_ARG)
+            self.assertEqual(res["error"], "missing_--task-id_required_for_--send")
+
+            # 2. --send with send.env closed -> EXIT_BLOCKED_GATE
+            res, code = dbrowse.run_follow(
+                self._make_follow_args(send=True, task_id="t1"),
+                db_path=db_path,
+                send_env_file=send_env,
+            )
+            self.assertEqual(code, cdpmod.EXIT_BLOCKED_GATE)
+            self.assertEqual(res["error"], "blocked_by_send_env")
+
+            # Open send.env for live workflow mocks
+            send_env.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+            sec_uid = "MS4wLjABAAAA_target_01"
+            prof_url = f"https://www.douyin.com/user/{sec_uid}"
+
+            # 3. Already following -> ZERO clicks, status="already", ledger marked CONFIRMED!
+            fake_cdp = _FakeCDPClient(prof_url)
+            with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp), \
+                 mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+                 mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+                 mock.patch.object(dbrowse, "_locate_follow_button_dom", return_value={"found": True, "text": "已关注", "source": "e2e", "rect": {"x": 100, "y": 200, "width": 80, "height": 36}}):
+                res, code = dbrowse.run_follow(
+                    self._make_follow_args(send=True, task_id="t_already"),
+                    db_path=db_path,
+                    send_env_file=send_env,
+                )
+            self.assertEqual(code, cdpmod.EXIT_OK)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "already")
+            self.assertFalse(res["clicked"])
+            self.assertEqual(fake_cdp.clicks, [])
+            row = da.get_action("t_already", sec_uid, "follow", db_path=db_path)
+            self.assertEqual(row["status"], da.STATUS_CONFIRMED)
+            self.assertEqual(row["attempt_count"], 0)
+
+            # 3B. --unfollow when already not_following -> ZERO clicks, status="already"
+            fake_cdp_u = _FakeCDPClient(prof_url)
+            with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp_u), \
+                 mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+                 mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+                 mock.patch.object(dbrowse, "_locate_follow_button_dom", return_value={"found": True, "text": "关注", "source": "e2e", "rect": {"x": 100, "y": 200, "width": 80, "height": 36}}):
+                res_u, code_u = dbrowse.run_follow(
+                    self._make_follow_args(unfollow=True, send=True, task_id="t_unfollow_already"),
+                    db_path=db_path,
+                    send_env_file=send_env,
+                )
+            self.assertEqual(code_u, cdpmod.EXIT_OK)
+            self.assertEqual(res_u["action"], "unfollow")
+            self.assertEqual(res_u["status"], "already")
+            self.assertEqual(fake_cdp_u.clicks, [])
+
+            # 4. Dry-run when not_following -> ZERO clicks, zero ledger writes, status="would_click"
+            fake_cdp2 = _FakeCDPClient(prof_url)
+            with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp2), \
+                 mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+                 mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+                 mock.patch.object(dbrowse, "_locate_follow_button_dom", return_value={"found": True, "text": "关注", "source": "e2e", "rect": {"x": 100, "y": 200, "width": 80, "height": 36}}), \
+                 mock.patch.object(dbrowse, "_prepare_follow_button_with_occlusion", return_value={"found": True, "source": "e2e", "click_point": {"x": 140.0, "y": 218.0}, "occlusion": {"ok": True}}):
+                res, code = dbrowse.run_follow(
+                    self._make_follow_args(send=False, dry_run=True, task_id="t_dry"),
+                    db_path=db_path,
+                    send_env_file=send_env,
+                )
+            self.assertEqual(code, cdpmod.EXIT_OK)
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["status"], "would_click")
+            self.assertEqual(fake_cdp2.clicks, [])
+            self.assertIsNone(da.get_action("t_dry", sec_uid, "follow", db_path=db_path))
+
+            # 5. Real --send -> single click + XHR confirmed + DOM flip -> CONFIRMED
+            fake_cdp3 = _FakeCDPClient(prof_url)
+            btn_states = [
+                {"found": True, "text": "关注"},
+                {"found": True, "text": "关注"},
+                {"found": True, "text": "关注"},
+                {"found": True, "text": "已关注"},
+                {"found": True, "text": "已关注"},
+            ]
+            btn_iter = iter(btn_states)
+            def next_btn(_cdp):
+                return next(btn_iter, {"found": True, "text": "已关注"})
+
+            class _FakeNetOk(dbrowse.MultiNetworkCapture):
+                def collect(self, cdp, include_unfinished_submit=False):
+                    if fake_cdp3.clicks and not self.raw_records["submit"]:
+                        self.raw_records["submit"].append({
+                            "url": "https://www.douyin.com/aweme/v1/web/commit/follow/user/",
+                            "http_status": 200,
+                            "payload": {"status_code": 0, "follow_status": 1},
+                        })
+
+            with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp3), \
+                 mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+                 mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+                 mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0), \
+                 mock.patch.object(dbrowse.cdpmod, "capture_visible_toast", return_value=""), \
+                 mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeNetOk), \
+                 mock.patch.object(dbrowse, "_locate_follow_button_dom", side_effect=next_btn), \
+                 mock.patch.object(dbrowse, "_prepare_follow_button_with_occlusion", return_value={"found": True, "source": "e2e", "click_point": {"x": 140.0, "y": 218.0}, "occlusion": {"ok": True}}):
+                res, code = dbrowse.run_follow(
+                    self._make_follow_args(send=True, task_id="t_send_ok"),
+                    db_path=db_path,
+                    send_env_file=send_env,
+                )
+            self.assertEqual(code, cdpmod.EXIT_OK)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["dual_verified"])
+            self.assertEqual(len(fake_cdp3.clicks), 1)
+            row_ok = da.get_action("t_send_ok", sec_uid, "follow", db_path=db_path)
+            self.assertEqual(row_ok["status"], da.STATUS_CONFIRMED)
+
+            # 6. Real --send -> backend rejection surfaces real cdpmod human_message + toast -> FAILED_DEFINITE
+            fake_cdp4 = _FakeCDPClient(prof_url)
+
+            class _FakeNetRej(dbrowse.MultiNetworkCapture):
+                def collect(self, cdp, include_unfinished_submit=False):
+                    if fake_cdp4.clicks and not self.raw_records["submit"]:
+                        self.raw_records["submit"].append({
+                            "url": "https://www.douyin.com/aweme/v1/web/commit/follow/user/",
+                            "http_status": 200,
+                            "payload": {"status_code": 2053, "status_msg": "blocked_by_privacy"},
+                        })
+
+            with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "W1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dbrowse.cdpmod, "CDPClient", return_value=fake_cdp4), \
+                 mock.patch.object(dbrowse.cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": prof_url}), \
+                 mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+                 mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0), \
+                 mock.patch.object(dbrowse.cdpmod, "capture_visible_toast", return_value="由于对方隐私设置，当前无法关注"), \
+                 mock.patch.object(dbrowse, "MultiNetworkCapture", _FakeNetRej), \
+                 mock.patch.object(dbrowse, "_locate_follow_button_dom", return_value={"found": True, "text": "关注"}), \
+                 mock.patch.object(dbrowse, "_prepare_follow_button_with_occlusion", return_value={"found": True, "source": "e2e", "click_point": {"x": 140.0, "y": 218.0}, "occlusion": {"ok": True}}):
+                res, code = dbrowse.run_follow(
+                    self._make_follow_args(send=True, task_id="t_send_rej"),
+                    db_path=db_path,
+                    send_env_file=send_env,
+                )
+            self.assertEqual(code, cdpmod.EXIT_FAILED_DEFINITE)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], 2053)
+            self.assertEqual(res["error_category"], "blocked_by_user")
+            self.assertIn("隐私", res["human_message"])
+            self.assertFalse(res["retryable"])
+            self.assertEqual(res["toast_text"], "由于对方隐私设置，当前无法关注")
+            row_rej = da.get_action("t_send_rej", sec_uid, "follow", db_path=db_path)
+            self.assertEqual(row_rej["status"], da.STATUS_FAILED_DEFINITE)
+
+            # 7. Ledger UNKNOWN_NEED_AUDIT blocks re-send unless --audit-retry
+            da.mark("t_audit_blk", sec_uid, "follow", da.STATUS_UNKNOWN_NEED_AUDIT, detail="prev_unknown", db_path=db_path)
+            res_blk, code_blk = dbrowse.run_follow(
+                self._make_follow_args(send=True, task_id="t_audit_blk", audit_retry=False),
+                db_path=db_path,
+                send_env_file=send_env,
+            )
+            self.assertEqual(code_blk, cdpmod.EXIT_BLOCKED_GATE)
+            self.assertEqual(res_blk["error"], "blocked_by_ledger_state")
+
+    def test_engage_single_load_captcha_abort_and_error_transparency(self):
+        # 1. Clean single-load combo (like -> favorite -> comment)
         react_calls = []
         comment_calls = []
         def fake_react(act, ns):
@@ -86,10 +1043,37 @@ class TestDouyinBrowsePure(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertTrue(res["ok"])
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["human_message"], "")
         self.assertEqual(react_calls, [("like", False, True), ("favorite", True, True)])
         self.assertEqual(comment_calls, [(True, False)])
 
-        # 2. Captcha on step 1 MUST abort steps 2 & 3 immediately
+        # 2. Sub-step failure surfaces human_message, error_category, error_code, retryable
+        def fake_comment_denied(ns):
+            return {
+                "ok": False,
+                "error": "comment_rejected",
+                "error_code": 3002123,
+                "error_category": "permission_denied",
+                "human_message": "作者限制评论（仅好友/部分用户可评或该作品已限制评论）",
+                "retryable": False,
+                "toast_text": "由于作者隐私设置，无法评论",
+            }, cdpmod.EXIT_FAILED_DEFINITE
+
+        with mock.patch.object(dbrowse.dr, "run_react", side_effect=fake_react), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=fake_comment_denied), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res_err, code_err = dbrowse.run_engage(args)
+        self.assertEqual(code_err, cdpmod.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res_err["ok"])
+        self.assertEqual(res_err["error_code"], 3002123)
+        self.assertEqual(res_err["error_category"], "permission_denied")
+        self.assertIn("作者限制评论", res_err["human_message"])
+        self.assertFalse(res_err["retryable"])
+        self.assertEqual(len(res_err["errors"]), 1)
+        self.assertEqual(res_err["errors"][0]["step"], "comment")
+
+        # 3. Captcha on step 1 MUST abort steps 2 & 3 immediately
         react_calls.clear()
         comment_calls.clear()
         def fake_react_cap(act, ns):
@@ -104,6 +1088,44 @@ class TestDouyinBrowsePure(unittest.TestCase):
         self.assertEqual(react_calls, ["like"])
         self.assertEqual(comment_calls, [])
         self.assertEqual(res2["aborted_reason"], "like_captcha_or_auth")
+
+    def test_cli_subparser_registration(self):
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="cmd", required=True)
+        dbrowse.register_browse_subparsers(sub)
+
+        # search --type user and --search-type user both map to search_type
+        ns1 = parser.parse_args(["search", "demo_kw", "--type", "user", "--limit", "5"])
+        self.assertEqual(ns1.search_type, "user")
+        self.assertEqual(ns1.limit, 5)
+        ns2 = parser.parse_args(["search", "demo_kw", "--search-type", "video"])
+        self.assertEqual(ns2.search_type, "video")
+
+        # profile --tab
+        ns3 = parser.parse_args(["profile", "self", "--tab", "likes", "--limit", "12"])
+        self.assertEqual(ns3.tab, "likes")
+        self.assertEqual(ns3.limit, 12)
+        ns4 = parser.parse_args(["profile", "--tab", "favorites"])
+        self.assertEqual(ns4.target, "self")
+        self.assertEqual(ns4.tab, "favorites")
+
+        # notifications
+        ns5 = parser.parse_args(["notifications", "--category", "comment", "--limit", "15", "--unread-only"])
+        self.assertEqual(ns5.category, "comment")
+        self.assertEqual(ns5.limit, 15)
+        self.assertTrue(ns5.unread_only)
+
+        # follow
+        ns6 = parser.parse_args(["follow", "MS4wLjABAAAA_test", "--unfollow", "--send", "--task-id", "t99", "--reuse-if-loaded"])
+        self.assertEqual(ns6.target, "MS4wLjABAAAA_test")
+        self.assertTrue(ns6.unfollow)
+        self.assertTrue(ns6.send)
+        self.assertEqual(ns6.task_id, "t99")
+        self.assertTrue(ns6.reuse_if_loaded)
+
+        # follow --send and --dry-run mutually exclusive
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["follow", "MS4wLjABAAAA_test", "--send", "--dry-run"])
 
 
 if __name__ == "__main__":

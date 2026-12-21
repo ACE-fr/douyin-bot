@@ -1,6 +1,6 @@
 #!/opt/seestars/venv/bin/python
 """
-douyin_read.py — 抖音作品全量只读阅读辅助工具（Phase 3）
+douyin_read.py — 抖音作品全量只读阅读、长文解析与快速评论巡检工具
 
 核心保证：
   1. 双 Tab 隔离：强制在 work Tab 操作，代码层硬拦截对 chat Tab 的非 /chat 导航，
@@ -10,21 +10,32 @@ douyin_read.py — 抖音作品全量只读阅读辅助工具（Phase 3）
      自动经 /opt/seestars/bin/run-with-lock.sh --wait 排队拿锁，既防并发又不自死锁。
   3. 严守零写操作：绝不点赞/评论/收藏/关注/发私信，绝不点主站「一键登录」弹窗；
      检测验证码或掉登立即停手并记录，不硬闯。
-  4. 杜绝假装读完：
+  4. 单次加载极速自动判型（run_read_auto）：
+     - 仅导航一次，在 1-3s 内综合 location.href（/note/、/slides/、/article/、/video/）、
+       aweme/detail XHR（aweme_type）与可见 DOM 立即判型，杜绝错型空等 14s 与重复停泊重载。
+     - 支持 --comments-only 直接走快速评论通道，跳过所有翻图与视频抽帧。
+  5. 完整读取模式：
      - read-note：先读状态再停播防跳，读出总张数 x/y，逐张翻完 1..y 并核验序号与画面，
        缺任何一张或翻不动即 read_complete=false 并写明 missing。
      - read-video：读时长/文案/作者，按时长比例抽帧覆盖开头/中段/结尾（<=20s 3 帧，
        >20s 每多 30s 加 1 帧，默认上限 12 帧），优先浏览器 seek 抽帧并做黑屏检测，
        黑屏/seek 失败自动回退 ffmpeg 直抽，仍缺失即 read_complete=false。
-     - 评论提取：优先消费评论列表 XHR，兜底仅读取可见 [data-e2e="comment-list"] 容器，
-       严格排除评论输入框。
+     - read-article：原生 /article/ 长文阅读器，提取标题/作者/发布时间/结构化正文段落/
+       内嵌图片 URL（可选视口截图）与热评，绝不空等 xgplayer-play 或 x/y 计数器。
+     - comments：零翻图、零抽帧的快速评论巡检器，直达评论区并消费
+       /aweme/v1/web/comment/list/ 与 /aweme/v1/web/comment/list/reply/ XHR（含 DOM 兜底），
+       支持 --limit、--with-replies、--max-reply-threads、--replies-of、--sort 与限评识别。
+  6. 超时与心跳保护：
+     - --timeout（默认 read=45s, comments=25s, 0=不限）留出清理缓冲，超时前优雅退出并
+       返回已采集的全部数据 + timed_out=true + missing=["timeout_exceeded"]。
+     - --heartbeat（默认 5s, 0=关闭）周期向 stderr 输出心跳进度，保持 stdout 纯净 JSON。
 
 退出码：
-  0  - 读取完整（read_complete=true）
+  0  - 读取完整（read_complete=true 或 comments 成功）
   1  - 运行时 / CDP 异常
   2  - 参数错误或拒绝非法目标（如 /chat URL）
   3  - 触发验证码或登录失效（立即停手）
-  4  - 读取不完整（read_complete=false，详见 JSON 的 missing 字段）
+  4  - 读取不完整或超时（read_complete=false / timed_out=true，详见 JSON 的 missing 字段）
   75 - 等待互斥锁超时（由 run-with-lock.sh --wait 返回）
 """
 
@@ -34,6 +45,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -42,10 +54,12 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import random
-import websocket
+try:
+    import websocket
+except ImportError:
+    websocket = None  # type: ignore[assignment]
 
 _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
@@ -65,9 +79,125 @@ AUTO_CLEANUP_KEEP_WORKS = 5
 AUTO_CLEANUP_MAX_AGE_SEC = 24 * 3600
 AUTO_CLEANUP_MAX_BYTES = 30 * 1024 * 1024
 
+DEFAULT_READ_TIMEOUT = 45.0
+DEFAULT_COMMENTS_TIMEOUT = 25.0
+DEFAULT_HEARTBEAT_INTERVAL = 5.0
+TIMEOUT_CLEANUP_BUFFER = 2.0
+AUTO_DETECT_MAX_WAIT = 4.5
+
+# Douyin aweme_type sets (verified against live Pi XHR schemas: 163 = /article/)
+NOTE_AWEME_TYPES = frozenset({2, 68, 150})
+VIDEO_AWEME_TYPES = frozenset({0, 4, 51, 55, 58, 61, 109, 145})
+ARTICLE_AWEME_TYPES = frozenset({151, 152, 160, 163})
+
+RESTRICTED_COMMENT_CODES = frozenset({2149, 3002039, 3002122, 3002123, 3002124})
+RESTRICTED_COMMENT_TEXT_RE = re.compile(
+    r"作者已关闭评论|作者仅允许.*评论|作者设置.*评论|作者限制评论|限制评论|暂不支持评论|"
+    r"已关闭评论|评论已关闭|仅互关.*评论|仅粉丝.*评论|仅好友.*评论|部分用户可评|当前作品暂不支持评论"
+)
+
+ARTICLE_NOISE_LINE_RE = re.compile(
+    r"^(?:展开|收起|分享|回复|点赞|收藏|评论|关注|已关注|互相关注|私信|举报|"
+    r"相关推荐|大家都在搜|打开抖音|下载抖音|登录查看更多|暂无评论|抢首评|"
+    r"暂时没有更多评论|留下你的精彩评论吧|\.\.\.|…)$"
+)
+
+COMMENT_LIST_REPLY_RE = re.compile(r"/aweme/v1/web/comment/list/reply/?(?:\?|$)")
+COMMENT_LIST_RE = re.compile(r"/aweme/v1/web/comment/list/?(?:\?|$)")
+AWEME_DETAIL_RE = re.compile(r"/aweme/v1/web/aweme/detail/?(?:\?|$)")
+
 
 # ---------------------------------------------------------------------------
-# Lock re-entrancy & auto-wrapping
+# Timeout Budget & Stderr Heartbeat Plumbing
+# ---------------------------------------------------------------------------
+
+def _emit_heartbeat_safe(stage: str, elapsed_s: float, detail: str = "", enabled: bool = True) -> None:
+    if not enabled:
+        return
+    fn = getattr(cdpmod, "emit_heartbeat", None)
+    if callable(fn):
+        fn(stage, elapsed_s, detail, enabled=True)
+        return
+    suffix = f" {detail}" if detail else ""
+    try:
+        sys.stderr.write(f"[douyin-ctl] {elapsed_s:.1f}s {stage}{suffix}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+class ReadBudget:
+    """Tracks deadline (leaving cleanup buffer) and emits periodic stderr heartbeats."""
+
+    def __init__(
+        self,
+        timeout_s: float = DEFAULT_READ_TIMEOUT,
+        heartbeat_s: float = DEFAULT_HEARTBEAT_INTERVAL,
+        cleanup_buffer_s: float = TIMEOUT_CLEANUP_BUFFER,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.timeout_s = max(0.0, float(timeout_s or 0.0))
+        self.heartbeat_s = max(0.0, float(heartbeat_s or 0.0))
+        self.clock = clock
+        self.started_at = self.clock()
+        self.last_heartbeat_at = self.started_at
+        self.heartbeat_count = 0
+        self.timed_out = False
+        if self.timeout_s > 0.0:
+            eff_buf = min(float(cleanup_buffer_s), self.timeout_s * 0.25) if self.timeout_s < 8.0 else float(cleanup_buffer_s)
+            self.cleanup_buffer_s = max(0.0, eff_buf)
+            self.deadline: Optional[float] = self.started_at + max(0.0, self.timeout_s - self.cleanup_buffer_s)
+        else:
+            self.cleanup_buffer_s = 0.0
+            self.deadline = None
+
+    def elapsed(self) -> float:
+        return max(0.0, self.clock() - self.started_at)
+
+    def remaining(self) -> Optional[float]:
+        if self.deadline is None:
+            return None
+        return max(0.0, self.deadline - self.clock())
+
+    def expired(self) -> bool:
+        if self.deadline is not None and self.clock() >= self.deadline:
+            self.timed_out = True
+            return True
+        return False
+
+    def cap_timeout(self, desired_s: float, floor_s: float = 0.0) -> float:
+        rem = self.remaining()
+        if rem is None:
+            return float(desired_s)
+        if rem <= 0.0:
+            self.timed_out = True
+            return 0.0
+        return max(float(floor_s), min(float(desired_s), rem))
+
+    def maybe_heartbeat(self, stage: str, detail: str = "", force: bool = False) -> bool:
+        if self.heartbeat_s <= 0.0:
+            return False
+        now = self.clock()
+        if not force and (now - self.last_heartbeat_at) < self.heartbeat_s:
+            return False
+        self.last_heartbeat_at = now
+        self.heartbeat_count += 1
+        _emit_heartbeat_safe(stage, max(0.0, now - self.started_at), detail, enabled=True)
+        return True
+
+
+def _budget_from_args(args: argparse.Namespace, default_timeout: float) -> ReadBudget:
+    timeout_val = getattr(args, "timeout", default_timeout)
+    if timeout_val is None:
+        timeout_val = default_timeout
+    hb_val = getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)
+    if hb_val is None:
+        hb_val = DEFAULT_HEARTBEAT_INTERVAL
+    return ReadBudget(timeout_s=float(timeout_val), heartbeat_s=float(hb_val))
+
+
+# ---------------------------------------------------------------------------
+# Lock Re-entrancy & Auto-wrapping
 # ---------------------------------------------------------------------------
 
 def _get_ancestor_pids() -> set:
@@ -126,7 +256,7 @@ def _maybe_reexec_with_lock(argv: List[str], lock_wait: float, lock_timeout: flo
 
 
 # ---------------------------------------------------------------------------
-# URL & aweme_id helpers
+# URL, aweme_id & Work-Type Classification Helpers (Pure)
 # ---------------------------------------------------------------------------
 
 def is_chat_url(url: str) -> bool:
@@ -150,7 +280,7 @@ def extract_aweme_id(text: str) -> Optional[str]:
     if re.fullmatch(r"\d{10,25}", s):
         return s
     for pat in (
-        r"/(?:note|video|slides)/(\d{10,25})",
+        r"/(?:note|video|slides|article)/(\d{10,25})",
         r"[?&](?:modal_id|aweme_id|item_id)=(\d{10,25})",
     ):
         m = re.search(pat, s)
@@ -159,23 +289,125 @@ def extract_aweme_id(text: str) -> Optional[str]:
     return None
 
 
-def resolve_target(target: str, kind: str) -> Tuple[str, Optional[str]]:
-    raw = target.strip()
+def infer_url_kind(url: str) -> Optional[str]:
+    """Infer Douyin work kind ('article'|'note'|'video'|None) from URL path."""
+    if not url:
+        return None
+    try:
+        path = urllib.parse.urlparse(url).path or ""
+    except Exception:
+        path = url
+    if re.search(r"/article/\d{10,25}", path) or path.startswith("/article/"):
+        return "article"
+    if re.search(r"/(?:note|slides)/\d{10,25}", path) or path.startswith(("/note/", "/slides/")):
+        return "note"
+    if re.search(r"/video/\d{10,25}", path) or path.startswith("/video/"):
+        return "video"
+    return None
+
+
+def resolve_target(target: str, kind: str = "auto") -> Tuple[str, Optional[str]]:
+    raw = (target or "").strip()
+    if not raw:
+        raise ValueError("empty_target")
     if is_chat_url(raw):
         raise ValueError("refused_chat_url_on_work_tab")
+    if kind not in ("auto", "note", "video", "article"):
+        raise ValueError(f"invalid_kind:{kind}")
+
     if re.fullmatch(r"\d{10,25}", raw):
-        return f"https://www.douyin.com/{kind}/{raw}", raw
+        path_kind = kind if kind in ("note", "video", "article") else "video"
+        return f"https://www.douyin.com/{path_kind}/{raw}", raw
+
     if not raw.startswith(("http://", "https://")):
         raise ValueError(f"invalid_target:{raw}")
     parsed = urllib.parse.urlparse(raw)
     host = (parsed.hostname or "").lower()
     if not (host == "douyin.com" or host.endswith(".douyin.com")):
         raise ValueError(f"non_douyin_url:{raw}")
+
     aweme_id = extract_aweme_id(raw)
-    # Normalize modal_id or alternate path to canonical /note/ or /video/ when id is known
-    if aweme_id and host != "v.douyin.com":
-        return f"https://www.douyin.com/{kind}/{aweme_id}", aweme_id
+    if host == "v.douyin.com":
+        return raw, aweme_id
+
+    if aweme_id:
+        if kind in ("note", "video", "article"):
+            return f"https://www.douyin.com/{kind}/{aweme_id}", aweme_id
+        url_kind = infer_url_kind(raw)
+        if url_kind == "article":
+            return f"https://www.douyin.com/article/{aweme_id}", aweme_id
+        if url_kind == "note":
+            return f"https://www.douyin.com/note/{aweme_id}", aweme_id
+        return f"https://www.douyin.com/video/{aweme_id}", aweme_id
     return raw, aweme_id
+
+
+def _detail_indicates_article(detail_obj: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(detail_obj, dict):
+        return False
+    if detail_obj.get("is_article") is True:
+        return True
+    for key in ("article_info", "long_article_info", "rich_text_info", "article_content"):
+        val = detail_obj.get(key)
+        if isinstance(val, dict) and any(val.values()):
+            return True
+        if isinstance(val, str) and val.strip():
+            return True
+    try:
+        atype = int(detail_obj.get("aweme_type"))
+    except (TypeError, ValueError):
+        atype = -1
+    if atype in ARTICLE_AWEME_TYPES:
+        return True
+    return False
+
+
+def classify_work_type(
+    url: str,
+    detail_obj: Optional[Dict[str, Any]] = None,
+    dom_probe: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[str], str]:
+    """
+    Pure single-load work type classifier combining location.href, aweme/detail XHR, and DOM signals.
+    Returns (kind_or_None, reason_tag).
+    """
+    dom = dom_probe or {}
+    cur_url = (dom.get("url") or url or "").strip()
+    url_kind = infer_url_kind(cur_url)
+
+    # 1. Explicit /article/ URL or XHR article markers win immediately
+    if url_kind == "article":
+        return "article", "url_article"
+    if _detail_indicates_article(detail_obj):
+        return "article", "xhr_article"
+
+    # 2. Explicit /note/ or /slides/ URL redirect wins immediately
+    if url_kind == "note":
+        return "note", "url_note"
+
+    # 3. XHR aweme/detail aweme_type / images payload
+    if isinstance(detail_obj, dict):
+        raw_type = detail_obj.get("aweme_type")
+        try:
+            atype = int(raw_type) if raw_type is not None else None
+        except (TypeError, ValueError):
+            atype = None
+        images = detail_obj.get("images")
+        has_images = isinstance(images, list) and len(images) > 0
+        if atype in NOTE_AWEME_TYPES or (has_images and atype not in VIDEO_AWEME_TYPES):
+            return "note", f"xhr_aweme_type_{atype}"
+        if atype in VIDEO_AWEME_TYPES and (detail_obj.get("video") or url_kind == "video"):
+            return "video", f"xhr_aweme_type_{atype}"
+
+    # 4. DOM signals
+    if dom.get("has_article_dom") and not dom.get("has_carousel_counter"):
+        return "article", "dom_article"
+    if dom.get("has_note_detail") or (dom.get("has_carousel_counter") and not dom.get("has_video_ready")):
+        return "note", "dom_note"
+    if dom.get("has_video_ready"):
+        return "video", "dom_video"
+
+    return None, "pending"
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +423,8 @@ class CDPClient:
         target_id: str = "",
         tab_url: str = "",
     ):
+        if websocket is None:
+            raise RuntimeError("websocket-client is required for live CDP connections")
         self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
         self.seq = 0
         self.events: List[Dict[str, Any]] = []
@@ -239,9 +473,9 @@ class CDPClient:
                 msg = json.loads(raw)
                 if "method" in msg:
                     self.events.append(msg)
-            except websocket.WebSocketTimeoutException:
-                break
-            except Exception:
+            except Exception as e:
+                if websocket is not None and isinstance(e, websocket.WebSocketTimeoutException):
+                    break
                 break
 
     def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
@@ -370,12 +604,11 @@ def park_work_and_refocus_chat(cdp: CDPClient, work_target_id: str) -> Dict[str,
         pass
     try:
         cdp.call("Page.navigate", {"url": WORK_PARK_URL}, timeout=8.0)
-        time.sleep(0.35)
+        time.sleep(0.30)
         info["parked"] = True
         cdpmod.db_set_state("parked", "1")
     except Exception:
         pass
-    # Close any stray extra non-chat tabs so total tabs stay <= 2
     try:
         for t in list_page_tabs():
             tid = t.get("id", "")
@@ -387,7 +620,6 @@ def park_work_and_refocus_chat(cdp: CDPClient, work_target_id: str) -> Dict[str,
                     pass
     except Exception:
         pass
-    # Refocus chat Tab
     try:
         chat_pages = [t for t in list_page_tabs() if is_chat_url(t.get("url", ""))]
         if chat_pages:
@@ -405,8 +637,16 @@ def park_work_and_refocus_chat(cdp: CDPClient, work_target_id: str) -> Dict[str,
 
 
 # ---------------------------------------------------------------------------
-# Passive XHR Capture (detail & comment list)
+# Passive XHR Capture (detail, comment list, comment sub-replies)
 # ---------------------------------------------------------------------------
+
+def _parse_url_query_params(url: str) -> Dict[str, str]:
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        return {k: (v[0] if v else "") for k, v in qs.items()}
+    except Exception:
+        return {}
+
 
 class NetworkCapture:
     def __init__(self) -> None:
@@ -415,6 +655,9 @@ class NetworkCapture:
         self.fetched: set = set()
         self.details: List[Dict[str, Any]] = []
         self.comment_lists: List[Dict[str, Any]] = []
+        self.comment_list_meta: List[Dict[str, Any]] = []
+        self.comment_replies: List[Dict[str, Any]] = []
+        self.comment_reply_meta: List[Dict[str, Any]] = []
 
     def reset(self) -> None:
         self.pending.clear()
@@ -422,6 +665,9 @@ class NetworkCapture:
         self.fetched.clear()
         self.details.clear()
         self.comment_lists.clear()
+        self.comment_list_meta.clear()
+        self.comment_replies.clear()
+        self.comment_reply_meta.clear()
 
     def drain(self, cdp: CDPClient) -> None:
         while cdp.events:
@@ -434,9 +680,11 @@ class NetworkCapture:
                 url = resp.get("url") or ""
                 status = resp.get("status", 0)
                 if rid and status == 200:
-                    if "/aweme/v1/web/aweme/detail" in url:
+                    if AWEME_DETAIL_RE.search(url):
                         self.pending[rid] = {"kind": "detail", "url": url}
-                    elif "/aweme/v1/web/comment/list" in url:
+                    elif COMMENT_LIST_REPLY_RE.search(url):
+                        self.pending[rid] = {"kind": "comment_reply", "url": url}
+                    elif COMMENT_LIST_RE.search(url):
                         self.pending[rid] = {"kind": "comment", "url": url}
             elif m == "Network.loadingFinished":
                 rid = params.get("requestId")
@@ -460,12 +708,37 @@ class NetworkCapture:
                 if not raw:
                     continue
                 payload = json.loads(raw)
+                qp = _parse_url_query_params(meta["url"])
                 if meta["kind"] == "detail":
                     self.details.append(payload)
                 elif meta["kind"] == "comment":
                     self.comment_lists.append(payload)
+                    self.comment_list_meta.append({
+                        "url": meta["url"],
+                        "aweme_id": qp.get("aweme_id", ""),
+                        "cursor": qp.get("cursor", ""),
+                        "count": qp.get("count", ""),
+                    })
+                elif meta["kind"] == "comment_reply":
+                    self.comment_replies.append(payload)
+                    self.comment_reply_meta.append({
+                        "url": meta["url"],
+                        "item_id": qp.get("item_id", ""),
+                        "comment_id": qp.get("comment_id", ""),
+                        "cursor": qp.get("cursor", ""),
+                        "count": qp.get("count", ""),
+                    })
             except Exception:
                 pass
+
+    def find_detail(self, aweme_id: str = "") -> Optional[Dict[str, Any]]:
+        for d in reversed(self.details):
+            ad = d.get("aweme_detail")
+            if not isinstance(ad, dict):
+                continue
+            if not aweme_id or str(ad.get("aweme_id", "")) in ("", str(aweme_id)):
+                return ad
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -516,11 +789,16 @@ def check_safety(cdp: CDPClient) -> Dict[str, Any]:
                 const cs = getComputedStyle(e);
                 return r.width > 120 && r.height > 120 && cs.visibility !== "hidden" && cs.display !== "none" && parseFloat(cs.opacity || "1") > 0;
             }).length;
+        const hasArticleContent = Boolean(
+            document.querySelector("article, [data-e2e*='article']")
+            || (location.pathname.startsWith("/article/") && body.trim().length > 160)
+        );
         const loginBlocking = (/扫码登录|验证码登录|登录后免费畅享/.test(body)) &&
             !document.querySelector("[data-e2e=user-info]") &&
             !document.querySelector("[data-e2e=player-container]") &&
-            !document.querySelector("video");
-        const unavailable = /你要观看的视频不存在|该作品已被删除|作品已删除|当前视频暂无法观看|私密账号|设为私密/.test(body);
+            !document.querySelector("video") &&
+            !hasArticleContent;
+        const unavailable = /你要观看的视频不存在|该作品已被删除|作品已删除|当前视频暂无法观看|私密账号|设为私密|该内容已被删除|文章不存在/.test(body);
         return {
             url: location.href,
             title: document.title,
@@ -571,9 +849,17 @@ def read_and_stop_playback(cdp: CDPClient) -> Dict[str, Any]:
 
     actions: List[str] = []
 
+    # Fast exit on pure-text pages (e.g. /article/) with zero media/xgplayer
+    if (
+        not (before.get("media") or [])
+        and before.get("play_data_state") is None
+        and not before.get("autoplay_exists")
+    ):
+        return {"before": before, "actions": actions, "after": {"all_media_paused": True}}
+
     # 1. Disable autoplay ONLY if explicitly observed ON
     auto_on = (
-        before.get("autoplay_e2e_state") == "video-player-auto-playing"
+        before.get("autoplay_e2e_state") in ("video-player-auto-playing", "video-player-auto-play-on")
         or bool(before.get("autoplay_checked_cls"))
     )
     if auto_on:
@@ -596,7 +882,6 @@ def read_and_stop_playback(cdp: CDPClient) -> Dict[str, Any]:
             return true;
         })()""")
         actions.append("media_element_pause")
-        # Wait for xgplayer React state to reflect pause event (avoids toggling back to play!)
         time.sleep(0.35)
 
         mid = cdp.eval_js("""(() => {
@@ -665,7 +950,12 @@ def prepare_out_dir(
             except Exception:
                 pass
     elif fixed_names:
-        pattern = "slide_*.jpg" if work_prefix.startswith("note_") else "frame_*.jpg"
+        if work_prefix.startswith("note_"):
+            pattern = "slide_*.jpg"
+        elif work_prefix.startswith("article_"):
+            pattern = "article_*.jpg"
+        else:
+            pattern = "frame_*.jpg"
         for f in out_dir.glob(pattern):
             try:
                 f.unlink()
@@ -673,7 +963,6 @@ def prepare_out_dir(
             except Exception:
                 pass
     else:
-        # Remove stale files from earlier runs of this exact work_prefix
         for f in out_dir.glob(f"{work_prefix}_*.jpg"):
             try:
                 f.unlink()
@@ -681,12 +970,10 @@ def prepare_out_dir(
             except Exception:
                 pass
 
-    # Bounded LRU/TTL pruning on default /tmp/douyin-read/
     pruned = 0
     if not no_cleanup and out_dir.resolve() == DEFAULT_OUT_DIR.resolve():
         now = time.time()
         all_jpgs = list(out_dir.glob("*.jpg"))
-        # 1. Remove files older than 24h
         for f in list(all_jpgs):
             try:
                 if now - f.stat().st_mtime > AUTO_CLEANUP_MAX_AGE_SEC:
@@ -695,10 +982,9 @@ def prepare_out_dir(
                     pruned += 1
             except Exception:
                 pass
-        # 2. Keep at most AUTO_CLEANUP_KEEP_WORKS - 1 existing distinct work prefixes before writing current
         groups: Dict[str, List[Path]] = {}
         for f in all_jpgs:
-            m = re.match(r"^((?:note|video)_\d+)_\d+\.jpg$", f.name)
+            m = re.match(r"^((?:note|video|article)_\d+)_\d+\.jpg$", f.name)
             key = m.group(1) if m else f.name
             groups.setdefault(key, []).append(f)
         if len(groups) >= AUTO_CLEANUP_KEEP_WORKS:
@@ -714,7 +1000,6 @@ def prepare_out_dir(
                         pruned += 1
                     except Exception:
                         pass
-        # 3. Enforce max byte cap
         rem_files = sorted(
             (f for f in out_dir.glob("*.jpg") if f.exists()),
             key=lambda p: p.stat().st_mtime,
@@ -733,31 +1018,389 @@ def prepare_out_dir(
 
 
 # ---------------------------------------------------------------------------
-# Comment Extraction (XHR primary + visible comment-list DOM fallback)
+# Pure Comment, Sub-Reply & Comment-Restriction Parsers
 # ---------------------------------------------------------------------------
 
-def extract_hot_comments(
-    cdp: CDPClient,
-    net: NetworkCapture,
-    aweme_id: str,
-    limit: int = 10,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    net.collect(cdp)
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
-    # First read visible DOM comment-list (strictly excluding input boxes!)
-    dom_res = cdp.eval_js(f"""(() => {{
+
+def _is_comment_by_author(
+    raw: Dict[str, Any],
+    work_author_sec_uid: str = "",
+    work_author_uid: str = "",
+) -> bool:
+    if raw.get("label_type") == 1:
+        return True
+    label_text = str(raw.get("label_text") or "").strip()
+    if label_text == "作者":
+        return True
+    for lbl in (raw.get("label_list") or []):
+        if isinstance(lbl, dict) and (lbl.get("type") == 1 or str(lbl.get("text") or "").strip() == "作者"):
+            return True
+    user = raw.get("user") or {}
+    sec_uid = str(user.get("sec_uid") or "")
+    uid = str(user.get("uid") or "")
+    if work_author_sec_uid and sec_uid and sec_uid == work_author_sec_uid:
+        return True
+    if work_author_uid and uid and uid == work_author_uid:
+        return True
+    return False
+
+
+def _extract_comment_text(raw: Dict[str, Any], max_len: int = 500) -> str:
+    text = str(raw.get("text") or "").strip()
+    if not text and raw.get("sticker"):
+        text = "[表情包]"
+    elif not text and raw.get("image_list"):
+        text = "[图片评论]"
+    return cdpmod.sanitize_surrogates(text)[:max_len]
+
+
+def parse_reply_item(
+    raw: Dict[str, Any],
+    parent_cid: str = "",
+    work_author_sec_uid: str = "",
+    work_author_uid: str = "",
+) -> Dict[str, Any]:
+    """Normalize a raw Douyin sub-reply JSON object into a structured dict."""
+    user = raw.get("user") or {}
+    cid = str(raw.get("cid") or "")
+    root_cid = str(raw.get("root_comment_id") or "")
+    reply_id = str(raw.get("reply_id") or "")
+    if root_cid and root_cid != "0":
+        resolved_parent = root_cid
+    elif reply_id and reply_id != "0":
+        resolved_parent = reply_id
+    else:
+        resolved_parent = str(parent_cid or "")
+    return {
+        "cid": cid,
+        "reply_id": resolved_parent,
+        "reply_to_reply_id": str(raw.get("reply_to_reply_id") or "0"),
+        "reply_to_username": cdpmod.sanitize_surrogates(str(raw.get("reply_to_username") or "").strip()),
+        "author": cdpmod.sanitize_surrogates(str(user.get("nickname") or "").strip()),
+        "sec_uid": str(user.get("sec_uid") or ""),
+        "text": _extract_comment_text(raw, max_len=400),
+        "digg_count": _safe_int(raw.get("digg_count"), 0),
+        "create_time": _safe_int(raw.get("create_time"), 0),
+        "ip_label": cdpmod.sanitize_surrogates(str(raw.get("ip_label") or "").strip()),
+        "is_author": _is_comment_by_author(raw, work_author_sec_uid, work_author_uid),
+    }
+
+
+def parse_comment_item(
+    raw: Dict[str, Any],
+    work_author_sec_uid: str = "",
+    work_author_uid: str = "",
+) -> Dict[str, Any]:
+    """Normalize a raw Douyin top-level comment JSON object into a structured dict."""
+    user = raw.get("user") or {}
+    cid = str(raw.get("cid") or "")
+    inline_replies: List[Dict[str, Any]] = []
+    seen_rcids = set()
+    for rr in (raw.get("reply_comment") or []):
+        if not isinstance(rr, dict):
+            continue
+        parsed_r = parse_reply_item(rr, parent_cid=cid, work_author_sec_uid=work_author_sec_uid, work_author_uid=work_author_uid)
+        rcid = parsed_r["cid"]
+        if rcid and rcid in seen_rcids:
+            continue
+        if rcid:
+            seen_rcids.add(rcid)
+        inline_replies.append(parsed_r)
+
+    return {
+        "cid": cid,
+        "author": cdpmod.sanitize_surrogates(str(user.get("nickname") or "").strip()),
+        "sec_uid": str(user.get("sec_uid") or ""),
+        "text": _extract_comment_text(raw, max_len=500),
+        "digg_count": _safe_int(raw.get("digg_count"), 0),
+        "reply_count": _safe_int(raw.get("reply_comment_total"), len(inline_replies)),
+        "create_time": _safe_int(raw.get("create_time"), 0),
+        "ip_label": cdpmod.sanitize_surrogates(str(raw.get("ip_label") or "").strip()),
+        "is_author": _is_comment_by_author(raw, work_author_sec_uid, work_author_uid),
+        "replies": inline_replies,
+    }
+
+
+def detect_comments_restricted(
+    detail_obj: Optional[Dict[str, Any]] = None,
+    comment_payloads: Optional[List[Dict[str, Any]]] = None,
+    dom_hint: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """Detect whether comments are disabled or restricted by author/platform."""
+    if isinstance(detail_obj, dict):
+        status = detail_obj.get("status") or {}
+        if status.get("allow_comment") is False:
+            return True, "status.allow_comment=false"
+
+        aweme_control = detail_obj.get("aweme_control") or {}
+        if aweme_control.get("can_comment") is False:
+            return True, "aweme_control.can_comment=false"
+        if aweme_control.get("can_show_comment") is False:
+            return True, "aweme_control.can_show_comment=false"
+
+        cpi = detail_obj.get("comment_permission_info") or status.get("comment_permission_info") or {}
+        if isinstance(cpi, dict):
+            if cpi.get("can_comment") is False:
+                return True, "comment_permission_info.can_comment=false"
+            perm_status = cpi.get("comment_permission_status")
+            # Douyin comment_permission_status: 0=everyone, 1=friends/followers, 2/3=author only/closed
+            if isinstance(perm_status, int) and perm_status != 0:
+                label_map = {
+                    1: "comment_permission_friends_only",
+                    2: "comment_permission_self_only",
+                    3: "comment_permission_closed",
+                }
+                return True, label_map.get(perm_status, f"comment_permission_status={perm_status}")
+
+    for pl in (comment_payloads or []):
+        if not isinstance(pl, dict):
+            continue
+        sc = pl.get("status_code")
+        if sc in RESTRICTED_COMMENT_CODES:
+            msg = str(pl.get("status_msg") or "").strip()
+            tr_fn = getattr(cdpmod, "translate_douyin_error", None)
+            if callable(tr_fn):
+                tr = tr_fn(sc, status_msg=msg, action="comments")
+                hmsg = str(tr.get("human_message") or msg).strip()
+                return True, f"xhr_status_code={sc}" + (f":{hmsg}" if hmsg else "")
+            return True, f"xhr_status_code={sc}" + (f":{msg}" if msg else "")
+        smsg = str(pl.get("status_msg") or "").strip()
+        if smsg and RESTRICTED_COMMENT_TEXT_RE.search(smsg):
+            return True, f"xhr_status_msg:{smsg[:80]}"
+        pl_cpi = pl.get("comment_permission_info") or {}
+        if isinstance(pl_cpi, dict):
+            if pl_cpi.get("can_comment") is False:
+                return True, "xhr_comment_permission_denied"
+            ps = pl_cpi.get("comment_permission_status")
+            if isinstance(ps, int) and ps != 0:
+                return True, f"xhr_comment_permission_status={ps}"
+
+    if isinstance(dom_hint, dict):
+        rtext = str(dom_hint.get("restricted_text") or "").strip()
+        if rtext:
+            return True, f"dom:{rtext[:80]}"
+        full_txt = str(dom_hint.get("panel_text") or "")
+        m = RESTRICTED_COMMENT_TEXT_RE.search(full_txt)
+        if m:
+            return True, f"dom:{m.group(0)}"
+
+    return False, ""
+
+
+def merge_comments_and_replies(
+    comment_payloads: List[Dict[str, Any]],
+    reply_payloads: Optional[List[Dict[str, Any]]] = None,
+    aweme_id: str = "",
+    limit: int = 20,
+    work_author_sec_uid: str = "",
+    work_author_uid: str = "",
+    dom_first_text: str = "",
+    comment_list_meta: Optional[List[Dict[str, Any]]] = None,
+    comment_reply_meta: Optional[List[Dict[str, Any]]] = None,
+    replies_of: str = "",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Pure merger for paginated /comment/list/ payloads and /comment/list/reply/ sub-reply payloads.
+    Preserves pagination order (cursor 0 -> 20 -> 40), picks best-aligned/latest response when
+    duplicate page-0 responses exist, deduplicates by cid, and attaches sub-replies to parent comments.
+    """
+    meta_list = comment_list_meta or []
+    matched: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, pl in enumerate(comment_payloads or []):
+        if not isinstance(pl, dict):
+            continue
+        m = meta_list[idx] if idx < len(meta_list) else {}
+        req_aid = str(m.get("aweme_id") or "")
+        cs = pl.get("comments") or []
+        if aweme_id:
+            if req_aid and req_aid != str(aweme_id):
+                continue
+            if cs and not any(str(c.get("aweme_id", "")) in ("", str(aweme_id)) for c in cs):
+                continue
+        if not cs and not (pl.get("status_code") == 0 and pl.get("total") == 0):
+            continue
+        raw_req_cur = m.get("cursor", "")
+        if str(raw_req_cur).isdigit():
+            page_key = int(raw_req_cur)
+        else:
+            # Fallback to response cursor minus page len when request cursor is unavailable
+            resp_cur = _safe_int(pl.get("cursor"), -1)
+            page_key = max(0, resp_cur - len(cs)) if resp_cur >= 0 else idx
+        matched.append((page_key, idx, pl))
+
+    # Group by page_key so pagination stays ascending while duplicate page-0 responses pick best-aligned/latest
+    by_page: Dict[int, List[Tuple[int, Dict[str, Any]]]] = {}
+    for page_key, idx, pl in matched:
+        by_page.setdefault(page_key, []).append((idx, pl))
+
+    def _align_score(pl: Dict[str, Any]) -> int:
+        if not dom_first_text:
+            return 0
+        cs = pl.get("comments") or []
+        score = 0
+        for c in cs[:3]:
+            nick = str((c.get("user") or {}).get("nickname") or "").strip()
+            txt = str(c.get("text") or "").strip()[:12]
+            if nick and nick[:4] in dom_first_text:
+                score += 2
+            if txt and txt in dom_first_text:
+                score += 3
+        return score
+
+    ordered_payloads: List[Dict[str, Any]] = []
+    for page_key in sorted(by_page.keys()):
+        group = by_page[page_key]
+        if len(group) > 1:
+            # Highest DOM align score first, tie-break by latest arrival index
+            group_sorted = sorted(group, key=lambda pair: (_align_score(pair[1]), pair[0]), reverse=True)
+            ordered_payloads.extend(pl for _, pl in group_sorted)
+        else:
+            ordered_payloads.append(group[0][1])
+
+    xhr_total: Optional[int] = None
+    has_more: Optional[bool] = None
+    all_comments: List[Dict[str, Any]] = []
+    by_cid: Dict[str, Dict[str, Any]] = {}
+    seen_cids = set()
+
+    for pl in ordered_payloads:
+        if isinstance(pl.get("total"), int):
+            xhr_total = pl["total"] if xhr_total is None else max(xhr_total, pl["total"])
+        if "has_more" in pl:
+            has_more = bool(pl.get("has_more"))
+        for c in (pl.get("comments") or []):
+            if not isinstance(c, dict):
+                continue
+            if aweme_id and str(c.get("aweme_id", "")) not in ("", str(aweme_id)):
+                continue
+            item = parse_comment_item(c, work_author_sec_uid=work_author_sec_uid, work_author_uid=work_author_uid)
+            cid = item["cid"]
+            if cid and cid in seen_cids:
+                continue
+            if cid:
+                seen_cids.add(cid)
+                by_cid[cid] = item
+            all_comments.append(item)
+
+    # Index and merge sub-replies from /comment/list/reply/ payloads
+    replies_by_parent: Dict[str, List[Dict[str, Any]]] = {}
+    seen_reply_cids_by_parent: Dict[str, set] = {}
+    rmeta_list = comment_reply_meta or []
+    reply_payload_count = 0
+
+    for ridx, rpl in enumerate(reply_payloads or []):
+        if not isinstance(rpl, dict):
+            continue
+        rm = rmeta_list[ridx] if ridx < len(rmeta_list) else {}
+        req_item_id = str(rm.get("item_id") or "")
+        if aweme_id and req_item_id and req_item_id != str(aweme_id):
+            continue
+        req_parent_cid = str(rm.get("comment_id") or "")
+        rcs = rpl.get("comments") or []
+        if rcs:
+            reply_payload_count += 1
+        for rc in rcs:
+            if not isinstance(rc, dict):
+                continue
+            if aweme_id and str(rc.get("aweme_id", "")) not in ("", str(aweme_id)):
+                continue
+            parsed_r = parse_reply_item(
+                rc,
+                parent_cid=req_parent_cid,
+                work_author_sec_uid=work_author_sec_uid,
+                work_author_uid=work_author_uid,
+            )
+            pcid = parsed_r["reply_id"] or req_parent_cid
+            if not pcid:
+                continue
+            seen_set = seen_reply_cids_by_parent.setdefault(pcid, set())
+            rcid = parsed_r["cid"]
+            if rcid and rcid in seen_set:
+                continue
+            if rcid:
+                seen_set.add(rcid)
+            replies_by_parent.setdefault(pcid, []).append(parsed_r)
+
+    # Attach captured sub-replies to matching parent comments (deduping against inline preview replies)
+    attached_threads = 0
+    attached_replies = 0
+    for pcid, rlist in replies_by_parent.items():
+        parent = by_cid.get(pcid)
+        if parent is not None:
+            existing = parent.get("replies") or []
+            seen_e = {r.get("cid") for r in existing if r.get("cid")}
+            merged_r = list(existing)
+            for r in rlist:
+                if r.get("cid") and r["cid"] in seen_e:
+                    continue
+                if r.get("cid"):
+                    seen_e.add(r["cid"])
+                merged_r.append(r)
+            parent["replies"] = merged_r
+            if len(merged_r) > parent.get("reply_count", 0):
+                parent["reply_count"] = len(merged_r)
+            attached_threads += 1
+            attached_replies += len(merged_r)
+
+    result_comments = all_comments[: max(0, int(limit))]
+
+    # If replies_of was requested and that parent comment was beyond `limit`, ensure it is included
+    target_replies: Optional[List[Dict[str, Any]]] = None
+    if replies_of:
+        rcid_str = str(replies_of)
+        if rcid_str in by_cid:
+            target_replies = list(by_cid[rcid_str].get("replies") or [])
+            if all(c.get("cid") != rcid_str for c in result_comments):
+                result_comments.append(by_cid[rcid_str])
+        elif rcid_str in replies_by_parent:
+            target_replies = list(replies_by_parent[rcid_str])
+        else:
+            target_replies = []
+
+    return result_comments, {
+        "xhr_total": xhr_total,
+        "xhr_captured_count": len(all_comments),
+        "has_more": has_more,
+        "reply_payloads_matched": reply_payload_count,
+        "reply_threads_attached": attached_threads,
+        "replies_attached": attached_replies,
+        "target_replies": target_replies,
+    }
+
+
+def _read_dom_comments_snapshot(cdp: CDPClient, limit: int = 20) -> Dict[str, Any]:
+    return cdp.eval_js(f"""(() => {{
         const limit = {int(limit)};
         const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {{
             const r = el.getBoundingClientRect();
             const cs = getComputedStyle(el);
             return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
         }});
-        if (!lists.length) return {{found_visible_list: false, items: [], empty_hint: false}};
+        const panel = lists[0] || document.querySelector('#merge-all-comment-container, #comment-input-container');
+        const panelText = panel ? String(panel.innerText || '').slice(0, 1500) : '';
+        const restrictedMatch = panelText.match(/作者已关闭评论|作者仅允许[^\\n]{{0,20}}评论|作者设置[^\\n]{{0,20}}评论|作者限制评论|暂不支持评论|评论已关闭|当前作品暂不支持评论/);
+        if (!lists.length) {{
+            return {{
+                found_visible_list: false,
+                total_dom_items: 0,
+                empty_hint: /暂时没有更多评论|暂无评论|抢首评/.test(panelText),
+                restricted_text: restrictedMatch ? restrictedMatch[0] : '',
+                panel_text: panelText.slice(0, 600),
+                items: [],
+            }};
+        }}
         const list = lists[0];
         const txtAll = (list.innerText || '');
         const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(txtAll);
         const allItems = [...list.querySelectorAll('[data-e2e="comment-item"]')];
-        // Filter to top-level comment items and strictly exclude any composer/input subtree
         const topItems = allItems.filter(it => {{
             if (it.closest('.comment-input-container, .comment-input-inner-container')) return false;
             if (it.querySelector('[contenteditable="true"], textarea, input')) return false;
@@ -771,113 +1414,610 @@ def extract_hot_comments(
         const parsed = [];
         for (const it of topItems.slice(0, limit)) {{
             const clone = it.cloneNode(true);
-            // Strip nested child comment-items and input containers
             clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
             const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|收起|留下你的精彩评论吧)$/.test(l));
+            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多回复|收起|留下你的精彩评论吧)$/.test(l));
             if (!cleaned.length) continue;
             const author = cleaned[0].slice(0, 60);
             const rest = cleaned.slice(1).join(' ').slice(0, 260);
-            parsed.push({{author, text: rest || cleaned[0].slice(0, 260), source: 'dom'}});
+            const isAuthor = lines.includes('作者');
+            // Extract visible nested replies if already expanded in DOM
+            const subNodes = [...it.querySelectorAll('[data-e2e="comment-item"]')];
+            const subReplies = [];
+            for (const sn of subNodes.slice(0, 20)) {{
+                const slines = (sn.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
+                const sclean = slines.filter(l => !/^(分享|回复|\\.\\.\\.|收起)$/.test(l));
+                if (!sclean.length) continue;
+                subReplies.push({{
+                    cid: '',
+                    reply_id: '',
+                    reply_to_reply_id: '0',
+                    reply_to_username: '',
+                    author: sclean[0].slice(0, 60),
+                    sec_uid: '',
+                    text: (sclean.slice(1).join(' ') || sclean[0]).slice(0, 260),
+                    digg_count: null,
+                    create_time: 0,
+                    ip_label: '',
+                    is_author: slines.includes('作者'),
+                }});
+            }}
+            parsed.push({{
+                author,
+                text: rest || cleaned[0].slice(0, 260),
+                is_author: isAuthor,
+                replies: subReplies,
+                source: 'dom',
+            }});
         }}
         return {{
             found_visible_list: true,
             total_dom_items: topItems.length,
             empty_hint: emptyHint,
+            restricted_text: restrictedMatch ? restrictedMatch[0] : '',
+            panel_text: panelText.slice(0, 600),
             items: parsed,
         }};
     }})()""") or {}
 
-    # Prefer structured comments from /aweme/v1/web/comment/list/ XHR matching aweme_id
-    # Iterate in reverse so the latest response (e.g. after clicking comment tab) takes precedence
-    xhr_comments: List[Dict[str, Any]] = []
-    seen_cids = set()
-    xhr_total: Optional[int] = None
-    matched_payloads = []
-    for payload in net.comment_lists:
-        cs = payload.get("comments") or []
-        if not cs:
-            if payload.get("status_code") == 0 and payload.get("total") == 0:
-                matched_payloads.append(payload)
-            continue
-        if any(str(c.get("aweme_id", "")) == str(aweme_id) for c in cs):
-            matched_payloads.append(payload)
 
-    # If multiple payloads matched for the same aweme_id, choose the one whose top comment aligns
-    # best with visible DOM (handles preview vs hot-sorted comment tab responses), else latest.
+def extract_hot_comments(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    aweme_id: str,
+    limit: int = 10,
+    detail_obj: Optional[Dict[str, Any]] = None,
+    replies_of: str = "",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    net.collect(cdp)
+    dom_res = _read_dom_comments_snapshot(cdp, limit=max(limit, 10))
+
     dom_first_text = ""
     if dom_res.get("items"):
         dom_first_text = (dom_res["items"][0].get("author") or "") + " " + (dom_res["items"][0].get("text") or "")
 
-    ordered_payloads = list(reversed(matched_payloads))
-    if len(ordered_payloads) > 1 and dom_first_text:
-        def _align_score(pl: Dict[str, Any]) -> int:
-            cs = pl.get("comments") or []
-            if not cs:
-                return 0
-            score = 0
-            for c in cs[:3]:
-                nick = ((c.get("user") or {}).get("nickname") or "").strip()
-                txt = (c.get("text") or "").strip()[:12]
-                if nick and nick[:4] in dom_first_text:
-                    score += 2
-                if txt and txt in dom_first_text:
-                    score += 3
-            return score
-        ordered_payloads.sort(key=_align_score, reverse=True)
+    author_obj = (detail_obj or {}).get("author") or {}
+    work_author_sec_uid = str(author_obj.get("sec_uid") or "")
+    work_author_uid = str(author_obj.get("uid") or "")
 
-    for pl in ordered_payloads:
-        if xhr_total is None and isinstance(pl.get("total"), int):
-            xhr_total = pl["total"]
-        for c in (pl.get("comments") or []):
-            if aweme_id and str(c.get("aweme_id", "")) not in ("", str(aweme_id)):
-                continue
-            cid = str(c.get("cid") or "")
-            if cid and cid in seen_cids:
-                continue
-            if cid:
-                seen_cids.add(cid)
-            user = c.get("user") or {}
-            text = (c.get("text") or "").strip()
-            if not text and c.get("sticker"):
-                text = "[表情包]"
-            elif not text and c.get("image_list"):
-                text = "[图片评论]"
-            xhr_comments.append({
-                "author": (user.get("nickname") or "").strip(),
-                "text": text[:300],
-                "digg_count": int(c.get("digg_count") or 0),
-                "ip_label": (c.get("ip_label") or "").strip(),
-                "reply_count": int(c.get("reply_comment_total") or 0),
-                "cid": cid,
-            })
-            if len(xhr_comments) >= limit:
-                break
-        if len(xhr_comments) >= limit:
-            break
+    xhr_comments, merge_meta = merge_comments_and_replies(
+        net.comment_lists,
+        net.comment_replies,
+        aweme_id=aweme_id,
+        limit=limit,
+        work_author_sec_uid=work_author_sec_uid,
+        work_author_uid=work_author_uid,
+        dom_first_text=dom_first_text,
+        comment_list_meta=net.comment_list_meta,
+        comment_reply_meta=net.comment_reply_meta,
+        replies_of=replies_of,
+    )
+
+    restricted, restricted_reason = detect_comments_restricted(
+        detail_obj=detail_obj,
+        comment_payloads=net.comment_lists,
+        dom_hint=dom_res,
+    )
 
     if xhr_comments:
-        return xhr_comments[:limit], {
+        return xhr_comments, {
             "source": "xhr",
-            "xhr_total": xhr_total,
+            "xhr_total": merge_meta["xhr_total"],
+            "xhr_captured_count": merge_meta["xhr_captured_count"],
+            "has_more": merge_meta["has_more"],
+            "reply_threads_attached": merge_meta["reply_threads_attached"],
+            "replies_attached": merge_meta["replies_attached"],
+            "target_replies": merge_meta["target_replies"],
             "dom_visible_list": bool(dom_res.get("found_visible_list")),
             "dom_item_count": int(dom_res.get("total_dom_items") or 0),
+            "comments_restricted": restricted,
+            "comments_restricted_reason": restricted_reason,
         }
 
     dom_items = [
-        {"author": it["author"], "text": it["text"], "digg_count": None, "ip_label": "", "reply_count": None, "cid": ""}
+        {
+            "cid": "",
+            "author": cdpmod.sanitize_surrogates(it["author"]),
+            "sec_uid": "",
+            "text": cdpmod.sanitize_surrogates(it["text"]),
+            "digg_count": None,
+            "reply_count": len(it.get("replies") or []),
+            "create_time": 0,
+            "ip_label": "",
+            "is_author": bool(it.get("is_author")),
+            "replies": it.get("replies") or [],
+        }
         for it in (dom_res.get("items") or [])[:limit]
     ]
+    xhr_total = merge_meta["xhr_total"]
     return dom_items, {
         "source": "dom" if dom_items else ("empty" if dom_res.get("empty_hint") or xhr_total == 0 else "none"),
         "xhr_total": xhr_total,
+        "xhr_captured_count": 0,
+        "has_more": merge_meta["has_more"],
+        "reply_threads_attached": 0,
+        "replies_attached": 0,
+        "target_replies": merge_meta["target_replies"],
         "dom_visible_list": bool(dom_res.get("found_visible_list")),
         "dom_item_count": int(dom_res.get("total_dom_items") or 0),
+        "comments_restricted": restricted,
+        "comments_restricted_reason": restricted_reason,
     }
 
 
 # ---------------------------------------------------------------------------
-# Note Reader (read-note)
+# Pure Article Text & Inline Image Helpers
+# ---------------------------------------------------------------------------
+
+def sanitize_article_text(
+    paragraphs: Optional[List[str]] = None,
+    raw_text: str = "",
+    title: str = "",
+    author: str = "",
+) -> Tuple[str, List[str]]:
+    """Clean and normalize article paragraphs, stripping UI noise, zero-width chars, and surrogates."""
+    chunks: List[str] = []
+    if paragraphs:
+        for p in paragraphs:
+            if p:
+                chunks.append(str(p))
+    elif raw_text:
+        chunks.extend(str(raw_text).splitlines())
+
+    cleaned: List[str] = []
+    seen_exact = set()
+    title_norm = re.sub(r"\s+", " ", (title or "")).strip()
+    author_norm = (author or "").strip()
+
+    for raw in chunks:
+        s = cdpmod.sanitize_surrogates(raw)
+        s = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", s)
+        s = re.sub(r"[ \t\r]+", " ", s).strip()
+        if not s:
+            continue
+        if ARTICLE_NOISE_LINE_RE.match(s):
+            continue
+        if re.match(r"^发布时间[:：]?", s):
+            continue
+        if re.match(r"^IP属地[:：]?", s):
+            continue
+        if author_norm and s == author_norm and not cleaned:
+            continue
+        if title_norm and s == title_norm and not cleaned:
+            continue
+        # Deduplicate adjacent identical lines (common in nested DOM containers)
+        if cleaned and cleaned[-1] == s:
+            continue
+        if len(s) > 40 and s in seen_exact:
+            continue
+        seen_exact.add(s)
+        cleaned.append(s)
+
+    return "\n\n".join(cleaned), cleaned
+
+
+def _strip_markdown_to_paragraphs(md_text: str) -> Tuple[List[str], List[str]]:
+    """Convert article markdown body into clean readable paragraphs and extract embedded image URLs."""
+    paragraphs: List[str] = []
+    md_image_urls: List[str] = []
+    seen_imgs = set()
+    img_re = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
+    link_re = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+    for raw_line in (md_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for m in img_re.finditer(line):
+            u = m.group(1).strip()
+            if u and u not in seen_imgs:
+                seen_imgs.add(u)
+                md_image_urls.append(u)
+        line = img_re.sub("", line).strip()
+        if not line:
+            continue
+        # Remove horizontal rule / bare markdown decoration while keeping headings & text
+        if re.fullmatch(r"[-*_]{3,}", line):
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        line = re.sub(r"^>\s*", "", line)
+        line = link_re.sub(r"\1", line)
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        line = re.sub(r"__(.+?)__", r"\1", line)
+        line = line.strip()
+        if line:
+            paragraphs.append(line)
+    return paragraphs, md_image_urls
+
+
+def extract_article_from_detail(detail_obj: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Extract structured article fields from aweme/detail XHR (aweme_type == 163).
+    Supports live Douyin schema:
+      - article_info.article_title, article_info.read_time
+      - article_info.article_content JSON: {"long_article_abstract": str, "markdown": str}
+      - article_info.fe_data JSON: {image_list, head_poster_list: {url_list}, read_time, description, ...}
+    """
+    if not isinstance(detail_obj, dict):
+        return {
+            "title": "", "author": "", "author_sec_uid": "", "publish_time": "",
+            "paragraphs": [], "inline_images": [], "markdown": "", "abstract": "", "read_time": "",
+        }
+
+    author_obj = detail_obj.get("author") or {}
+    author = cdpmod.sanitize_surrogates(str(author_obj.get("nickname") or "").strip())
+    author_sec_uid = str(author_obj.get("sec_uid") or "")
+
+    create_ts = _safe_int(detail_obj.get("create_time"), 0)
+    publish_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(create_ts)) if create_ts > 0 else ""
+
+    article_info = detail_obj.get("article_info") or detail_obj.get("long_article_info") or {}
+    if isinstance(article_info, str):
+        try:
+            article_info = json.loads(article_info)
+        except Exception:
+            article_info = {"article_content": article_info}
+    if not isinstance(article_info, dict):
+        article_info = {}
+
+    fe_data = article_info.get("fe_data") or {}
+    if isinstance(fe_data, str) and fe_data.strip():
+        try:
+            fe_data = json.loads(fe_data)
+        except Exception:
+            fe_data = {}
+    if not isinstance(fe_data, dict):
+        fe_data = {}
+
+    title = cdpmod.sanitize_surrogates(
+        str(
+            article_info.get("article_title")
+            or detail_obj.get("item_title")
+            or detail_obj.get("preview_title")
+            or ""
+        ).strip()
+    )
+    read_time = str(article_info.get("read_time") or fe_data.get("read_time") or "").strip()
+    abstract = ""
+    markdown_body = ""
+    md_img_urls: List[str] = []
+
+    raw_paragraphs: List[str] = []
+    content_raw = (
+        article_info.get("article_content")
+        or article_info.get("content")
+        or detail_obj.get("article_content")
+        or ""
+    )
+    if isinstance(content_raw, str) and content_raw.strip():
+        trimmed = content_raw.strip()
+        if trimmed.startswith(("{", "[")):
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, dict):
+                    abstract = cdpmod.sanitize_surrogates(str(parsed.get("long_article_abstract") or "").strip())
+                    md = parsed.get("markdown")
+                    if isinstance(md, str) and md.strip():
+                        markdown_body = cdpmod.sanitize_surrogates(md.strip())
+                        md_paras, md_img_urls = _strip_markdown_to_paragraphs(markdown_body)
+                        raw_paragraphs.extend(md_paras)
+                    if not raw_paragraphs:
+                        blocks = parsed.get("blocks") or parsed.get("paragraphs") or parsed.get("content") or []
+                        if isinstance(blocks, list):
+                            for blk in blocks:
+                                if isinstance(blk, str) and blk.strip():
+                                    raw_paragraphs.append(blk.strip())
+                                elif isinstance(blk, dict):
+                                    txt = blk.get("text") or blk.get("content") or ""
+                                    if isinstance(txt, str) and txt.strip():
+                                        raw_paragraphs.append(txt.strip())
+                        elif isinstance(parsed.get("text"), str):
+                            raw_paragraphs.extend(parsed["text"].splitlines())
+                    if not raw_paragraphs and abstract:
+                        raw_paragraphs.extend(abstract.splitlines())
+                elif isinstance(parsed, list):
+                    for blk in parsed:
+                        if isinstance(blk, str) and blk.strip():
+                            raw_paragraphs.append(blk.strip())
+                        elif isinstance(blk, dict):
+                            txt = blk.get("text") or blk.get("content") or ""
+                            if isinstance(txt, str) and txt.strip():
+                                raw_paragraphs.append(txt.strip())
+            except Exception:
+                raw_paragraphs.extend(trimmed.splitlines())
+        else:
+            raw_paragraphs.extend(trimmed.splitlines())
+    elif isinstance(content_raw, dict):
+        abstract = cdpmod.sanitize_surrogates(str(content_raw.get("long_article_abstract") or "").strip())
+        md = content_raw.get("markdown")
+        if isinstance(md, str) and md.strip():
+            markdown_body = cdpmod.sanitize_surrogates(md.strip())
+            md_paras, md_img_urls = _strip_markdown_to_paragraphs(markdown_body)
+            raw_paragraphs.extend(md_paras)
+        elif abstract:
+            raw_paragraphs.extend(abstract.splitlines())
+    elif isinstance(content_raw, list):
+        for blk in content_raw:
+            if isinstance(blk, str) and blk.strip():
+                raw_paragraphs.append(blk.strip())
+            elif isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                raw_paragraphs.append(blk["text"].strip())
+
+    desc = cdpmod.sanitize_surrogates(str(detail_obj.get("desc") or fe_data.get("description") or "").strip())
+    if not title and desc:
+        first_line = desc.splitlines()[0].strip()
+        title = first_line[:120]
+    if not raw_paragraphs and desc:
+        raw_paragraphs.extend(desc.splitlines())
+
+    inline_images: List[Dict[str, Any]] = []
+    seen_urls = set()
+
+    def _add_img_entry(u: str, w: int = 0, h: int = 0) -> None:
+        u_clean = str(u or "").strip()
+        if not u_clean or u_clean in seen_urls or u_clean.startswith("data:"):
+            return
+        seen_urls.add(u_clean)
+        inline_images.append({
+            "index": len(inline_images) + 1,
+            "url": u_clean,
+            "alt": "",
+            "natural_size": [w, h],
+        })
+
+    # Collect from fe_data.head_poster_list, fe_data.image_list, markdown images, article_info.images, detail.images
+    head_poster = fe_data.get("head_poster_list")
+    if isinstance(head_poster, dict):
+        for u in (head_poster.get("url_list") or []):
+            _add_img_entry(u)
+            break
+    elif isinstance(head_poster, list):
+        for hp in head_poster:
+            if isinstance(hp, str):
+                _add_img_entry(hp)
+            elif isinstance(hp, dict):
+                ul = hp.get("url_list") or []
+                _add_img_entry(ul[0] if ul else hp.get("url", ""), _safe_int(hp.get("width")), _safe_int(hp.get("height")))
+
+    for raw_list in (fe_data.get("image_list"), article_info.get("images"), detail_obj.get("images")):
+        if not isinstance(raw_list, list):
+            continue
+        for img in raw_list:
+            if isinstance(img, str):
+                _add_img_entry(img)
+            elif isinstance(img, dict):
+                url_list = img.get("url_list") or img.get("download_url_list") or []
+                u = url_list[0] if url_list else (img.get("url") or img.get("src") or "")
+                _add_img_entry(u, _safe_int(img.get("width")), _safe_int(img.get("height")))
+
+    for u in md_img_urls:
+        _add_img_entry(u)
+
+    return {
+        "title": title,
+        "author": author,
+        "author_sec_uid": author_sec_uid,
+        "publish_time": publish_time,
+        "paragraphs": raw_paragraphs,
+        "inline_images": inline_images,
+        "markdown": markdown_body,
+        "abstract": abstract,
+        "read_time": read_time,
+    }
+
+
+def merge_article_data(
+    dom_data: Dict[str, Any],
+    detail_data: Dict[str, Any],
+    page_title: str = "",
+) -> Dict[str, Any]:
+    """Merge DOM and XHR article extractions, preferring richer/cleaner content."""
+    dom = dom_data or {}
+    det = detail_data or {}
+
+    title = (dom.get("title") or det.get("title") or "").strip()
+    if not title:
+        title = re.sub(r"\s*-\s*抖音\s*$", "", page_title or dom.get("page_title") or "").strip()
+    title = cdpmod.sanitize_surrogates(title)
+
+    author = cdpmod.sanitize_surrogates((dom.get("author") or det.get("author") or "").strip())
+    publish_time = cdpmod.sanitize_surrogates((dom.get("publish_time") or det.get("publish_time") or "").strip())
+
+    dom_text, dom_paras = sanitize_article_text(
+        paragraphs=dom.get("paragraphs") or None,
+        raw_text=dom.get("raw_text") or "",
+        title=title,
+        author=author,
+    )
+    det_text, det_paras = sanitize_article_text(
+        paragraphs=det.get("paragraphs") or None,
+        title=title,
+        author=author,
+    )
+
+    if len(dom_text) >= len(det_text) and dom_text:
+        article_text, paragraphs, text_source = dom_text, dom_paras, "dom"
+    elif det_text:
+        article_text, paragraphs, text_source = det_text, det_paras, "xhr"
+    else:
+        article_text, paragraphs, text_source = "", [], "none"
+
+    # Merge inline images (DOM first to preserve reading order, then XHR extras)
+    merged_imgs: List[Dict[str, Any]] = []
+    seen_img_urls = set()
+    for src_list in (dom.get("inline_images") or [], det.get("inline_images") or []):
+        for im in src_list:
+            u = str(im.get("url") or im.get("src") or "").strip()
+            if not u or u in seen_img_urls:
+                continue
+            seen_img_urls.add(u)
+            entry = {
+                "index": len(merged_imgs) + 1,
+                "url": u,
+                "alt": cdpmod.sanitize_surrogates(str(im.get("alt") or "").strip()),
+                "natural_size": im.get("natural_size") or [0, 0],
+            }
+            if im.get("screenshot_path"):
+                entry["screenshot_path"] = im["screenshot_path"]
+                entry["bytes"] = im.get("bytes", 0)
+                entry["sha256"] = im.get("sha256", "")
+            merged_imgs.append(entry)
+
+    return {
+        "title": title,
+        "author": author,
+        "author_sec_uid": det.get("author_sec_uid") or "",
+        "publish_time": publish_time,
+        "article_text": article_text,
+        "paragraphs": paragraphs,
+        "inline_images": merged_imgs,
+        "text_source": text_source,
+        "markdown": det.get("markdown") or "",
+        "abstract": det.get("abstract") or "",
+        "read_time": det.get("read_time") or "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Single-Load Fast Auto-Detection Probe
+# ---------------------------------------------------------------------------
+
+def _probe_page_type_dom(cdp: CDPClient) -> Dict[str, Any]:
+    return cdp.eval_js("""(() => {
+        const url = location.href || '';
+        const pathname = location.pathname || '';
+        const v = [...document.querySelectorAll('video')].find(x => {
+            const r = x.getBoundingClientRect();
+            return r.width > 100 && r.height > 100;
+        });
+        const hasVideoReady = Boolean(v && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 1);
+        const pc = document.querySelector('[data-e2e="player-container"]');
+        const hasNoteDetail = Boolean(document.querySelector('[data-e2e="note-detail"]'));
+        let hasCarouselCounter = false;
+        let hasNoteImages = false;
+        if (pc) {
+            hasNoteImages = [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100);
+            if (pc.querySelector('.dySwiperSlide')) hasCarouselCounter = true;
+            if (!hasCarouselCounter) {
+                for (const el of pc.querySelectorAll('div,span')) {
+                    const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
+                    if (/^\\d+\\/\\d+$/.test(txt)) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0 && r.width <= 180 && r.height <= 80) {
+                            hasCarouselCounter = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        const articleEl = document.querySelector('article, [data-e2e="article-detail"], [data-e2e="article-content"], [class*="article-content"], [class*="articleContent"]');
+        const wideParas = [...document.querySelectorAll('p')].filter(p => {
+            if (p.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container')) return false;
+            const r = p.getBoundingClientRect();
+            return r.width >= 300 && (p.innerText || '').trim().length >= 15;
+        });
+        const articleTextLen = articleEl
+            ? (articleEl.innerText || '').trim().length
+            : wideParas.reduce((acc, p) => acc + (p.innerText || '').trim().length, 0);
+        // Live gotcha: /article/ pages can still contain BGM/mini-player <video> elements!
+        // Always prioritize pathname '/article/' before checking video elements.
+        const hasArticleDom = Boolean(
+            pathname.startsWith('/article/')
+            || (articleEl && articleTextLen > 60 && !hasVideoReady && !hasNoteDetail)
+        );
+        return {
+            url,
+            ready_state: document.readyState || '',
+            has_video_el: Boolean(v),
+            has_video_ready: hasVideoReady,
+            has_note_detail: hasNoteDetail,
+            has_carousel_counter: hasCarouselCounter,
+            has_note_images: hasNoteImages,
+            has_article_dom: hasArticleDom,
+            article_text_len: articleTextLen,
+        };
+    })()""") or {}
+
+
+def _detect_work_on_page(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    expected_id: Optional[str],
+    budget: ReadBudget,
+    hint_kind: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Fast 1-3s single-load detection loop.
+    Inspects location.href, captured aweme/detail XHR, and visible DOM simultaneously.
+    Exits immediately on confident type detection, safety trigger, or budget expiration.
+    """
+    detect_wait = budget.cap_timeout(AUTO_DETECT_MAX_WAIT)
+    deadline = time.time() + detect_wait
+    detected_kind: Optional[str] = None
+    reason = "pending"
+    dom_probe: Dict[str, Any] = {}
+    detail_obj: Optional[Dict[str, Any]] = None
+    early_safety: Optional[Dict[str, Any]] = None
+    ticks = 0
+
+    while time.time() < deadline and not budget.expired():
+        ticks += 1
+        cdp.pump_events(0.20)
+        net.collect(cdp)
+        try:
+            dom_probe = _probe_page_type_dom(cdp)
+        except Exception as e:
+            if cdpmod.is_transient_nav_error(e):
+                time.sleep(0.15)
+                continue
+            dom_probe = {}
+
+        cur_url = dom_probe.get("url") or ""
+        cur_id = extract_aweme_id(cur_url) or expected_id or ""
+        detail_obj = net.find_detail(cur_id)
+        detected_kind, reason = classify_work_type(cur_url, detail_obj, dom_probe)
+
+        budget.maybe_heartbeat("detect", f"kind={detected_kind or 'pending'} reason={reason}")
+
+        if detected_kind is not None:
+            break
+
+        # Fast-abort on captcha / login / unavailable after brief initial load
+        if ticks >= 4 and ticks % 3 == 0:
+            try:
+                s = check_safety(cdp)
+                if s["captcha_detected"] or s["login_expired"] or s["unavailable"]:
+                    early_safety = s
+                    break
+            except Exception:
+                pass
+
+    net.collect(cdp)
+    cur_url = dom_probe.get("url") or ""
+    cur_id = extract_aweme_id(cur_url) or expected_id or ""
+    if detail_obj is None:
+        detail_obj = net.find_detail(cur_id)
+    if detected_kind is None:
+        detected_kind, reason = classify_work_type(cur_url, detail_obj, dom_probe)
+    if detected_kind is None:
+        fallback = infer_url_kind(cur_url) or (hint_kind if hint_kind in ("note", "video", "article") else "video")
+        detected_kind = fallback
+        reason = f"fallback_{fallback}"
+
+    return {
+        "detected_type": detected_kind,
+        "reason": reason,
+        "url": cur_url,
+        "aweme_id": cur_id,
+        "detail_obj": detail_obj,
+        "dom_probe": dom_probe,
+        "early_safety": early_safety,
+        "ticks": ticks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Note Reader (_read_note_on_page / run_read_note)
 # ---------------------------------------------------------------------------
 
 def _get_note_carousel_state(cdp: CDPClient) -> Dict[str, Any]:
@@ -886,7 +2026,6 @@ def _get_note_carousel_state(cdp: CDPClient) -> Dict[str, Any]:
         if (!pc) return {has_pc: false};
         const pcRect = pc.getBoundingClientRect();
 
-        // 1. Locate x/y counter pill inside player-container
         let bestCounter = null;
         for (const el of pc.querySelectorAll('div,span')) {
             const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
@@ -912,7 +2051,6 @@ def _get_note_carousel_state(cdp: CDPClient) -> Dict[str, Any]:
             }
         }
 
-        // 2. Inspect visible active image(s) inside player-container
         const imgs = [...pc.querySelectorAll('img')].map(img => {
             const r = img.getBoundingClientRect();
             const cx = r.x + r.width / 2;
@@ -929,7 +2067,6 @@ def _get_note_carousel_state(cdp: CDPClient) -> Dict[str, Any]:
         }).filter(i => i.natW > 100 || i.rect[2] > 100);
 
         const activeImgs = imgs.filter(i => i.inPc);
-        // Prefer foreground image (usually has className, smaller/aspect-fitted vs full bg)
         activeImgs.sort((a, b) => (b.cls ? 1 : 0) - (a.cls ? 1 : 0));
         const activeImg = activeImgs[0] || null;
         const uniqueSrcs = [...new Set(imgs.map(i => i.src).filter(Boolean))];
@@ -948,7 +2085,7 @@ def _get_note_carousel_state(cdp: CDPClient) -> Dict[str, Any]:
 
 
 def _wait_slide_settled(cdp: CDPClient, expected_cur: Optional[int] = None, timeout: float = 2.5) -> Dict[str, Any]:
-    deadline = time.time() + timeout
+    deadline = time.time() + max(0.2, timeout)
     last_rect = None
     stable_ticks = 0
     state: Dict[str, Any] = {}
@@ -989,7 +2126,6 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
                 return True, st
         return False, st
 
-    # Strategy 1: Trusted CDP mouse click on the arrow button inside counter pill
     if arrow_rect and arrow_rect[2] > 4 and arrow_rect[3] > 4:
         cx = arrow_rect[0] + arrow_rect[2] / 2.0
         cy = arrow_rect[1] + arrow_rect[3] / 2.0
@@ -998,12 +2134,10 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
         if ok:
             return True, f"cdp_click_{direction}", st
 
-    # Re-check once right before Strategy 2 to avoid double-flipping a slow Strategy 1 render
     st_mid = _get_note_carousel_state(cdp)
     if (st_mid.get("counter") or {}).get("cur") not in (None, cur_before):
         return True, f"cdp_click_late_{direction}", st_mid
 
-    # Strategy 2: JS click directly on the arrow DOM element
     child_idx = 2 if direction == "next" else 0
     js_clicked = cdp.eval_js(f"""(() => {{
         const pc = document.querySelector('[data-e2e="player-container"]');
@@ -1022,7 +2156,6 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
         if ok:
             return True, f"js_click_{direction}", st
 
-    # Strategy 3: Keyboard ArrowRight / ArrowLeft (blur any focused input first)
     try:
         cdp.eval_js("if (document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) || (document.activeElement && document.activeElement.isContentEditable)) document.activeElement.blur(); true;")
     except Exception:
@@ -1039,7 +2172,6 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
 
 
 def _extract_note_meta(cdp: CDPClient) -> Dict[str, Any]:
-    # First check if there is a visible '展开' inside the right description area (not near login/comment)
     meta = cdp.eval_js("""(() => {
         const nd = document.querySelector('[data-e2e="note-detail"]') || document;
         const userInfo = nd.querySelector('[data-e2e="user-info"]');
@@ -1055,7 +2187,6 @@ def _extract_note_meta(cdp: CDPClient) -> Dict[str, Any]:
             }
         }
 
-        // Right panel description sits directly below [data-e2e="user-info"]
         let desc = '';
         let descContainer = null;
         if (userInfo && userInfo.parentElement) {
@@ -1072,7 +2203,6 @@ def _extract_note_meta(cdp: CDPClient) -> Dict[str, Any]:
                 break;
             }
         }
-        // Check if description visually truncated with visible 展开 button inside descContainer
         let expanded = false;
         if (descContainer) {
             const expBtn = [...descContainer.querySelectorAll('span,button,div')].find(el => {
@@ -1107,7 +2237,6 @@ def _extract_note_meta(cdp: CDPClient) -> Dict[str, Any]:
             meta["desc"] = desc2
 
     desc = (meta.get("desc") or "").strip()
-    # Clean trailing publish-time & 展开/收起 UI artifacts cleanly while preserving full body
     desc_lines = [ln.strip() for ln in desc.splitlines() if ln.strip()]
     publish_time = ""
     cleaned_lines = []
@@ -1125,13 +2254,17 @@ def _extract_note_meta(cdp: CDPClient) -> Dict[str, Any]:
         title_text = re.sub(r"\s*-\s*抖音\s*$", "", meta.get("page_title") or "").strip()
 
     return {
-        "title": title_text,
-        "author": (meta.get("author") or "").strip(),
-        "publish_time": publish_time,
+        "title": cdpmod.sanitize_surrogates(title_text),
+        "author": cdpmod.sanitize_surrogates((meta.get("author") or "").strip()),
+        "publish_time": cdpmod.sanitize_surrogates(publish_time),
     }
 
 
-def _open_note_comments_tab(cdp: CDPClient, net: NetworkCapture) -> Dict[str, Any]:
+def _open_note_comments_tab(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    budget: Optional[ReadBudget] = None,
+) -> Dict[str, Any]:
     res = cdp.eval_js("""(() => {
         const root = document.querySelector('[data-e2e="note-detail"]') || document;
         const cands = [...root.querySelectorAll('div,span,button')].filter(el => {
@@ -1142,7 +2275,6 @@ def _open_note_comments_tab(cdp: CDPClient, net: NetworkCapture) -> Dict[str, An
             return r.width > 0 && r.height > 0;
         });
         if (!cands.length) return {clicked: false, reason: 'tab_not_found'};
-        // Prefer candidate whose parent also contains '相关推荐'
         let pick = cands.find(el => {
             const p = el.parentElement;
             return p && (p.innerText || '').includes('相关推荐');
@@ -1152,8 +2284,9 @@ def _open_note_comments_tab(cdp: CDPClient, net: NetworkCapture) -> Dict[str, An
     })()""") or {}
 
     if res.get("clicked"):
-        deadline = time.time() + 3.5
-        while time.time() < deadline:
+        wait_s = budget.cap_timeout(3.5) if budget else 3.5
+        deadline = time.time() + wait_s
+        while time.time() < deadline and not (budget and budget.expired()):
             cdp.pump_events(0.25)
             net.collect(cdp)
             vis_count = cdp.eval_js("""(() => {
@@ -1172,350 +2305,433 @@ def _open_note_comments_tab(cdp: CDPClient, net: NetworkCapture) -> Dict[str, An
     return res
 
 
-def run_read_note(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
-    t0 = time.time()
-    try:
-        target_url, expected_id = resolve_target(args.target, "note")
-    except ValueError as e:
-        return {"ok": False, "type": "note", "error": str(e), "read_complete": False, "missing": ["invalid_target"]}, 2
+def _read_note_on_page(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    args: argparse.Namespace,
+    target_url: str,
+    expected_id: Optional[str],
+    budget: ReadBudget,
+    t0: float,
+    detail_obj: Optional[Dict[str, Any]] = None,
+    detect_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], int]:
+    out_dir = Path(getattr(args, "out_dir", DEFAULT_OUT_DIR))
+    keep_page = bool(getattr(args, "keep_page", False))
+    comments_limit = int(getattr(args, "comments_limit", 10))
+    quality = int(getattr(args, "quality", 82))
+    clip_mode = getattr(args, "clip", "player")
+    fixed_names = bool(getattr(args, "fixed_names", False))
+    clean_before = bool(getattr(args, "clean_before", False))
+    no_cleanup = bool(getattr(args, "no_cleanup", False))
 
-    out_dir = Path(args.out_dir)
-    work_tab = get_work_tab()
-    if is_chat_url(work_tab.get("url", "")):
-        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
-
-    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
-    net = NetworkCapture()
-    park_info: Dict[str, Any] = {"parked": False}
-    try:
-        cdp.call("Network.enable")
-        cdp.bring_to_front()
-        cdp.call("Page.navigate", {"url": target_url}, timeout=20.0)
-
-        # Wait for player-container hydration (images + controls)
-        hydrated = False
-        deadline = time.time() + 14.0
-        while time.time() < deadline:
-            cdp.pump_events(0.25)
-            net.drain(cdp)
-            ready = cdp.eval_js("""(() => {
-                const pc = document.querySelector('[data-e2e="player-container"]');
-                if (!pc) return false;
-                const hasImg = [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100);
-                const hasCtrl = Boolean(pc.querySelector('xg-icon.xgplayer-play'));
-                return hasImg && hasCtrl;
-            })()""")
-            if ready:
-                hydrated = True
+    # Wait for player-container hydration (images + controls), early-exiting on redirect/safety/timeout
+    hydrated = False
+    hydrate_wait = budget.cap_timeout(12.0)
+    deadline = time.time() + hydrate_wait
+    redirect_kind: Optional[str] = None
+    while time.time() < deadline and not budget.expired():
+        cdp.pump_events(0.25)
+        net.drain(cdp)
+        probe = cdp.eval_js("""(() => {
+            const url = location.href || '';
+            const pc = document.querySelector('[data-e2e="player-container"]');
+            const hasImg = pc ? [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100) : false;
+            const hasCtrl = pc ? Boolean(pc.querySelector('xg-icon.xgplayer-play')) : false;
+            return {url, hasImg, hasCtrl};
+        })()""") or {}
+        cur_u = probe.get("url") or ""
+        uk = infer_url_kind(cur_u)
+        if uk in ("article", "video"):
+            redirect_kind = uk
+            break
+        if probe.get("hasImg") and probe.get("hasCtrl"):
+            hydrated = True
+            break
+        budget.maybe_heartbeat("hydrate_note", f"img={probe.get('hasImg')} ctrl={probe.get('hasCtrl')}")
+        if time.time() - t0 > 2.5:
+            early = check_safety(cdp)
+            if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
                 break
-            # Fast-abort if captcha or unavailable appeared early
-            if time.time() - t0 > 3.0:
-                early = check_safety(cdp)
-                if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
-                    break
 
-        time.sleep(0.5)
-        net.collect(cdp)
+    if not budget.expired():
+        time.sleep(0.35)
+    net.collect(cdp)
 
-        safety = check_safety(cdp)
-        actual_url = safety["url"] or target_url
-        actual_id = extract_aweme_id(actual_url) or expected_id or ""
+    safety = check_safety(cdp)
+    actual_url = safety["url"] or target_url
+    actual_id = extract_aweme_id(actual_url) or expected_id or ""
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
 
-        if safety["captcha_detected"] or safety["login_expired"]:
-            err = "captcha_detected" if safety["captcha_detected"] else "login_expired"
-            log_safety_event(err, f"read-note url={actual_url}")
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "note",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "image_count": 0,
-                "images": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": [err],
-                "captcha_detected": safety["captcha_detected"],
-                "login_expired": safety["login_expired"],
-                "error": err,
-                "parked": not args.keep_page,
-            }, 3
+    if safety["captcha_detected"] or safety["login_expired"]:
+        err = "captcha_detected" if safety["captcha_detected"] else "login_expired"
+        log_safety_event(err, f"read-note url={actual_url}")
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "note",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": [err],
+            "captcha_detected": safety["captcha_detected"],
+            "login_expired": safety["login_expired"],
+            "error": err,
+            "parked": not keep_page,
+        }, 3
 
-        if safety["unavailable"]:
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "note",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "image_count": 0,
-                "images": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["work_unavailable"],
-                "captcha_detected": False,
-                "error": "work_unavailable",
-                "parked": not args.keep_page,
-            }, 4
+    if safety["unavailable"]:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "note",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["work_unavailable"],
+            "captcha_detected": False,
+            "error": "work_unavailable",
+            "parked": not keep_page,
+        }, 4
 
-        # Check URL drift or redirect to /video/
-        drifted = bool(expected_id and actual_id and actual_id != expected_id)
-        if drifted:
-            return {
-                "ok": False,
-                "aweme_id": expected_id,
-                "actual_aweme_id": actual_id,
-                "type": "note",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "image_count": 0,
-                "images": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["url_drifted"],
-                "drifted": True,
-                "captcha_detected": False,
-                "error": "url_drifted",
-                "parked": not args.keep_page,
-            }, 4
+    drifted = bool(expected_id and actual_id and actual_id != expected_id)
+    if drifted:
+        return {
+            "ok": False,
+            "aweme_id": expected_id,
+            "actual_aweme_id": actual_id,
+            "type": "note",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["url_drifted"],
+            "drifted": True,
+            "captcha_detected": False,
+            "error": "url_drifted",
+            "parked": not keep_page,
+        }, 4
 
-        if "/video/" in actual_url and "/note/" not in actual_url:
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "note",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "image_count": 0,
-                "images": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["redirected_to_video"],
-                "captcha_detected": False,
-                "error": "redirected_to_video_use_read_video",
-                "parked": not args.keep_page,
-            }, 4
+    if redirect_kind == "article" or "/article/" in actual_url:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "note",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["redirected_to_article"],
+            "captcha_detected": False,
+            "error": "redirected_to_article_use_read_article",
+            "parked": not keep_page,
+        }, 4
 
-        # Step 1: Read playback state FIRST, then pause & prevent auto-advance
-        playback_info = read_and_stop_playback(cdp)
-        # Re-check after short settle in case late media-canplay restarted playback
-        time.sleep(0.4)
+    if (redirect_kind == "video" or "/video/" in actual_url) and "/note/" not in actual_url:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "note",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["redirected_to_video"],
+            "captcha_detected": False,
+            "error": "redirected_to_video_use_read_video",
+            "parked": not keep_page,
+        }, 4
+
+    if budget.expired():
+        meta = _extract_note_meta(cdp)
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "note",
+            "url": actual_url,
+            "title": meta["title"],
+            "author": meta["author"],
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": True,
+            "missing": ["timeout_exceeded"],
+            "captcha_detected": False,
+            "drifted": False,
+            "out_dir": str(out_dir),
+            "parked": not keep_page,
+            "meta": {"elapsed_ms": round((time.time() - t0) * 1000, 1), "hydrated": hydrated, "detect": detect_info},
+        }, 4
+
+    # Step 1: Read playback state FIRST, then pause & prevent auto-advance
+    playback_info = read_and_stop_playback(cdp)
+    if not budget.expired():
+        time.sleep(0.35)
         st_check = _get_note_carousel_state(cdp)
-        time.sleep(0.45)
+        time.sleep(0.40)
         st_check2 = _get_note_carousel_state(cdp)
         c1 = (st_check.get("counter") or {}).get("cur")
         c2 = (st_check2.get("counter") or {}).get("cur")
         if c1 and c2 and c1 != c2:
             playback_info["auto_advance_retry"] = read_and_stop_playback(cdp)
 
-        cleanup_info = prepare_out_dir(
-            out_dir,
-            work_prefix=f"note_{actual_id or 'unknown'}",
-            fixed_names=args.fixed_names,
-            clean_before=args.clean_before,
-            no_cleanup=args.no_cleanup,
-        )
+    cleanup_info = prepare_out_dir(
+        out_dir,
+        work_prefix=f"note_{actual_id or 'unknown'}",
+        fixed_names=fixed_names,
+        clean_before=clean_before,
+        no_cleanup=no_cleanup,
+    )
 
-        # Step 2: Determine image_count (x/y)
-        state = _wait_slide_settled(cdp, timeout=2.5)
-        counter = state.get("counter")
-        single_image_mode = False
-        if counter and counter.get("total", 0) >= 1:
-            total = int(counter["total"])
-            cur = int(counter["cur"])
-        elif state.get("active_img") and state.get("unique_img_count", 0) == 1:
-            total = 1
-            cur = 1
-            single_image_mode = True
-        else:
-            meta = _extract_note_meta(cdp)
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "note",
-                "url": actual_url,
-                "title": meta["title"],
-                "author": meta["author"],
-                "image_count": 0,
-                "images": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["image_count_unreadable"],
-                "captcha_detected": False,
-                "drifted": False,
-                "parked": not args.keep_page,
-                "meta": {"hydrated": hydrated, "playback": playback_info},
-            }, 4
-
-        # Step 3: If page auto-advanced past slide 1 before pausing, rewind back to slide 1
-        rewind_steps = 0
-        if not single_image_mode and cur > 1 and total > 1:
-            for _ in range(total + 1):
-                if cur == 1:
-                    break
-                moved, _, st_after = _flip_note_slide(cdp, "prev", cur)
-                rewind_steps += 1
-                if not moved:
-                    break
-                c_after = st_after.get("counter") or {}
-                cur = int(c_after.get("cur") or cur)
-            state = _wait_slide_settled(cdp, expected_cur=cur, timeout=2.0)
-
-        # Step 4: Walk & screenshot every slide 1..total with strict index verification
-        captured: Dict[int, Dict[str, Any]] = {}
-        flip_log: List[Dict[str, Any]] = []
-        consecutive_stuck = 0
-        max_steps = max(2, total * 2 + 2)
-
-        for step in range(max_steps):
-            # Guard URL drift & captcha on every step
-            cur_url = cdp.eval_js("location.href") or ""
-            if expected_id and extract_aweme_id(cur_url) not in (None, expected_id):
-                drifted = True
-                break
-
-            state = _wait_slide_settled(cdp, timeout=2.0)
-            if single_image_mode:
-                cur_idx = 1
-            else:
-                c = state.get("counter")
-                if not c:
-                    break
-                cur_idx = int(c["cur"])
-
-            if 1 <= cur_idx <= total and cur_idx not in captured:
-                cdp.bring_to_front()
-                time.sleep(0.08)
-                fname = f"slide_{cur_idx:02d}.jpg" if args.fixed_names else f"note_{actual_id}_{cur_idx:02d}.jpg"
-                shot_clip = state.get("pc_rect") if args.clip == "player" else None
-                shot = cdp.capture_jpeg(out_dir / fname, quality=args.quality, clip=shot_clip)
-                active_img = state.get("active_img") or {}
-                captured[cur_idx] = {
-                    "index": cur_idx,
-                    "screenshot_path": shot["screenshot_path"],
-                    "bytes": shot["bytes"],
-                    "sha256": shot["sha256"],
-                    "image_url": (active_img.get("src") or "")[:180],
-                    "natural_size": [active_img.get("natW", 0), active_img.get("natH", 0)],
-                }
-
-            if len(captured) >= total:
-                break
-
-            if single_image_mode:
-                break
-
-            # Choose direction toward remaining uncaptured indices
-            remaining = [i for i in range(1, total + 1) if i not in captured]
-            want_next = any(i > cur_idx for i in remaining)
-            direction = "next" if want_next else "prev"
-            moved, method, st_after = _flip_note_slide(cdp, direction, cur_idx)
-            new_cur = int(((st_after.get("counter") or {}).get("cur")) or cur_idx)
-            flip_log.append({"from": cur_idx, "dir": direction, "moved": moved, "to": new_cur, "method": method})
-            if not moved:
-                # Try opposite direction once (handles non-wrapping carousel at ends)
-                alt_dir = "prev" if direction == "next" else "next"
-                moved2, method2, st_after2 = _flip_note_slide(cdp, alt_dir, cur_idx)
-                new_cur2 = int(((st_after2.get("counter") or {}).get("cur")) or cur_idx)
-                flip_log.append({"from": cur_idx, "dir": alt_dir, "moved": moved2, "to": new_cur2, "method": method2})
-                if not moved2:
-                    consecutive_stuck += 1
-                    if consecutive_stuck >= 2:
-                        break
-                else:
-                    consecutive_stuck = 0
-            else:
-                consecutive_stuck = 0
-
-        # Step 5: Extract title, author, and hot comments
+    # Step 2: Determine image_count (x/y)
+    state = _wait_slide_settled(cdp, timeout=budget.cap_timeout(2.5, floor_s=0.3))
+    counter = state.get("counter")
+    single_image_mode = False
+    if counter and counter.get("total", 0) >= 1:
+        total = int(counter["total"])
+        cur = int(counter["cur"])
+    elif state.get("active_img") and state.get("unique_img_count", 0) == 1:
+        total = 1
+        cur = 1
+        single_image_mode = True
+    else:
         meta = _extract_note_meta(cdp)
-        tab_info = _open_note_comments_tab(cdp, net)
-        hot_comments, comments_meta = extract_hot_comments(cdp, net, actual_id, limit=args.comments_limit)
-
-        # Post-read safety check (catch late captcha)
-        post_safety = check_safety(cdp)
-        if post_safety["captcha_detected"]:
-            log_safety_event("captcha_detected", f"read-note-post url={actual_url}")
-
-        # Step 6: Strict completeness validation (never fake read_complete!)
-        images_sorted = [captured[i] for i in sorted(captured.keys())]
-        missing: List[Any] = [i for i in range(1, total + 1) if i not in captured]
-        warnings: List[str] = []
-
-        # Validate non-empty files and distinct screenshots across slides
-        for img_entry in images_sorted:
-            if img_entry["bytes"] < 2048:
-                missing.append(f"slide_{img_entry['index']}_corrupt_screenshot")
-        if total > 1 and len(images_sorted) == total:
-            unique_hashes = {x["sha256"] for x in images_sorted}
-            if len(unique_hashes) < len(images_sorted):
-                warnings.append("duplicate_screenshot_hash_detected")
-                # Find which indices duplicated an earlier hash
-                seen_h: Dict[str, int] = {}
-                for x in images_sorted:
-                    if x["sha256"] in seen_h:
-                        missing.append(f"slide_{x['index']}_identical_to_{seen_h[x['sha256']]}")
-                    else:
-                        seen_h[x["sha256"]] = x["index"]
-
-        if drifted:
-            missing.append("url_drifted_mid_read")
-        if post_safety["captcha_detected"]:
-            missing.append("captcha_detected")
-
-        read_complete = (
-            total >= 1
-            and len(images_sorted) == total
-            and len(missing) == 0
-            and not drifted
-            and not post_safety["captcha_detected"]
-        )
-
-        result = {
-            "ok": read_complete,
+        missing_list = ["timeout_exceeded"] if budget.timed_out else ["image_count_unreadable"]
+        return {
+            "ok": False,
             "aweme_id": actual_id,
             "type": "note",
             "url": actual_url,
             "title": meta["title"],
             "author": meta["author"],
-            "image_count": total,
-            "images": images_sorted,
-            "hot_comments": hot_comments,
-            "read_complete": read_complete,
-            "missing": missing,
-            "captcha_detected": post_safety["captcha_detected"],
-            "drifted": drifted,
-            "out_dir": str(out_dir),
-            "meta": {
-                "elapsed_ms": round((time.time() - t0) * 1000, 1),
-                "hydrated": hydrated,
-                "single_image_mode": single_image_mode,
-                "rewind_steps": rewind_steps,
-                "clip_mode": args.clip,
-                "publish_time": meta["publish_time"],
-                "playback": playback_info,
-                "flip_log": flip_log,
-                "comments_tab": tab_info,
-                "comments_meta": comments_meta,
-                "cleanup": cleanup_info,
-                "warnings": warnings,
-            },
-        }
-        exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
-        return result, exit_code
+            "image_count": 0,
+            "images": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": missing_list,
+            "captcha_detected": False,
+            "drifted": False,
+            "parked": not keep_page,
+            "meta": {"hydrated": hydrated, "playback": playback_info, "detect": detect_info},
+        }, 4
+
+    # Step 3: Rewind back to slide 1 if page auto-advanced before pausing
+    rewind_steps = 0
+    if not single_image_mode and cur > 1 and total > 1:
+        for _ in range(total + 1):
+            if cur == 1 or budget.expired():
+                break
+            moved, _, st_after = _flip_note_slide(cdp, "prev", cur)
+            rewind_steps += 1
+            if not moved:
+                break
+            c_after = st_after.get("counter") or {}
+            cur = int(c_after.get("cur") or cur)
+            budget.maybe_heartbeat("note_rewind", f"cur={cur}/{total}")
+        if not budget.expired():
+            state = _wait_slide_settled(cdp, expected_cur=cur, timeout=budget.cap_timeout(2.0, floor_s=0.2))
+
+    # Step 4: Walk & screenshot every slide 1..total with strict index verification
+    captured: Dict[int, Dict[str, Any]] = {}
+    flip_log: List[Dict[str, Any]] = []
+    consecutive_stuck = 0
+    max_steps = max(2, total * 2 + 2)
+
+    for _step in range(max_steps):
+        if budget.expired():
+            break
+        cur_url = cdp.eval_js("location.href") or ""
+        if expected_id and extract_aweme_id(cur_url) not in (None, expected_id):
+            drifted = True
+            break
+
+        state = _wait_slide_settled(cdp, timeout=budget.cap_timeout(2.0, floor_s=0.2))
+        if single_image_mode:
+            cur_idx = 1
+        else:
+            c = state.get("counter")
+            if not c:
+                break
+            cur_idx = int(c["cur"])
+
+        if 1 <= cur_idx <= total and cur_idx not in captured:
+            cdp.bring_to_front()
+            time.sleep(0.08)
+            fname = f"slide_{cur_idx:02d}.jpg" if fixed_names else f"note_{actual_id}_{cur_idx:02d}.jpg"
+            shot_clip = state.get("pc_rect") if clip_mode == "player" else None
+            shot = cdp.capture_jpeg(out_dir / fname, quality=quality, clip=shot_clip)
+            active_img = state.get("active_img") or {}
+            captured[cur_idx] = {
+                "index": cur_idx,
+                "screenshot_path": shot["screenshot_path"],
+                "bytes": shot["bytes"],
+                "sha256": shot["sha256"],
+                "image_url": (active_img.get("src") or "")[:180],
+                "natural_size": [active_img.get("natW", 0), active_img.get("natH", 0)],
+            }
+            budget.maybe_heartbeat("read_note", f"slides={len(captured)}/{total}")
+
+        if len(captured) >= total or single_image_mode or budget.expired():
+            break
+
+        remaining = [i for i in range(1, total + 1) if i not in captured]
+        want_next = any(i > cur_idx for i in remaining)
+        direction = "next" if want_next else "prev"
+        moved, method, st_after = _flip_note_slide(cdp, direction, cur_idx)
+        new_cur = int(((st_after.get("counter") or {}).get("cur")) or cur_idx)
+        flip_log.append({"from": cur_idx, "dir": direction, "moved": moved, "to": new_cur, "method": method})
+        if not moved:
+            alt_dir = "prev" if direction == "next" else "next"
+            moved2, method2, st_after2 = _flip_note_slide(cdp, alt_dir, cur_idx)
+            new_cur2 = int(((st_after2.get("counter") or {}).get("cur")) or cur_idx)
+            flip_log.append({"from": cur_idx, "dir": alt_dir, "moved": moved2, "to": new_cur2, "method": method2})
+            if not moved2:
+                consecutive_stuck += 1
+                if consecutive_stuck >= 2:
+                    break
+            else:
+                consecutive_stuck = 0
+        else:
+            consecutive_stuck = 0
+
+    # Step 5: Extract title, author, and hot comments
+    meta = _extract_note_meta(cdp)
+    tab_info: Dict[str, Any] = {}
+    if not budget.expired():
+        tab_info = _open_note_comments_tab(cdp, net, budget=budget)
+    hot_comments, comments_meta = extract_hot_comments(
+        cdp, net, actual_id, limit=comments_limit, detail_obj=detail_obj
+    )
+
+    post_safety = check_safety(cdp)
+    if post_safety["captcha_detected"]:
+        log_safety_event("captcha_detected", f"read-note-post url={actual_url}")
+
+    # Step 6: Strict completeness validation
+    images_sorted = [captured[i] for i in sorted(captured.keys())]
+    missing: List[Any] = [i for i in range(1, total + 1) if i not in captured]
+    warnings: List[str] = []
+
+    for img_entry in images_sorted:
+        if img_entry["bytes"] < 2048:
+            missing.append(f"slide_{img_entry['index']}_corrupt_screenshot")
+    if total > 1 and len(images_sorted) == total:
+        unique_hashes = {x["sha256"] for x in images_sorted}
+        if len(unique_hashes) < len(images_sorted):
+            warnings.append("duplicate_screenshot_hash_detected")
+            seen_h: Dict[str, int] = {}
+            for x in images_sorted:
+                if x["sha256"] in seen_h:
+                    missing.append(f"slide_{x['index']}_identical_to_{seen_h[x['sha256']]}")
+                else:
+                    seen_h[x["sha256"]] = x["index"]
+
+    if drifted:
+        missing.append("url_drifted_mid_read")
+    if post_safety["captcha_detected"]:
+        missing.append("captcha_detected")
+    if budget.timed_out:
+        missing.append("timeout_exceeded")
+
+    read_complete = (
+        total >= 1
+        and len(images_sorted) == total
+        and len(missing) == 0
+        and not drifted
+        and not post_safety["captcha_detected"]
+        and not budget.timed_out
+    )
+
+    result = {
+        "ok": read_complete,
+        "aweme_id": actual_id,
+        "type": "note",
+        "url": actual_url,
+        "title": meta["title"],
+        "author": meta["author"],
+        "image_count": total,
+        "images": images_sorted,
+        "hot_comments": hot_comments,
+        "read_complete": read_complete,
+        "timed_out": budget.timed_out,
+        "missing": missing,
+        "captcha_detected": post_safety["captcha_detected"],
+        "drifted": drifted,
+        "out_dir": str(out_dir),
+        "parked": not keep_page,
+        "meta": {
+            "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            "hydrated": hydrated,
+            "single_image_mode": single_image_mode,
+            "rewind_steps": rewind_steps,
+            "clip_mode": clip_mode,
+            "publish_time": meta["publish_time"],
+            "playback": playback_info,
+            "flip_log": flip_log,
+            "comments_tab": tab_info,
+            "comments_meta": comments_meta,
+            "cleanup": cleanup_info,
+            "warnings": warnings,
+            "detect": detect_info,
+            "heartbeats_emitted": budget.heartbeat_count,
+        },
+    }
+    exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
+    return result, exit_code
+
+
+def run_read_note(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    t0 = time.time()
+    budget = _budget_from_args(args, DEFAULT_READ_TIMEOUT)
+    try:
+        target_url, expected_id = resolve_target(args.target, "note")
+    except ValueError as e:
+        return {"ok": False, "type": "note", "error": str(e), "read_complete": False, "timed_out": False, "missing": ["invalid_target"]}, 2
+
+    work_tab = get_work_tab()
+    if is_chat_url(work_tab.get("url", "")):
+        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+
+    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    net = NetworkCapture()
+    try:
+        cdp.call("Network.enable")
+        cdp.bring_to_front()
+        cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
+        return _read_note_on_page(cdp, net, args, target_url, expected_id, budget, t0)
     finally:
-        if not args.keep_page:
-            park_info = park_work_and_refocus_chat(cdp, work_tab.get("id", ""))
+        if not getattr(args, "keep_page", False):
+            park_work_and_refocus_chat(cdp, work_tab.get("id", ""))
         cdp.close()
-        # Note: park_info attached by wrapper below if needed
 
 
 # ---------------------------------------------------------------------------
-# Video Reader (read-video)
+# Video Reader (_read_video_on_page / run_read_video)
 # ---------------------------------------------------------------------------
 
 def plan_video_timestamps(
@@ -1563,6 +2779,7 @@ def _browser_seek_and_check(
     cdp: CDPClient,
     ts: float,
     prev_grid: Optional[List[int]] = None,
+    timeout: float = 14.0,
 ) -> Dict[str, Any]:
     prev_json = json.dumps(prev_grid) if prev_grid is not None else "null"
     return cdp.eval_js(
@@ -1634,7 +2851,6 @@ def _browser_seek_and_check(
             let mad = prevGrid ? gridMad(sample.grid, prevGrid) : 999;
             let kicked = false;
 
-            // Detect stale browser surface after far seek (common near unbuffered end of MSE/long videos)
             if (prevGrid && sample.grid && Math.abs(target - prevT) >= 1.5 && mad < 0.8) {{
                 for (let i = 0; i < 6; i++) {{
                     await new Promise(r => setTimeout(r, 150));
@@ -1685,7 +2901,7 @@ def _browser_seek_and_check(
             }};
         }})()""",
         await_promise=True,
-        timeout=14.0,
+        timeout=max(3.0, timeout),
     ) or {"ok": False, "reason": "eval_none"}
 
 
@@ -1694,6 +2910,7 @@ def _ffmpeg_extract_frame(
     ts: float,
     out_path: Path,
     user_agent: str,
+    timeout: float = 18.0,
 ) -> Optional[Dict[str, Any]]:
     headers = f"Referer: https://www.douyin.com/\r\nUser-Agent: {user_agent}\r\n"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1712,7 +2929,7 @@ def _ffmpeg_extract_frame(
             str(tmp),
         ]
         try:
-            proc = subprocess.run(cmd, timeout=18, capture_output=True)
+            proc = subprocess.run(cmd, timeout=max(2.0, timeout), capture_output=True)
             if proc.returncode == 0 and tmp.exists() and tmp.stat().st_size > 2048:
                 data = tmp.read_bytes()
                 tmp.replace(out_path)
@@ -1744,7 +2961,6 @@ def _collect_play_urls(detail_obj: Optional[Dict[str, Any]], dom_video: Dict[str
 
     if detail_obj:
         vobj = detail_obj.get("video") or {}
-        # Prefer H.264 streams first (fastest, widest compatibility), then play_addr, then any H.265
         h264_brs = [br for br in (vobj.get("bit_rate") or []) if int(br.get("is_h265") or 0) == 0]
         other_brs = [br for br in (vobj.get("bit_rate") or []) if int(br.get("is_h265") or 0) != 0]
         for br in h264_brs:
@@ -1762,312 +2978,355 @@ def _collect_play_urls(detail_obj: Optional[Dict[str, Any]], dom_video: Dict[str
     return urls
 
 
-def run_read_video(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
-    t0 = time.time()
-    try:
-        target_url, expected_id = resolve_target(args.target, "video")
-    except ValueError as e:
-        return {"ok": False, "type": "video", "error": str(e), "read_complete": False, "missing": ["invalid_target"]}, 2
+def _read_video_on_page(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    args: argparse.Namespace,
+    target_url: str,
+    expected_id: Optional[str],
+    budget: ReadBudget,
+    t0: float,
+    detail_obj: Optional[Dict[str, Any]] = None,
+    detect_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], int]:
+    out_dir = Path(getattr(args, "out_dir", DEFAULT_OUT_DIR))
+    keep_page = bool(getattr(args, "keep_page", False))
+    comments_limit = int(getattr(args, "comments_limit", 10))
+    quality = int(getattr(args, "quality", 82))
+    clip_mode = getattr(args, "clip", "player")
+    fixed_names = bool(getattr(args, "fixed_names", False))
+    clean_before = bool(getattr(args, "clean_before", False))
+    no_cleanup = bool(getattr(args, "no_cleanup", False))
+    explicit_frames = int(getattr(args, "frames", 0))
+    max_frames = int(getattr(args, "max_frames", DEFAULT_MAX_FRAMES))
 
-    out_dir = Path(args.out_dir)
-    work_tab = get_work_tab()
-    if is_chat_url(work_tab.get("url", "")):
-        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
-
-    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
-    net = NetworkCapture()
-    try:
-        cdp.call("Network.enable")
-        cdp.bring_to_front()
-        cdp.call("Page.navigate", {"url": target_url}, timeout=20.0)
-
-        # Wait for video metadata / readyState >= 2 or aweme/detail XHR
-        ready = False
-        deadline = time.time() + 14.0
-        while time.time() < deadline:
-            cdp.pump_events(0.25)
-            net.collect(cdp)
-            v_ok = cdp.eval_js("""(() => {
-                const v = [...document.querySelectorAll('video')].find(x => x.getBoundingClientRect().width > 100);
-                return Boolean(v && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 2);
-            })()""")
-            if v_ok:
-                ready = True
-                break
-            if time.time() - t0 > 3.0:
-                early = check_safety(cdp)
-                if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
-                    break
-
-        time.sleep(0.5)
+    # Wait for video metadata / readyState >= 2, early-exiting immediately on /note/ or /article/ redirect!
+    ready = False
+    redirect_kind: Optional[str] = None
+    hydrate_wait = budget.cap_timeout(12.0)
+    deadline = time.time() + hydrate_wait
+    while time.time() < deadline and not budget.expired():
+        cdp.pump_events(0.25)
         net.collect(cdp)
-
-        safety = check_safety(cdp)
-        actual_url = safety["url"] or target_url
-        actual_id = extract_aweme_id(actual_url) or expected_id or ""
-
-        if safety["captcha_detected"] or safety["login_expired"]:
-            err = "captcha_detected" if safety["captcha_detected"] else "login_expired"
-            log_safety_event(err, f"read-video url={actual_url}")
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "video",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "duration": 0.0,
-                "frames": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": [err],
-                "captcha_detected": safety["captcha_detected"],
-                "login_expired": safety["login_expired"],
-                "error": err,
-                "parked": not args.keep_page,
-            }, 3
-
-        if safety["unavailable"]:
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "video",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "duration": 0.0,
-                "frames": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["work_unavailable"],
-                "captcha_detected": False,
-                "error": "work_unavailable",
-                "parked": not args.keep_page,
-            }, 4
-
-        drifted = bool(expected_id and actual_id and actual_id != expected_id)
-        if drifted:
-            return {
-                "ok": False,
-                "aweme_id": expected_id,
-                "actual_aweme_id": actual_id,
-                "type": "video",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "duration": 0.0,
-                "frames": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["url_drifted"],
-                "drifted": True,
-                "captcha_detected": False,
-                "error": "url_drifted",
-                "parked": not args.keep_page,
-            }, 4
-
-        if "/note/" in actual_url:
-            return {
-                "ok": False,
-                "aweme_id": actual_id,
-                "type": "video",
-                "url": actual_url,
-                "title": "",
-                "author": "",
-                "duration": 0.0,
-                "frames": [],
-                "hot_comments": [],
-                "read_complete": False,
-                "missing": ["redirected_to_note"],
-                "captcha_detected": False,
-                "error": "redirected_to_note_use_read_note",
-                "parked": not args.keep_page,
-            }, 4
-
-        # Step 1: Read playback & autoplay state first, then pause & disable autoplay
-        playback_info = read_and_stop_playback(cdp)
-
-        # Match aweme/detail XHR if captured
-        detail_obj: Optional[Dict[str, Any]] = None
-        for d in reversed(net.details):
-            ad = d.get("aweme_detail")
-            if ad and (not actual_id or str(ad.get("aweme_id", "")) == str(actual_id)):
-                detail_obj = ad
+        v_probe = cdp.eval_js("""(() => {
+            const url = location.href || '';
+            const v = [...document.querySelectorAll('video')].find(x => x.getBoundingClientRect().width > 100);
+            const vOk = Boolean(v && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 2);
+            return {url, vOk};
+        })()""") or {}
+        cur_u = v_probe.get("url") or ""
+        uk = infer_url_kind(cur_u)
+        if uk in ("note", "article"):
+            redirect_kind = uk
+            break
+        if v_probe.get("vOk"):
+            ready = True
+            break
+        budget.maybe_heartbeat("hydrate_video", f"ready={v_probe.get('vOk')}")
+        if time.time() - t0 > 2.5:
+            early = check_safety(cdp)
+            if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
                 break
 
-        dom_video = cdp.eval_js("""(() => {
-            const v = [...document.querySelectorAll('video')].find(x => x.getBoundingClientRect().width > 100)
-                || document.querySelector('video');
-            const descEl = document.querySelector('[data-e2e="detail-video-info"] h1, h1, [data-e2e="detail-video-info"]');
-            let author = '';
-            const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
-            if (authorEl && (authorEl.innerText || '').trim()) {
-                author = authorEl.innerText.trim();
-            } else {
-                const links = [...document.querySelectorAll('a[href*="/user/"]')].filter(a => {
-                    const href = a.getAttribute('href') || '';
-                    if (href.includes('/user/self')) return false;
-                    const r = a.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && r.x > 800 && r.y < 300 && (a.innerText || '').trim();
-                });
-                if (links.length) author = links[0].innerText.trim();
-            }
-            return {
-                ua: navigator.userAgent,
-                page_title: document.title,
-                desc: descEl ? (descEl.innerText || '').trim().slice(0, 600) : '',
-                author,
-                duration: v && Number.isFinite(v.duration) ? +v.duration.toFixed(3) : 0,
-                vw: v ? v.videoWidth : 0,
-                vh: v ? v.videoHeight : 0,
-                current_src: v ? (v.currentSrc || v.src || '') : '',
-                sources: v ? [...v.querySelectorAll('source')].map(s => s.src || '').filter(Boolean) : [],
-            };
-        })()""") or {}
+    if not budget.expired():
+        time.sleep(0.35)
+    net.collect(cdp)
 
-        duration_dom = float(dom_video.get("duration") or 0.0)
-        duration_xhr = 0.0
-        if detail_obj:
-            dms = detail_obj.get("duration") or (detail_obj.get("video") or {}).get("duration") or 0
-            if dms > 0:
-                duration_xhr = round(float(dms) / 1000.0, 2)
-        duration = round(duration_dom if duration_dom > 0 else duration_xhr, 2)
+    safety = check_safety(cdp)
+    actual_url = safety["url"] or target_url
+    actual_id = extract_aweme_id(actual_url) or expected_id or ""
 
-        title = ""
-        if detail_obj and (detail_obj.get("desc") or "").strip():
-            title = detail_obj["desc"].strip()
-        elif (dom_video.get("desc") or "").strip():
-            title = dom_video["desc"].strip()
-        else:
-            title = re.sub(r"\s*-\s*抖音\s*$", "", dom_video.get("page_title") or "").strip()
+    if safety["captcha_detected"] or safety["login_expired"]:
+        err = "captcha_detected" if safety["captcha_detected"] else "login_expired"
+        log_safety_event(err, f"read-video url={actual_url}")
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "video",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "duration": 0.0,
+            "frames": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": [err],
+            "captcha_detected": safety["captcha_detected"],
+            "login_expired": safety["login_expired"],
+            "error": err,
+            "parked": not keep_page,
+        }, 3
 
-        author = ""
-        if detail_obj and ((detail_obj.get("author") or {}).get("nickname") or "").strip():
-            author = detail_obj["author"]["nickname"].strip()
-        else:
-            author = (dom_video.get("author") or "").strip()
+    if safety["unavailable"]:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "video",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "duration": 0.0,
+            "frames": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["work_unavailable"],
+            "captcha_detected": False,
+            "error": "work_unavailable",
+            "parked": not keep_page,
+        }, 4
 
-        play_urls = _collect_play_urls(detail_obj, dom_video)
-        user_agent = dom_video.get("ua") or "Mozilla/5.0"
+    drifted = bool(expected_id and actual_id and actual_id != expected_id)
+    if drifted:
+        return {
+            "ok": False,
+            "aweme_id": expected_id,
+            "actual_aweme_id": actual_id,
+            "type": "video",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "duration": 0.0,
+            "frames": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["url_drifted"],
+            "drifted": True,
+            "captcha_detected": False,
+            "error": "url_drifted",
+            "parked": not keep_page,
+        }, 4
 
-        cleanup_info = prepare_out_dir(
-            out_dir,
-            work_prefix=f"video_{actual_id or 'unknown'}",
-            fixed_names=args.fixed_names,
-            clean_before=args.clean_before,
-            no_cleanup=args.no_cleanup,
+    if redirect_kind == "article" or "/article/" in actual_url:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "video",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "duration": 0.0,
+            "frames": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["redirected_to_article"],
+            "captcha_detected": False,
+            "error": "redirected_to_article_use_read_article",
+            "parked": not keep_page,
+        }, 4
+
+    if redirect_kind == "note" or "/note/" in actual_url or "/slides/" in actual_url:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "video",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "duration": 0.0,
+            "frames": [],
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["redirected_to_note"],
+            "captcha_detected": False,
+            "error": "redirected_to_note_use_read_note",
+            "parked": not keep_page,
+        }, 4
+
+    playback_info = read_and_stop_playback(cdp)
+
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+
+    dom_video = cdp.eval_js("""(() => {
+        const v = [...document.querySelectorAll('video')].find(x => x.getBoundingClientRect().width > 100)
+            || document.querySelector('video');
+        const descEl = document.querySelector('[data-e2e="detail-video-info"] h1, h1, [data-e2e="detail-video-info"]');
+        let author = '';
+        const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
+        if (authorEl && (authorEl.innerText || '').trim()) {
+            author = authorEl.innerText.trim();
+        } else {
+            const links = [...document.querySelectorAll('a[href*="/user/"]')].filter(a => {
+                const href = a.getAttribute('href') || '';
+                if (href.includes('/user/self')) return false;
+                const r = a.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.x > 800 && r.y < 300 && (a.innerText || '').trim();
+            });
+            if (links.length) author = links[0].innerText.trim();
+        }
+        return {
+            ua: navigator.userAgent,
+            page_title: document.title,
+            desc: descEl ? (descEl.innerText || '').trim().slice(0, 600) : '',
+            author,
+            duration: v && Number.isFinite(v.duration) ? +v.duration.toFixed(3) : 0,
+            vw: v ? v.videoWidth : 0,
+            vh: v ? v.videoHeight : 0,
+            current_src: v ? (v.currentSrc || v.src || '') : '',
+            sources: v ? [...v.querySelectorAll('source')].map(s => s.src || '').filter(Boolean) : [],
+        };
+    })()""") or {}
+
+    duration_dom = float(dom_video.get("duration") or 0.0)
+    duration_xhr = 0.0
+    if detail_obj:
+        dms = detail_obj.get("duration") or (detail_obj.get("video") or {}).get("duration") or 0
+        if dms > 0:
+            duration_xhr = round(float(dms) / 1000.0, 2)
+    duration = round(duration_dom if duration_dom > 0 else duration_xhr, 2)
+
+    if detail_obj and (detail_obj.get("desc") or "").strip():
+        title = detail_obj["desc"].strip()
+    elif (dom_video.get("desc") or "").strip():
+        title = dom_video["desc"].strip()
+    else:
+        title = re.sub(r"\s*-\s*抖音\s*$", "", dom_video.get("page_title") or "").strip()
+    title = cdpmod.sanitize_surrogates(title)
+
+    if detail_obj and ((detail_obj.get("author") or {}).get("nickname") or "").strip():
+        author = detail_obj["author"]["nickname"].strip()
+    else:
+        author = (dom_video.get("author") or "").strip()
+    author = cdpmod.sanitize_surrogates(author)
+
+    play_urls = _collect_play_urls(detail_obj, dom_video)
+    user_agent = dom_video.get("ua") or "Mozilla/5.0"
+
+    cleanup_info = prepare_out_dir(
+        out_dir,
+        work_prefix=f"video_{actual_id or 'unknown'}",
+        fixed_names=fixed_names,
+        clean_before=clean_before,
+        no_cleanup=no_cleanup,
+    )
+
+    frames: List[Dict[str, Any]] = []
+    missing: List[Any] = []
+    frame_policy: Dict[str, Any] = {}
+    ffmpeg_fallback_used = 0
+
+    if duration <= 0:
+        missing.append("duration_unknown")
+    else:
+        plan, frame_policy = plan_video_timestamps(
+            duration,
+            explicit_frames=explicit_frames,
+            max_frames=max_frames,
         )
-
-        # Step 2: Plan & extract frames covering start / middle / end
-        frames: List[Dict[str, Any]] = []
-        missing: List[Any] = []
-        frame_policy: Dict[str, Any] = {}
-        ffmpeg_fallback_used = 0
-
-        if duration <= 0:
-            missing.append("duration_unknown")
-        else:
-            plan, frame_policy = plan_video_timestamps(
-                duration,
-                explicit_frames=args.frames,
-                max_frames=args.max_frames,
-            )
+        if not budget.expired():
             cdpmod.reset_page_scroll_top(cdp)
             time.sleep(0.15)
             cdp.bring_to_front()
 
-            prev_grid: Optional[List[int]] = None
-            for item in plan:
-                # Guard drift on every frame
-                cur_url = cdp.eval_js("location.href") or ""
-                if expected_id and extract_aweme_id(cur_url) not in (None, expected_id):
-                    drifted = True
-                    missing.append(f"frame_{item['index']}@{item['timestamp_sec']}s_drifted")
-                    break
+        prev_grid: Optional[List[int]] = None
+        for item in plan:
+            if budget.expired():
+                break
+            cur_url = cdp.eval_js("location.href") or ""
+            if expected_id and extract_aweme_id(cur_url) not in (None, expected_id):
+                drifted = True
+                missing.append(f"frame_{item['index']}@{item['timestamp_sec']}s_drifted")
+                break
 
-                fname = (
-                    f"frame_{item['index']:02d}.jpg"
-                    if args.fixed_names
-                    else f"video_{actual_id}_{item['index']:02d}.jpg"
+            fname = (
+                f"frame_{item['index']:02d}.jpg"
+                if fixed_names
+                else f"video_{actual_id}_{item['index']:02d}.jpg"
+            )
+            out_path = out_dir / fname
+
+            seek_res = _browser_seek_and_check(
+                cdp,
+                item["timestamp_sec"],
+                prev_grid=prev_grid,
+                timeout=budget.cap_timeout(14.0, floor_s=2.0),
+            )
+            luma = seek_res.get("luma_mean")
+            nz = seek_res.get("non_zero_pct")
+            looks_black = (luma is not None and nz is not None and luma < 3.0 and nz < 2.0)
+            stale_frame = bool(seek_res.get("stale_frame"))
+
+            frame_entry: Optional[Dict[str, Any]] = None
+            if seek_res.get("ok") and not looks_black and not stale_frame:
+                shot_clip = seek_res.get("rect") if clip_mode == "player" else None
+                shot = cdp.capture_jpeg(out_path, quality=quality, clip=shot_clip)
+                if shot["bytes"] >= 2048:
+                    if seek_res.get("grid"):
+                        prev_grid = seek_res["grid"]
+                    frame_entry = {
+                        "index": item["index"],
+                        "segment": item["segment"],
+                        "timestamp_sec": seek_res.get("actual_t", item["timestamp_sec"]),
+                        "target_timestamp_sec": item["timestamp_sec"],
+                        "ratio": item["ratio"],
+                        "screenshot_path": shot["screenshot_path"],
+                        "bytes": shot["bytes"],
+                        "sha256": shot["sha256"],
+                        "method": "browser_seek",
+                        "luma_mean": luma,
+                        "non_zero_pct": nz,
+                    }
+
+            if frame_entry is None and play_urls and not budget.expired():
+                ff = _ffmpeg_extract_frame(
+                    play_urls,
+                    item["timestamp_sec"],
+                    out_path,
+                    user_agent,
+                    timeout=budget.cap_timeout(16.0, floor_s=2.0),
                 )
-                out_path = out_dir / fname
+                if ff:
+                    ffmpeg_fallback_used += 1
+                    fb_reason = "black_frame" if looks_black else ("stale_browser_frame" if stale_frame else "seek_failed")
+                    frame_entry = {
+                        "index": item["index"],
+                        "segment": item["segment"],
+                        "timestamp_sec": item["timestamp_sec"],
+                        "target_timestamp_sec": item["timestamp_sec"],
+                        "ratio": item["ratio"],
+                        "screenshot_path": ff["screenshot_path"],
+                        "bytes": ff["bytes"],
+                        "sha256": ff["sha256"],
+                        "method": "ffmpeg",
+                        "fallback_reason": fb_reason,
+                    }
 
-                seek_res = _browser_seek_and_check(cdp, item["timestamp_sec"], prev_grid=prev_grid)
-                luma = seek_res.get("luma_mean")
-                nz = seek_res.get("non_zero_pct")
-                looks_black = (luma is not None and nz is not None and luma < 3.0 and nz < 2.0)
-                stale_frame = bool(seek_res.get("stale_frame"))
+            if frame_entry is None and seek_res.get("ok") and not looks_black and stale_frame:
+                shot_clip = seek_res.get("rect") if clip_mode == "player" else None
+                shot = cdp.capture_jpeg(out_path, quality=quality, clip=shot_clip)
+                if shot["bytes"] >= 2048:
+                    frame_entry = {
+                        "index": item["index"],
+                        "segment": item["segment"],
+                        "timestamp_sec": seek_res.get("actual_t", item["timestamp_sec"]),
+                        "target_timestamp_sec": item["timestamp_sec"],
+                        "ratio": item["ratio"],
+                        "screenshot_path": shot["screenshot_path"],
+                        "bytes": shot["bytes"],
+                        "sha256": shot["sha256"],
+                        "method": "browser_seek",
+                        "luma_mean": luma,
+                        "non_zero_pct": nz,
+                        "visually_unchanged": True,
+                    }
 
-                frame_entry: Optional[Dict[str, Any]] = None
-                if seek_res.get("ok") and not looks_black and not stale_frame:
-                    shot_clip = seek_res.get("rect") if args.clip == "player" else None
-                    shot = cdp.capture_jpeg(out_path, quality=args.quality, clip=shot_clip)
-                    if shot["bytes"] >= 2048:
-                        if seek_res.get("grid"):
-                            prev_grid = seek_res["grid"]
-                        frame_entry = {
-                            "index": item["index"],
-                            "segment": item["segment"],
-                            "timestamp_sec": seek_res.get("actual_t", item["timestamp_sec"]),
-                            "target_timestamp_sec": item["timestamp_sec"],
-                            "ratio": item["ratio"],
-                            "screenshot_path": shot["screenshot_path"],
-                            "bytes": shot["bytes"],
-                            "sha256": shot["sha256"],
-                            "method": "browser_seek",
-                            "luma_mean": luma,
-                            "non_zero_pct": nz,
-                        }
+            if frame_entry is not None:
+                frames.append(frame_entry)
+            else:
+                reason = "black_frame" if looks_black else (seek_res.get("reason") or "seek_failed")
+                missing.append(f"frame_{item['index']}@{item['timestamp_sec']}s({reason})")
+            budget.maybe_heartbeat("read_video", f"frames={len(frames)}/{len(plan)}")
 
-                # Fallback to ffmpeg if browser seek failed, rendered black, or froze on stale frame
-                if frame_entry is None and play_urls:
-                    ff = _ffmpeg_extract_frame(play_urls, item["timestamp_sec"], out_path, user_agent)
-                    if ff:
-                        ffmpeg_fallback_used += 1
-                        fb_reason = "black_frame" if looks_black else ("stale_browser_frame" if stale_frame else "seek_failed")
-                        frame_entry = {
-                            "index": item["index"],
-                            "segment": item["segment"],
-                            "timestamp_sec": item["timestamp_sec"],
-                            "target_timestamp_sec": item["timestamp_sec"],
-                            "ratio": item["ratio"],
-                            "screenshot_path": ff["screenshot_path"],
-                            "bytes": ff["bytes"],
-                            "sha256": ff["sha256"],
-                            "method": "ffmpeg",
-                            "fallback_reason": fb_reason,
-                        }
-
-                # Last resort for truly static videos without direct play_urls (blob-only MSE)
-                if frame_entry is None and seek_res.get("ok") and not looks_black and stale_frame:
-                    shot_clip = seek_res.get("rect") if args.clip == "player" else None
-                    shot = cdp.capture_jpeg(out_path, quality=args.quality, clip=shot_clip)
-                    if shot["bytes"] >= 2048:
-                        frame_entry = {
-                            "index": item["index"],
-                            "segment": item["segment"],
-                            "timestamp_sec": seek_res.get("actual_t", item["timestamp_sec"]),
-                            "target_timestamp_sec": item["timestamp_sec"],
-                            "ratio": item["ratio"],
-                            "screenshot_path": shot["screenshot_path"],
-                            "bytes": shot["bytes"],
-                            "sha256": shot["sha256"],
-                            "method": "browser_seek",
-                            "luma_mean": luma,
-                            "non_zero_pct": nz,
-                            "visually_unchanged": True,
-                        }
-
-                if frame_entry is not None:
-                    frames.append(frame_entry)
-                else:
-                    reason = "black_frame" if looks_black else (seek_res.get("reason") or "seek_failed")
-                    missing.append(f"frame_{item['index']}@{item['timestamp_sec']}s({reason})")
-
-        # Step 3: Scroll real scroll container (.route-scroll-container / #comment-input-container) to hydrate comments
+    # Step 3: Scroll to hydrate comments if time remains
+    if not budget.expired():
         cdpmod.scroll_to_comment_section(cdp)
-        deadline_c = time.time() + 3.5
-        while time.time() < deadline_c:
+        deadline_c = time.time() + budget.cap_timeout(3.5)
+        while time.time() < deadline_c and not budget.expired():
             cdp.pump_events(0.25)
             net.collect(cdp)
             c_ready = cdp.eval_js("""(() => {
@@ -2079,88 +3338,1276 @@ def run_read_video(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             if c_ready:
                 break
 
-        hot_comments, comments_meta = extract_hot_comments(cdp, net, actual_id, limit=args.comments_limit)
+    hot_comments, comments_meta = extract_hot_comments(
+        cdp, net, actual_id, limit=comments_limit, detail_obj=detail_obj
+    )
 
-        post_safety = check_safety(cdp)
-        if post_safety["captcha_detected"]:
-            log_safety_event("captcha_detected", f"read-video-post url={actual_url}")
-            missing.append("captcha_detected")
-        if drifted:
-            missing.append("url_drifted_mid_read")
+    post_safety = check_safety(cdp)
+    if post_safety["captcha_detected"]:
+        log_safety_event("captcha_detected", f"read-video-post url={actual_url}")
+        missing.append("captcha_detected")
+    if drifted:
+        missing.append("url_drifted_mid_read")
+    if budget.timed_out:
+        missing.append("timeout_exceeded")
 
-        planned_n = int(frame_policy.get("planned") or 0)
-        covered_segments = {f["segment"] for f in frames}
-        required_segments = {"start", "middle", "end"} if planned_n >= 3 else set()
-        if required_segments and not required_segments.issubset(covered_segments):
-            for seg in sorted(required_segments - covered_segments):
-                missing.append(f"missing_segment_{seg}")
+    planned_n = int(frame_policy.get("planned") or 0)
+    covered_segments = {f["segment"] for f in frames}
+    required_segments = {"start", "middle", "end"} if planned_n >= 3 else set()
+    if required_segments and not required_segments.issubset(covered_segments):
+        for seg in sorted(required_segments - covered_segments):
+            missing.append(f"missing_segment_{seg}")
 
-        read_complete = (
-            duration > 0
-            and planned_n > 0
-            and len(frames) == planned_n
-            and len(missing) == 0
-            and not drifted
-            and not post_safety["captcha_detected"]
-        )
+    read_complete = (
+        duration > 0
+        and planned_n > 0
+        and len(frames) == planned_n
+        and len(missing) == 0
+        and not drifted
+        and not post_safety["captcha_detected"]
+        and not budget.timed_out
+    )
 
-        result = {
-            "ok": read_complete,
-            "aweme_id": actual_id,
-            "type": "video",
-            "url": actual_url,
-            "title": title,
-            "author": author,
-            "duration": duration,
-            "frame_count": len(frames),
-            "frame_policy": frame_policy,
-            "frames": frames,
-            "hot_comments": hot_comments,
-            "read_complete": read_complete,
-            "missing": missing,
-            "captcha_detected": post_safety["captcha_detected"],
-            "drifted": drifted,
-            "out_dir": str(out_dir),
-            "meta": {
-                "elapsed_ms": round((time.time() - t0) * 1000, 1),
-                "video_ready": ready,
-                "resolution": [dom_video.get("vw", 0), dom_video.get("vh", 0)],
-                "clip_mode": args.clip,
-                "play_urls_found": len(play_urls),
-                "ffmpeg_fallback_used": ffmpeg_fallback_used,
-                "playback": playback_info,
-                "comments_meta": comments_meta,
-                "cleanup": cleanup_info,
-            },
-        }
-        exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
-        return result, exit_code
+    result = {
+        "ok": read_complete,
+        "aweme_id": actual_id,
+        "type": "video",
+        "url": actual_url,
+        "title": title,
+        "author": author,
+        "duration": duration,
+        "frame_count": len(frames),
+        "frame_policy": frame_policy,
+        "frames": frames,
+        "hot_comments": hot_comments,
+        "read_complete": read_complete,
+        "timed_out": budget.timed_out,
+        "missing": missing,
+        "captcha_detected": post_safety["captcha_detected"],
+        "drifted": drifted,
+        "out_dir": str(out_dir),
+        "parked": not keep_page,
+        "meta": {
+            "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            "video_ready": ready,
+            "resolution": [dom_video.get("vw", 0), dom_video.get("vh", 0)],
+            "clip_mode": clip_mode,
+            "play_urls_found": len(play_urls),
+            "ffmpeg_fallback_used": ffmpeg_fallback_used,
+            "playback": playback_info,
+            "comments_meta": comments_meta,
+            "cleanup": cleanup_info,
+            "detect": detect_info,
+            "heartbeats_emitted": budget.heartbeat_count,
+        },
+    }
+    exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
+    return result, exit_code
+
+
+def run_read_video(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    t0 = time.time()
+    budget = _budget_from_args(args, DEFAULT_READ_TIMEOUT)
+    try:
+        target_url, expected_id = resolve_target(args.target, "video")
+    except ValueError as e:
+        return {"ok": False, "type": "video", "error": str(e), "read_complete": False, "timed_out": False, "missing": ["invalid_target"]}, 2
+
+    work_tab = get_work_tab()
+    if is_chat_url(work_tab.get("url", "")):
+        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+
+    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    net = NetworkCapture()
+    try:
+        cdp.call("Network.enable")
+        cdp.bring_to_front()
+        cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
+        return _read_video_on_page(cdp, net, args, target_url, expected_id, budget, t0)
     finally:
-        if not args.keep_page:
+        if not getattr(args, "keep_page", False):
             park_work_and_refocus_chat(cdp, work_tab.get("id", ""))
         cdp.close()
 
 
 # ---------------------------------------------------------------------------
-# CLI Entry Point
+# Native /article/ (长文) Reader (_read_article_on_page / run_read_article)
 # ---------------------------------------------------------------------------
+
+def _extract_article_dom(cdp: CDPClient) -> Dict[str, Any]:
+    """Extract structured title, author, publish_time, paragraphs, and inline images from /article/ DOM."""
+    return cdp.eval_js("""(() => {
+        const pickText = (sels, root = document) => {
+            for (const s of sels) {
+                const el = root.querySelector(s);
+                if (el && (el.innerText || '').trim()) return (el.innerText || '').trim();
+            }
+            return '';
+        };
+
+        // Locate main article container (explicit semantic selectors first, then largest text block excluding comments/header/sidebar)
+        let container = document.querySelector(
+            'article, [data-e2e="article-detail"], [data-e2e="article-content"], '
+            + '[class*="article-detail"], [class*="articleDetail"], [class*="article-content"], [class*="articleContent"]'
+        );
+        if (!container) {
+            const cands = [...document.querySelectorAll('main, section, div')].filter(el => {
+                if (el.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container')) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 320 || r.height < 120) return false;
+                const ps = el.querySelectorAll('p, h1, h2, h3');
+                const txt = (el.innerText || '').trim();
+                return (ps.length >= 2 || txt.length >= 180) && txt.length < 100000;
+            }).sort((a, b) => {
+                const pa = a.querySelectorAll('p').length, pb = b.querySelectorAll('p').length;
+                if (pb !== pa) return pb - pa;
+                return (a.innerText || '').length - (b.innerText || '').length;
+            });
+            container = cands[0] || document.body;
+        }
+
+        const title = pickText([
+            '[data-e2e="article-title"]',
+            '[class*="article-title"]',
+            '[class*="articleTitle"]',
+            'article h1',
+            'h1',
+        ]);
+
+        let author = '';
+        const userInfo = document.querySelector('[data-e2e="user-info"], [data-e2e="article-author"]');
+        if (userInfo) {
+            const a = userInfo.querySelector('a[href*="/user/"]');
+            author = (a && (a.innerText || '').trim()) || ((userInfo.innerText || '').split(/\\n+/)[0] || '').trim();
+        }
+        if (!author) {
+            const authorLink = [...document.querySelectorAll('a[href*="/user/"]')].find(a => {
+                const href = a.getAttribute('href') || '';
+                if (href.includes('/user/self')) return false;
+                if (a.closest('[data-e2e="comment-list"], #merge-all-comment-container')) return false;
+                const r = a.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && (a.innerText || '').trim().length > 0;
+            });
+            if (authorLink) author = (authorLink.innerText || '').trim();
+        }
+
+        // Publish time
+        let publishTime = '';
+        const timeEl = [...document.querySelectorAll('span, div, time')].find(el => {
+            if (el.children.length > 0) return false;
+            if (el.closest('[data-e2e="comment-list"], #merge-all-comment-container')) return false;
+            const t = (el.textContent || '').trim();
+            return /^发布时间[:：]?/.test(t) || /^\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}/.test(t);
+        });
+        if (timeEl) publishTime = (timeEl.textContent || '').trim();
+
+        // Extract clean body paragraphs from container while strictly excluding comment section & headers.
+        // Live /article/ pages render wide body <p> elements (~802px) directly above [data-e2e="comment-list"].
+        const paragraphs = [];
+        let rawText = '';
+        if (container) {
+            const clone = container.cloneNode(true);
+            clone.querySelectorAll(
+                '[data-e2e="comment-list"], #merge-all-comment-container, #comment-input-container, '
+                + '.comment-input-container, [data-e2e="user-info"], nav, header, footer, script, style'
+            ).forEach(n => n.remove());
+
+            const blockEls = [...clone.querySelectorAll('p, h1, h2, h3, h4, li, blockquote')].filter(el => {
+                return !el.querySelector('p, h1, h2, h3, h4, blockquote');
+            });
+            for (const b of blockEls) {
+                const t = (b.innerText || b.textContent || '').trim();
+                if (t) paragraphs.push(t);
+            }
+            rawText = (clone.innerText || '').trim();
+        }
+        if (!paragraphs.length) {
+            const liveParas = [...document.querySelectorAll('p')].filter(p => {
+                if (p.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container, [data-e2e="user-info"]')) return false;
+                const r = p.getBoundingClientRect();
+                return r.width >= 260 && r.height > 0 && (p.innerText || '').trim().length > 0;
+            });
+            for (const p of liveParas) {
+                paragraphs.push((p.innerText || '').trim());
+            }
+        }
+
+        // Extract meaningful inline images (exclude avatars / icons / comment images)
+        const inlineImages = [];
+        const seenSrc = new Set();
+        const imgRoot = container || document;
+        for (const img of imgRoot.querySelectorAll('img')) {
+            if (img.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container, [data-e2e="user-info"]')) {
+                continue;
+            }
+            const src = img.currentSrc || img.src || '';
+            if (!src || src.startsWith('data:') || seenSrc.has(src)) continue;
+            const r = img.getBoundingClientRect();
+            const nw = img.naturalWidth || 0;
+            const nh = img.naturalHeight || 0;
+            if (nw < 120 && r.width < 120) continue;
+            if (nh > 0 && nh < 60 && r.height < 60) continue;
+            seenSrc.add(src);
+            inlineImages.push({
+                index: inlineImages.length + 1,
+                url: src,
+                alt: (img.alt || '').trim(),
+                natural_size: [nw, nh],
+                rect: {x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height)},
+            });
+        }
+
+        return {
+            url: location.href,
+            page_title: document.title || '',
+            title,
+            author,
+            publish_time: publishTime,
+            paragraphs,
+            raw_text: rawText.slice(0, 60000),
+            inline_images: inlineImages,
+            has_container: Boolean(container && container !== document.body),
+        };
+    })()""") or {}
+
+
+def _capture_article_inline_screenshots(
+    cdp: CDPClient,
+    inline_images: List[Dict[str, Any]],
+    out_dir: Path,
+    actual_id: str,
+    fixed_names: bool,
+    quality: int,
+    budget: ReadBudget,
+    max_shots: int = 10,
+) -> int:
+    """Optionally scroll inline article images into view and capture viewport JPEGs."""
+    captured = 0
+    for img in inline_images[:max_shots]:
+        if budget.expired():
+            break
+        src = img.get("url") or ""
+        if not src:
+            continue
+        scrolled = cdp.eval_js(f"""(() => {{
+            const targetSrc = {json.dumps(src)};
+            const el = [...document.querySelectorAll('img')].find(i => (i.currentSrc || i.src) === targetSrc);
+            if (!el) return null;
+            el.scrollIntoView({{block: 'center', inline: 'nearest'}});
+            const r = el.getBoundingClientRect();
+            return {{x: r.x, y: r.y, width: r.width, height: r.height}};
+        }})()""")
+        if not scrolled:
+            continue
+        time.sleep(0.25)
+        cdp.bring_to_front()
+        idx = img["index"]
+        fname = f"article_{idx:02d}.jpg" if fixed_names else f"article_{actual_id}_{idx:02d}.jpg"
+        shot = cdp.capture_jpeg(out_dir / fname, quality=quality)
+        img["screenshot_path"] = shot["screenshot_path"]
+        img["bytes"] = shot["bytes"]
+        img["sha256"] = shot["sha256"]
+        captured += 1
+        budget.maybe_heartbeat("article_images", f"captured={captured}/{min(len(inline_images), max_shots)}")
+    return captured
+
+
+def _read_article_on_page(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    args: argparse.Namespace,
+    target_url: str,
+    expected_id: Optional[str],
+    budget: ReadBudget,
+    t0: float,
+    detail_obj: Optional[Dict[str, Any]] = None,
+    detect_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], int]:
+    out_dir = Path(getattr(args, "out_dir", DEFAULT_OUT_DIR))
+    keep_page = bool(getattr(args, "keep_page", False))
+    comments_limit = int(getattr(args, "comments_limit", 10))
+    quality = int(getattr(args, "quality", 82))
+    fixed_names = bool(getattr(args, "fixed_names", False))
+    clean_before = bool(getattr(args, "clean_before", False))
+    no_cleanup = bool(getattr(args, "no_cleanup", False))
+    capture_images = bool(getattr(args, "capture_images", False))
+
+    # Fast hydration loop for article text/DOM (NEVER waits for xgplayer-play or <video>!)
+    hydrated = False
+    hydrate_wait = budget.cap_timeout(6.0)
+    deadline = time.time() + hydrate_wait
+    dom_article: Dict[str, Any] = {}
+    while time.time() < deadline and not budget.expired():
+        cdp.pump_events(0.20)
+        net.collect(cdp)
+        dom_article = _extract_article_dom(cdp)
+        cur_id = extract_aweme_id(dom_article.get("url") or "") or expected_id or ""
+        if detail_obj is None:
+            detail_obj = net.find_detail(cur_id)
+        if (
+            len(dom_article.get("paragraphs") or []) >= 1
+            or len(dom_article.get("raw_text") or "") >= 80
+            or len(dom_article.get("inline_images") or []) >= 1
+            or _detail_indicates_article(detail_obj)
+        ):
+            hydrated = True
+            break
+        budget.maybe_heartbeat("hydrate_article", f"paras={len(dom_article.get('paragraphs') or [])}")
+        if time.time() - t0 > 2.5:
+            early = check_safety(cdp)
+            if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
+                break
+
+    net.collect(cdp)
+    safety = check_safety(cdp)
+    actual_url = safety["url"] or dom_article.get("url") or target_url
+    actual_id = extract_aweme_id(actual_url) or expected_id or ""
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+
+    if safety["captcha_detected"] or safety["login_expired"]:
+        err = "captcha_detected" if safety["captcha_detected"] else "login_expired"
+        log_safety_event(err, f"read-article url={actual_url}")
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "article",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "publish_time": "",
+            "article_text": "",
+            "paragraphs": [],
+            "inline_images": [],
+            "image_count": 0,
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": [err],
+            "captcha_detected": safety["captcha_detected"],
+            "login_expired": safety["login_expired"],
+            "error": err,
+            "parked": not keep_page,
+        }, 3
+
+    if safety["unavailable"]:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": "article",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "publish_time": "",
+            "article_text": "",
+            "paragraphs": [],
+            "inline_images": [],
+            "image_count": 0,
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["work_unavailable"],
+            "captcha_detected": False,
+            "error": "work_unavailable",
+            "parked": not keep_page,
+        }, 4
+
+    drifted = bool(expected_id and actual_id and actual_id != expected_id)
+    if drifted:
+        return {
+            "ok": False,
+            "aweme_id": expected_id,
+            "actual_aweme_id": actual_id,
+            "type": "article",
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "publish_time": "",
+            "article_text": "",
+            "paragraphs": [],
+            "inline_images": [],
+            "image_count": 0,
+            "hot_comments": [],
+            "read_complete": False,
+            "timed_out": budget.timed_out,
+            "missing": ["url_drifted"],
+            "drifted": True,
+            "captcha_detected": False,
+            "error": "url_drifted",
+            "parked": not keep_page,
+        }, 4
+
+    # Pause any embedded audio/video (instant no-op on pure text article)
+    playback_info = read_and_stop_playback(cdp)
+
+    # Refresh DOM article extraction after hydration settles
+    dom_article = _extract_article_dom(cdp)
+    detail_article = extract_article_from_detail(detail_obj)
+    merged = merge_article_data(dom_article, detail_article, page_title=safety.get("title") or "")
+
+    # Optional viewport screenshots of inline images
+    cleanup_info: Dict[str, Any] = {}
+    shots_taken = 0
+    if capture_images and merged["inline_images"] and not budget.expired():
+        cleanup_info = prepare_out_dir(
+            out_dir,
+            work_prefix=f"article_{actual_id or 'unknown'}",
+            fixed_names=fixed_names,
+            clean_before=clean_before,
+            no_cleanup=no_cleanup,
+        )
+        shots_taken = _capture_article_inline_screenshots(
+            cdp,
+            merged["inline_images"],
+            out_dir=out_dir,
+            actual_id=actual_id or "unknown",
+            fixed_names=fixed_names,
+            quality=quality,
+            budget=budget,
+        )
+
+    # Hydrate & extract hot comments
+    if not budget.expired():
+        cdpmod.scroll_to_comment_section(cdp)
+        deadline_c = time.time() + budget.cap_timeout(3.0)
+        while time.time() < deadline_c and not budget.expired():
+            cdp.pump_events(0.25)
+            net.collect(cdp)
+            c_ready = cdp.eval_js("""(() => {
+                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
+                if (!list) return false;
+                if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
+                return /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
+            })()""")
+            if c_ready:
+                break
+
+    hot_comments, comments_meta = extract_hot_comments(
+        cdp, net, actual_id, limit=comments_limit, detail_obj=detail_obj
+    )
+
+    post_safety = check_safety(cdp)
+    if post_safety["captcha_detected"]:
+        log_safety_event("captcha_detected", f"read-article-post url={actual_url}")
+
+    missing: List[str] = []
+    if not merged["article_text"] and not merged["inline_images"]:
+        missing.append("article_content_empty")
+    if post_safety["captcha_detected"]:
+        missing.append("captcha_detected")
+    if budget.timed_out:
+        missing.append("timeout_exceeded")
+
+    read_complete = (
+        bool(merged["article_text"] or merged["inline_images"])
+        and len(missing) == 0
+        and not drifted
+        and not post_safety["captcha_detected"]
+        and not budget.timed_out
+    )
+
+    result = {
+        "ok": read_complete,
+        "aweme_id": actual_id,
+        "type": "article",
+        "url": actual_url,
+        "title": merged["title"],
+        "author": merged["author"],
+        "publish_time": merged["publish_time"],
+        "article_text": merged["article_text"],
+        "paragraphs": merged["paragraphs"],
+        "inline_images": merged["inline_images"],
+        "image_count": len(merged["inline_images"]),
+        "hot_comments": hot_comments,
+        "read_complete": read_complete,
+        "timed_out": budget.timed_out,
+        "missing": missing,
+        "captcha_detected": post_safety["captcha_detected"],
+        "drifted": drifted,
+        "out_dir": str(out_dir),
+        "parked": not keep_page,
+        "meta": {
+            "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            "hydrated": hydrated,
+            "text_source": merged["text_source"],
+            "char_count": len(merged["article_text"]),
+            "paragraph_count": len(merged["paragraphs"]),
+            "read_time": merged.get("read_time") or "",
+            "abstract": merged.get("abstract") or "",
+            "has_xhr_markdown": bool(merged.get("markdown")),
+            "inline_image_shots": shots_taken,
+            "author_sec_uid": merged["author_sec_uid"],
+            "playback": playback_info,
+            "comments_meta": comments_meta,
+            "cleanup": cleanup_info,
+            "detect": detect_info,
+            "heartbeats_emitted": budget.heartbeat_count,
+        },
+    }
+    exit_code = 3 if post_safety["captcha_detected"] else (0 if read_complete else 4)
+    return result, exit_code
+
+
+def run_read_article(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    t0 = time.time()
+    budget = _budget_from_args(args, DEFAULT_READ_TIMEOUT)
+    try:
+        target_url, expected_id = resolve_target(args.target, "article")
+    except ValueError as e:
+        return {
+            "ok": False, "type": "article", "error": str(e),
+            "read_complete": False, "timed_out": False, "missing": ["invalid_target"],
+        }, 2
+
+    work_tab = get_work_tab()
+    if is_chat_url(work_tab.get("url", "")):
+        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+
+    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    net = NetworkCapture()
+    try:
+        cdp.call("Network.enable")
+        cdp.bring_to_front()
+        cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
+        return _read_article_on_page(cdp, net, args, target_url, expected_id, budget, t0)
+    finally:
+        if not getattr(args, "keep_page", False):
+            park_work_and_refocus_chat(cdp, work_tab.get("id", ""))
+        cdp.close()
+
+
+# ---------------------------------------------------------------------------
+# Fast Comments Inspector (douyin-ctl.py comments / read --comments-only)
+# ---------------------------------------------------------------------------
+
+def _try_switch_comment_sort(cdp: CDPClient, sort_mode: str) -> Dict[str, Any]:
+    """Optionally click Douyin's comment sort control ('hot' | 'time') if rendered."""
+    if sort_mode not in ("hot", "time"):
+        return {"requested": sort_mode, "applied": False, "reason": "unsupported_sort"}
+    if sort_mode == "hot":
+        return {"requested": "hot", "applied": True, "reason": "default_hot"}
+
+    # Try locating a visible sort button/tab for '最新' / '按时间' inside the comment header
+    res = cdp.eval_js("""(() => {
+        const root = document.querySelector('#merge-all-comment-container, [data-e2e="comment-list"]')?.parentElement || document;
+        const cands = [...root.querySelectorAll('span, div, button')].filter(el => {
+            if (el.children.length > 0) return false;
+            const t = (el.textContent || '').trim();
+            if (!/^(最新|按时间|时间)$/.test(t)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.width < 120 && r.height < 48;
+        });
+        if (!cands.length) return {applied: false, reason: 'sort_control_not_found'};
+        cands[0].click();
+        return {applied: true, label: (cands[0].textContent || '').trim()};
+    })()""") or {"applied": False, "reason": "eval_none"}
+    return {"requested": sort_mode, **res}
+
+
+def _locate_expand_reply_button(
+    cdp: CDPClient,
+    want_cid: str = "",
+    want_author: str = "",
+    want_text: str = "",
+    allow_more_only: bool = False,
+) -> Dict[str, Any]:
+    """
+    Locate button.comment-reply-expand-btn inside a top-level [data-e2e="comment-item"].
+    Matches by React Fiber commentInfo.cid first, then author+text fallback.
+    Returns inner <span> center point (NOT the 748px full-width button midpoint!).
+    """
+    return cdp.eval_js(f"""(() => {{
+        const wantCid = {json.dumps(str(want_cid or ""))};
+        const wantAuthor = {json.dumps(str(want_author or ""))};
+        const wantText = {json.dumps(str(want_text or ""))};
+        const allowMoreOnly = {json.dumps(bool(allow_more_only))};
+
+        const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
+        if (!list) return {{found: false, reason: 'no_visible_comment_list'}};
+
+        const topItems = [...list.querySelectorAll('[data-e2e="comment-item"]')].filter(it => {{
+            return !(it.parentElement && it.parentElement.closest('[data-e2e="comment-item"]'));
+        }});
+
+        const getFiberCid = (el) => {{
+            try {{
+                const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+                if (!key) return '';
+                let cur = el[key];
+                for (let d = 0; d < 12 && cur; d++) {{
+                    const p = cur.memoizedProps || cur.pendingProps || cur;
+                    const ci = p && (p.commentInfo || p.comment || p.data);
+                    if (ci && ci.cid) return String(ci.cid);
+                    if (p && p.cid) return String(p.cid);
+                    cur = cur.return;
+                }}
+            }} catch (e) {{}}
+            return '';
+        }};
+
+        const findExpandBtn = (item) => {{
+            // Primary live selector: button.comment-reply-expand-btn ("展开N条回复" / "展开更多")
+            const cands = [
+                ...item.querySelectorAll('button.comment-reply-expand-btn'),
+                ...item.querySelectorAll('button, span, div'),
+            ];
+            const seen = new Set();
+            for (const el of cands) {{
+                if (seen.has(el)) continue;
+                seen.add(el);
+                const t = (el.textContent || '').trim();
+                const isInitial = /^展开\\s*\\d+\\s*条回复$|^展开回复$/.test(t);
+                const isMore = /^展开更多(?:回复)?$/.test(t);
+                if (allowMoreOnly ? !isMore : !(isInitial || isMore)) continue;
+                if (!el.matches('button.comment-reply-expand-btn')) {{
+                    const hasMatchingChild = [...el.children].some(ch => /^展开/.test((ch.textContent || '').trim()));
+                    if (hasMatchingChild) continue;
+                }}
+                // Live gotcha: button.comment-reply-expand-btn spans ~748px with empty right padding;
+                // always target the inner <span> text box center!
+                const target = el.querySelector('span') || el;
+                const r = target.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0 && r.height < 60) {{
+                    return {{btn: el, target, label: t}};
+                }}
+            }}
+            return null;
+        }};
+
+        let picked = null;
+        // Pass 1: exact React Fiber cid match
+        if (wantCid) {{
+            for (const it of topItems) {{
+                if (getFiberCid(it) === wantCid) {{
+                    const b = findExpandBtn(it);
+                    if (b) {{ picked = b; break; }}
+                }}
+            }}
+        }}
+        // Pass 2: author + text match
+        if (!picked && (wantAuthor || wantText)) {{
+            for (const it of topItems) {{
+                const txt = (it.innerText || '');
+                const authorOk = !wantAuthor || txt.includes(wantAuthor);
+                const textOk = !wantText || txt.includes(wantText);
+                if (authorOk && textOk) {{
+                    const b = findExpandBtn(it);
+                    if (b) {{ picked = b; break; }}
+                }}
+            }}
+        }}
+        // Pass 3: first expandable button if no specific hint was available
+        if (!picked && !wantCid && !wantAuthor && !wantText) {{
+            for (const it of topItems) {{
+                const b = findExpandBtn(it);
+                if (b) {{ picked = b; break; }}
+            }}
+        }}
+        if (!picked) return {{found: false, reason: 'expand_button_not_found'}};
+
+        picked.target.scrollIntoView({{block: 'center', inline: 'nearest', behavior: 'instant'}});
+        const r = picked.target.getBoundingClientRect();
+        return {{
+            found: true,
+            label: picked.label,
+            x: Math.round((r.left + r.width / 2) * 10) / 10,
+            y: Math.round((r.top + r.height / 2) * 10) / 10,
+        }};
+    }})()""") or {"found": False, "reason": "eval_none"}
+
+
+def _find_and_click_expand_reply_buttons(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    budget: ReadBudget,
+    target_comments: List[Dict[str, Any]],
+    max_threads: int = 5,
+    replies_of: str = "",
+) -> Dict[str, Any]:
+    """
+    Expand button.comment-reply-expand-btn ('展开N条回复' / '展开更多') inside visible
+    [data-e2e="comment-item"] containers to trigger /aweme/v1/web/comment/list/reply/ XHRs cleanly.
+    Clicks the inner <span> center via trusted CDP mouse event (avoiding 748px empty button right padding).
+    """
+    expanded_clicks = 0
+    matched_targets: List[str] = []
+
+    target_hints: List[Dict[str, str]] = []
+    if replies_of:
+        for c in target_comments:
+            if str(c.get("cid") or "") == str(replies_of):
+                target_hints.append({
+                    "cid": str(c.get("cid") or ""),
+                    "author": str(c.get("author") or "")[:30],
+                    "text": str(c.get("text") or "")[:24],
+                })
+                break
+        if not target_hints:
+            target_hints.append({"cid": str(replies_of), "author": "", "text": ""})
+    else:
+        for c in target_comments:
+            if int(c.get("reply_count") or 0) > 0:
+                target_hints.append({
+                    "cid": str(c.get("cid") or ""),
+                    "author": str(c.get("author") or "")[:30],
+                    "text": str(c.get("text") or "")[:24],
+                })
+                if len(target_hints) >= max(1, int(max_threads)):
+                    break
+
+    if not target_hints:
+        return {"clicked": 0, "matched_cids": [], "reason": "no_comments_with_replies"}
+
+    for hint in target_hints:
+        if budget.expired():
+            break
+        # For --replies-of, allow clicking "展开更多" up to 4 additional times if has_more remains True
+        max_pages = 5 if replies_of else 1
+        for page_idx in range(max_pages):
+            if budget.expired():
+                break
+            before_reply_cnt = len(net.comment_replies)
+            loc = _locate_expand_reply_button(
+                cdp,
+                want_cid=hint["cid"],
+                want_author=hint["author"],
+                want_text=hint["text"],
+                allow_more_only=(page_idx > 0),
+            )
+            if not loc.get("found"):
+                break
+
+            time.sleep(0.15)
+            cdp.click_point(float(loc["x"]), float(loc["y"]))
+            expanded_clicks += 1
+            if hint["cid"] and hint["cid"] not in matched_targets:
+                matched_targets.append(hint["cid"])
+
+            wait_dl = time.time() + budget.cap_timeout(2.5, floor_s=0.3)
+            got_new_xhr = False
+            while time.time() < wait_dl and not budget.expired():
+                cdp.pump_events(0.20)
+                net.collect(cdp)
+                if len(net.comment_replies) > before_reply_cnt:
+                    got_new_xhr = True
+                    break
+
+            budget.maybe_heartbeat("comments_replies", f"expanded={expanded_clicks}")
+            if not got_new_xhr:
+                break
+            last_pl = net.comment_replies[-1] if net.comment_replies else {}
+            if not last_pl.get("has_more"):
+                break
+
+    return {"clicked": expanded_clicks, "matched_cids": matched_targets}
+
+
+def _extract_work_summary(cdp: CDPClient, detail_obj: Optional[Dict[str, Any]], actual_url: str) -> Dict[str, Any]:
+    title = ""
+    author = ""
+    comment_count: Optional[int] = None
+
+    if isinstance(detail_obj, dict):
+        title = str(detail_obj.get("item_title") or detail_obj.get("desc") or "").strip()
+        author = str((detail_obj.get("author") or {}).get("nickname") or "").strip()
+        stats = detail_obj.get("statistics") or {}
+        if stats.get("comment_count") is not None:
+            comment_count = _safe_int(stats.get("comment_count"), 0)
+
+    if not title or not author:
+        dom_info = cdp.eval_js("""(() => {
+            const h1 = document.querySelector('[data-e2e="article-title"], [data-e2e="detail-video-info"] h1, h1');
+            let author = '';
+            const ui = document.querySelector('[data-e2e="user-info"], [data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
+            if (ui) {
+                const a = ui.querySelector('a[href*="/user/"]');
+                author = (a && (a.innerText || '').trim()) || ((ui.innerText || '').split(/\\n+/)[0] || '').trim();
+            }
+            return {
+                title: h1 ? (h1.innerText || '').trim().slice(0, 300) : '',
+                page_title: document.title || '',
+                author,
+            };
+        })()""") or {}
+        if not title:
+            title = (dom_info.get("title") or re.sub(r"\s*-\s*抖音\s*$", "", dom_info.get("page_title") or "")).strip()
+        if not author:
+            author = (dom_info.get("author") or "").strip()
+
+    return {
+        "title": cdpmod.sanitize_surrogates(title),
+        "author": cdpmod.sanitize_surrogates(author),
+        "comment_count": comment_count,
+    }
+
+
+def _read_comments_on_page(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    args: argparse.Namespace,
+    target_url: str,
+    expected_id: Optional[str],
+    budget: ReadBudget,
+    t0: float,
+) -> Tuple[Dict[str, Any], int]:
+    keep_page = bool(getattr(args, "keep_page", False))
+    limit = int(getattr(args, "limit", None) if getattr(args, "limit", None) is not None else getattr(args, "comments_limit", 20))
+    limit = max(1, min(200, limit))
+    with_replies = bool(getattr(args, "with_replies", False))
+    max_reply_threads = max(1, min(30, int(getattr(args, "max_reply_threads", 5))))
+    replies_of = str(getattr(args, "replies_of", "") or "").strip()
+    sort_mode = str(getattr(args, "sort", "hot") or "hot")
+
+    # Fast initial detect (typically 0.8-2.0s) — never flips slides or extracts frames!
+    detect_info = _detect_work_on_page(cdp, net, expected_id, budget, hint_kind="auto")
+    detected_type = detect_info["detected_type"]
+    detail_obj = detect_info["detail_obj"]
+
+    safety = detect_info["early_safety"] or check_safety(cdp)
+    actual_url = safety["url"] or detect_info["url"] or target_url
+    actual_id = extract_aweme_id(actual_url) or expected_id or ""
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+
+    if safety["captcha_detected"] or safety["login_expired"]:
+        err = "captcha_detected" if safety["captcha_detected"] else "login_expired"
+        log_safety_event(err, f"comments url={actual_url}")
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": detected_type,
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "comment_count": 0,
+            "comments_restricted": False,
+            "comments_restricted_reason": "",
+            "comments": [],
+            "timed_out": budget.timed_out,
+            "missing": [err],
+            "captcha_detected": safety["captcha_detected"],
+            "login_expired": safety["login_expired"],
+            "error": err,
+            "parked": not keep_page,
+        }, 3
+
+    if safety["unavailable"]:
+        return {
+            "ok": False,
+            "aweme_id": actual_id,
+            "type": detected_type,
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "comment_count": 0,
+            "comments_restricted": False,
+            "comments_restricted_reason": "",
+            "comments": [],
+            "timed_out": budget.timed_out,
+            "missing": ["work_unavailable"],
+            "captcha_detected": False,
+            "error": "work_unavailable",
+            "parked": not keep_page,
+        }, 4
+
+    drifted = bool(expected_id and actual_id and actual_id != expected_id)
+    if drifted:
+        return {
+            "ok": False,
+            "aweme_id": expected_id,
+            "actual_aweme_id": actual_id,
+            "type": detected_type,
+            "url": actual_url,
+            "title": "",
+            "author": "",
+            "comment_count": 0,
+            "comments_restricted": False,
+            "comments_restricted_reason": "",
+            "comments": [],
+            "timed_out": budget.timed_out,
+            "missing": ["url_drifted"],
+            "drifted": True,
+            "captcha_detected": False,
+            "error": "url_drifted",
+            "parked": not keep_page,
+        }, 4
+
+    # Pause any media immediately so nothing plays in background
+    playback_info = read_and_stop_playback(cdp)
+
+    # Reveal comment section based on detected page type
+    tab_info: Dict[str, Any] = {}
+    if not budget.expired():
+        if detected_type == "note" or "/note/" in actual_url or "/slides/" in actual_url:
+            tab_info = _open_note_comments_tab(cdp, net, budget=budget)
+        else:
+            cdpmod.scroll_to_comment_section(cdp)
+
+    # Optional sort switch
+    sort_info: Dict[str, Any] = {"requested": sort_mode, "applied": sort_mode == "hot"}
+    if sort_mode != "hot" and not budget.expired():
+        sort_info = _try_switch_comment_sort(cdp, sort_mode)
+        if sort_info.get("applied"):
+            time.sleep(0.4)
+            cdp.pump_events(0.35)
+            net.collect(cdp)
+
+    # Wait for initial comment XHR or DOM comment list
+    wait_init = budget.cap_timeout(4.0)
+    deadline_init = time.time() + wait_init
+    while time.time() < deadline_init and not budget.expired():
+        cdp.pump_events(0.25)
+        net.collect(cdp)
+        if detail_obj is None:
+            detail_obj = net.find_detail(actual_id)
+        if net.comment_lists:
+            break
+        c_ready = cdp.eval_js("""(() => {
+            const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
+            if (!list) return false;
+            if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
+            return /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/.test(list.innerText || '');
+        })()""")
+        if c_ready:
+            break
+        budget.maybe_heartbeat("comments_hydrate", f"xhr={len(net.comment_lists)}")
+
+    # Check initial batch & restriction before scrolling
+    comments, cmeta = extract_hot_comments(
+        cdp, net, actual_id, limit=limit, detail_obj=detail_obj, replies_of=replies_of
+    )
+    restricted = bool(cmeta.get("comments_restricted"))
+
+    # Scroll to load additional pages if needed (for --limit or to find --replies-of <cid>)
+    scroll_rounds = 0
+    stagnant_rounds = 0
+    max_scroll_rounds = min(20, max(4, math.ceil(limit / 10) + 2))
+    while not budget.expired() and not restricted and scroll_rounds < max_scroll_rounds:
+        need_more_count = len(comments) < limit
+        need_target_cid = bool(replies_of) and all(str(c.get("cid") or "") != replies_of for c in comments)
+        if not need_more_count and not need_target_cid:
+            break
+        if cmeta.get("has_more") is False:
+            break
+        if cmeta.get("source") == "empty":
+            break
+
+        prev_n = max(len(comments), int(cmeta.get("xhr_captured_count") or 0))
+        scroll_rounds += 1
+        try:
+            sres = cdpmod.human_scroll(cdp, 620, target_selector='[data-e2e="comment-list"]')
+        except Exception:
+            sres = {"moved": False}
+        cdp.pump_events(0.45)
+        net.collect(cdp)
+
+        comments, cmeta = extract_hot_comments(
+            cdp, net, actual_id, limit=limit, detail_obj=detail_obj, replies_of=replies_of
+        )
+        new_n = max(len(comments), int(cmeta.get("xhr_captured_count") or 0))
+        if new_n <= prev_n:
+            stagnant_rounds += 1
+            if stagnant_rounds >= 2 or (not sres.get("moved") and sres.get("reached_edge")):
+                break
+        else:
+            stagnant_rounds = 0
+        budget.maybe_heartbeat("comments_scroll", f"collected={len(comments)}/{limit} round={scroll_rounds}")
+
+    # Expand sub-replies when --with-replies or --replies-of requested
+    reply_expand_info: Dict[str, Any] = {}
+    if (with_replies or replies_of) and not budget.expired() and not restricted:
+        reply_expand_info = _find_and_click_expand_reply_buttons(
+            cdp,
+            net,
+            budget=budget,
+            target_comments=comments,
+            max_threads=max_reply_threads,
+            replies_of=replies_of,
+        )
+        if reply_expand_info.get("clicked", 0) > 0:
+            cdp.pump_events(0.35)
+            net.collect(cdp)
+            comments, cmeta = extract_hot_comments(
+                cdp, net, actual_id, limit=limit, detail_obj=detail_obj, replies_of=replies_of
+            )
+
+    summary = _extract_work_summary(cdp, detail_obj, actual_url)
+    comment_count = summary["comment_count"]
+    if comment_count is None:
+        if isinstance(cmeta.get("xhr_total"), int):
+            comment_count = cmeta["xhr_total"]
+        else:
+            comment_count = len(comments)
+
+    post_safety = check_safety(cdp)
+    if post_safety["captcha_detected"]:
+        log_safety_event("captcha_detected", f"comments-post url={actual_url}")
+
+    missing: List[str] = []
+    if post_safety["captcha_detected"]:
+        missing.append("captcha_detected")
+    if budget.timed_out:
+        missing.append("timeout_exceeded")
+
+    ok = (not post_safety["captcha_detected"]) and (not drifted) and (not budget.timed_out)
+    result: Dict[str, Any] = {
+        "ok": ok,
+        "aweme_id": actual_id,
+        "type": detected_type,
+        "url": actual_url,
+        "title": summary["title"],
+        "author": summary["author"],
+        "comment_count": int(comment_count),
+        "comments_restricted": bool(cmeta.get("comments_restricted")),
+        "comments_restricted_reason": str(cmeta.get("comments_restricted_reason") or ""),
+        "comments": comments,
+        "timed_out": budget.timed_out,
+        "missing": missing,
+        "captcha_detected": post_safety["captcha_detected"],
+        "drifted": drifted,
+        "parked": not keep_page,
+        "meta": {
+            "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            "limit": limit,
+            "sort": sort_info,
+            "with_replies": with_replies,
+            "replies_of": replies_of or None,
+            "scroll_rounds": scroll_rounds,
+            "reply_expand": reply_expand_info,
+            "comments_tab": tab_info,
+            "comments_meta": {k: v for k, v in cmeta.items() if k != "target_replies"},
+            "playback": playback_info,
+            "detect": detect_info,
+            "heartbeats_emitted": budget.heartbeat_count,
+        },
+    }
+    if replies_of:
+        result["replies_of"] = replies_of
+        result["target_replies"] = cmeta.get("target_replies") or []
+
+    exit_code = 3 if post_safety["captcha_detected"] else (0 if ok else 4)
+    return result, exit_code
+
+
+def run_comments(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    """Fast comments-only inspector (zero slide flipping, zero video frame extraction)."""
+    t0 = time.time()
+    budget = _budget_from_args(args, DEFAULT_COMMENTS_TIMEOUT)
+    try:
+        target_url, expected_id = resolve_target(args.target, "auto")
+    except ValueError as e:
+        return {
+            "ok": False, "error": str(e), "comments": [], "comment_count": 0,
+            "comments_restricted": False, "comments_restricted_reason": "",
+            "timed_out": False, "missing": ["invalid_target"],
+        }, 2
+
+    work_tab = get_work_tab()
+    if is_chat_url(work_tab.get("url", "")):
+        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+
+    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    net = NetworkCapture()
+    try:
+        cdp.call("Network.enable")
+        cdp.bring_to_front()
+        cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
+        return _read_comments_on_page(cdp, net, args, target_url, expected_id, budget, t0)
+    finally:
+        if not getattr(args, "keep_page", False):
+            park_work_and_refocus_chat(cdp, work_tab.get("id", ""))
+        cdp.close()
+
+
+# ---------------------------------------------------------------------------
+# Single-Load Auto-Detect Dispatcher (run_read_auto)
+# ---------------------------------------------------------------------------
+
+def run_read_auto(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    """
+    Single-load auto-detect reader (entry point for `douyin-ctl.py read`).
+    - If --comments-only is set, delegates straight to fast `run_comments`.
+    - Otherwise navigates ONCE, runs smart 1-3s detection on URL + aweme/detail XHR + DOM,
+      and hands the SAME live page directly to note / video / article reader with zero reloads.
+    """
+    if getattr(args, "comments_only", False):
+        return run_comments(args)
+
+    kind = getattr(args, "kind", "auto")
+    if kind == "note":
+        return run_read_note(args)
+    if kind == "video":
+        return run_read_video(args)
+    if kind == "article":
+        return run_read_article(args)
+
+    t0 = time.time()
+    budget = _budget_from_args(args, DEFAULT_READ_TIMEOUT)
+    try:
+        target_url, expected_id = resolve_target(args.target, "auto")
+    except ValueError as e:
+        return {
+            "ok": False, "type": "auto", "error": str(e),
+            "read_complete": False, "timed_out": False, "missing": ["invalid_target"],
+        }, 2
+
+    work_tab = get_work_tab()
+    if is_chat_url(work_tab.get("url", "")):
+        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+
+    cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    net = NetworkCapture()
+    try:
+        cdp.call("Network.enable")
+        cdp.bring_to_front()
+        cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
+
+        detect_info = _detect_work_on_page(cdp, net, expected_id, budget, hint_kind="auto")
+        detected_type = detect_info["detected_type"]
+        detail_obj = detect_info["detail_obj"]
+
+        if detected_type == "article":
+            return _read_article_on_page(
+                cdp, net, args, target_url, expected_id, budget, t0,
+                detail_obj=detail_obj, detect_info=detect_info,
+            )
+        if detected_type == "note":
+            return _read_note_on_page(
+                cdp, net, args, target_url, expected_id, budget, t0,
+                detail_obj=detail_obj, detect_info=detect_info,
+            )
+        return _read_video_on_page(
+            cdp, net, args, target_url, expected_id, budget, t0,
+            detail_obj=detail_obj, detect_info=detect_info,
+        )
+    finally:
+        if not getattr(args, "keep_page", False):
+            park_work_and_refocus_chat(cdp, work_tab.get("id", ""))
+        cdp.close()
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Points & Subparser Registration
+# ---------------------------------------------------------------------------
+
+def _add_comments_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("target", help="作品 aweme_id 或完整 URL（/video/、/note/、/article/、v.douyin.com）")
+    p.add_argument("--limit", type=int, default=20, help="最多提取顶层评论条数（默认 20）")
+    p.add_argument("--with-replies", action="store_true", default=False, help="展开并采集楼中楼子回复（reply_count > 0）")
+    p.add_argument("--max-reply-threads", type=int, default=5, help="--with-replies 最多展开的父评论条数（默认 5）")
+    p.add_argument("--replies-of", default="", help="仅展开并采集指定评论 cid 的楼中楼子回复")
+    p.add_argument("--sort", choices=["hot", "time"], default="hot", help="评论排序方式（hot|time，默认 hot）")
+    p.add_argument("--keep-page", action="store_true", default=False, help="结束后不停泊 work Tab")
+    p.add_argument("--timeout", type=float, default=DEFAULT_COMMENTS_TIMEOUT, help=f"总超时秒数（默认 {int(DEFAULT_COMMENTS_TIMEOUT)}，0=不限）")
+    p.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_INTERVAL, help=f"stderr 心跳间隔秒数（默认 {int(DEFAULT_HEARTBEAT_INTERVAL)}，0=关闭）")
+    p.add_argument("--lock-wait", type=float, default=60.0)
+    p.add_argument("--lock-timeout", type=float, default=180.0)
+    p.add_argument("--no-lock", action="store_true", default=False)
+
+
+def cmd_read_subcommand(args: argparse.Namespace) -> None:
+    try:
+        resolve_target(args.target, getattr(args, "kind", "auto"))
+    except ValueError as e:
+        print(json.dumps({
+            "ok": False, "type": getattr(args, "kind", "auto"), "error": str(e),
+            "read_complete": False, "timed_out": False, "missing": ["invalid_target"],
+        }, ensure_ascii=False))
+        sys.exit(2)
+
+    if not getattr(args, "no_lock", False):
+        cdpmod.ensure_locked(
+            owner="read",
+            lock_wait=float(getattr(args, "lock_wait", 60.0)),
+            lock_timeout=float(getattr(args, "lock_timeout", 240.0)),
+        )
+    res, code = run_read_auto(args)
+    print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
+    sys.exit(code)
+
+
+def cmd_comments_subcommand(args: argparse.Namespace) -> None:
+    try:
+        resolve_target(args.target, "auto")
+    except ValueError as e:
+        print(json.dumps({
+            "ok": False, "error": str(e), "comments": [], "comment_count": 0,
+            "comments_restricted": False, "comments_restricted_reason": "",
+            "timed_out": False, "missing": ["invalid_target"],
+        }, ensure_ascii=False))
+        sys.exit(2)
+
+    if not getattr(args, "no_lock", False):
+        cdpmod.ensure_locked(
+            owner="comments",
+            lock_wait=float(getattr(args, "lock_wait", 60.0)),
+            lock_timeout=float(getattr(args, "lock_timeout", 180.0)),
+        )
+    res, code = run_comments(args)
+    print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
+    sys.exit(code)
+
+
+def register_read_subparsers(subparsers: Any) -> Tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+    p_read = subparsers.add_parser(
+        "read",
+        help="全量只读阅读作品（单次加载自动识别图文/视频/长文，支持 --comments-only、--timeout 与 --heartbeat）",
+    )
+    p_read.add_argument("target", help="作品 aweme_id 或完整 URL（/note/、/video/、/article/、v.douyin.com）")
+    p_read.add_argument("--type", dest="kind", choices=["auto", "note", "video", "article"], default="auto", help="显式指定类型（默认 auto 单次加载自动识别）")
+    p_read.add_argument("--comments-only", action="store_true", default=False, help="仅快速提取评论，跳过所有翻图与抽帧")
+    p_read.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help=f"截图输出目录（默认 {DEFAULT_OUT_DIR}）")
+    p_read.add_argument("--quality", type=int, default=82, help="JPEG 质量 40-95（默认 82）")
+    p_read.add_argument("--clip", choices=["player", "full"], default="player", help="裁剪模式（默认 player）")
+    p_read.add_argument("--frames", type=int, default=0, help="视频固定抽帧数（0=按时长自适应）")
+    p_read.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES, help=f"自适应最大帧数（默认 {DEFAULT_MAX_FRAMES}）")
+    p_read.add_argument("--comments-limit", type=int, default=5, help="热评条数（默认 5）")
+    p_read.add_argument("--capture-images", action="store_true", default=False, help="长文模式可选：为内嵌图片逐张截视口图")
+    p_read.add_argument("--fixed-names", action="store_true", default=False)
+    p_read.add_argument("--clean-before", action="store_true", default=False)
+    p_read.add_argument("--no-cleanup", action="store_true", default=False)
+    p_read.add_argument("--keep-page", action="store_true", default=False, help="读完不停泊（紧接着要赞/藏/评时使用）")
+    p_read.add_argument("--timeout", type=float, default=DEFAULT_READ_TIMEOUT, help=f"总超时秒数（默认 {int(DEFAULT_READ_TIMEOUT)}，0=不限）")
+    p_read.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_INTERVAL, help=f"stderr 心跳间隔秒数（默认 {int(DEFAULT_HEARTBEAT_INTERVAL)}，0=关闭）")
+    p_read.add_argument("--lock-wait", type=float, default=60.0)
+    p_read.add_argument("--lock-timeout", type=float, default=240.0)
+    p_read.add_argument("--no-lock", action="store_true", default=False)
+    p_read.set_defaults(fn=cmd_read_subcommand)
+
+    p_comments = subparsers.add_parser(
+        "comments",
+        help="极速只读评论巡检（零翻图/零抽帧，支持楼中楼 --with-replies / --replies-of 与限评检测）",
+    )
+    _add_comments_arguments(p_comments)
+    p_comments.set_defaults(fn=cmd_comments_subcommand)
+
+    return p_read, p_comments
+
+
+def register_read_subparser(subparsers: Any) -> argparse.ArgumentParser:
+    """Backward-compatible alias that registers both `read` and `comments` and returns the `read` parser."""
+    p_read, _ = register_read_subparsers(subparsers)
+    return p_read
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="只读抖音作品全量阅读辅助工具（work Tab 隔离 + 停播 + 全图/抽帧 + 热评 + 自动停泊）"
+        description="只读抖音作品全量阅读、长文解析与快速评论巡检工具（work Tab 隔离 + 停播 + 自动停泊）"
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_common(sp: argparse.ArgumentParser, default_clip: str) -> None:
         sp.add_argument("target", help="aweme_id 或抖音作品 URL（拒绝 /chat）")
         sp.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="截图输出目录（默认 /tmp/douyin-read）")
-        sp.add_argument("--fixed-names", action="store_true", help="复用固定文件名 slide_XX.jpg / frame_XX.jpg")
+        sp.add_argument("--fixed-names", action="store_true", help="复用固定文件名 slide_XX.jpg / frame_XX.jpg / article_XX.jpg")
         sp.add_argument("--clean-before", action="store_true", help="写入前清空输出目录下全部 .jpg")
         sp.add_argument("--no-cleanup", action="store_true", help="禁用默认目录的旧作品自动清理")
         sp.add_argument("--comments-limit", type=int, default=10, help="最多提取前排热评条数（默认 10）")
         sp.add_argument("--quality", type=int, default=82, help="JPEG 截图质量 40-95（默认 82）")
         sp.add_argument("--clip", choices=["full", "player"], default=default_clip, help="截图范围：full=全视口，player=仅播放器区域")
         sp.add_argument("--keep-page", action="store_true", help="调试用：结束后不停泊 work Tab 到 about:blank")
+        sp.add_argument("--timeout", type=float, default=DEFAULT_READ_TIMEOUT, help=f"总超时秒数（默认 {int(DEFAULT_READ_TIMEOUT)}，0=不限）")
+        sp.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_INTERVAL, help=f"stderr 心跳间隔秒数（默认 {int(DEFAULT_HEARTBEAT_INTERVAL)}，0=关闭）")
         sp.add_argument("--lock-wait", type=float, default=60.0, help="自动套 run-with-lock.sh 时的等待秒数（默认 60）")
         sp.add_argument("--lock-timeout", type=float, default=180.0, help="自动套 run-with-lock.sh 时的超时秒数（默认 180）")
         sp.add_argument("--no-lock", action="store_true", help="跳过自动互斥锁包装（仅限已持锁或离线测试）")
@@ -2173,61 +4620,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_video.add_argument("--frames", type=int, default=0, help="显式指定抽帧数（0=按时长自动计算）")
     p_video.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES, help=f"自动抽帧上限（默认 {DEFAULT_MAX_FRAMES}，最高 {HARD_MAX_FRAMES}）")
 
-    return p
+    p_article = sub.add_parser("read-article", help="原生 /article/ 长文阅读：提取标题/作者/发布时间/正文段落/内嵌图片与热评")
+    add_common(p_article, default_clip="full")
+    p_article.add_argument("--capture-images", action="store_true", default=False, help="可选：为长文内嵌图片截视口图")
 
+    p_auto = sub.add_parser("read", help="单次加载自动判型阅读（支持 --comments-only）")
+    add_common(p_auto, default_clip="player")
+    p_auto.add_argument("--type", dest="kind", choices=["auto", "note", "video", "article"], default="auto")
+    p_auto.add_argument("--comments-only", action="store_true", default=False)
+    p_auto.add_argument("--capture-images", action="store_true", default=False)
+    p_auto.add_argument("--frames", type=int, default=0)
+    p_auto.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES)
 
-def run_read_auto(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
-    """Auto-detect note vs video and dispatch cleanly (single entry point for `douyin-ctl.py read`)."""
-    raw = str(args.target or "").strip()
-    kind = getattr(args, "kind", "auto")
-    if kind == "note":
-        return run_read_note(args)
-    if kind == "video":
-        return run_read_video(args)
-    if "/note/" in raw or "/slides/" in raw:
-        return run_read_note(args)
-    res, code = run_read_video(args)
-    if not res.get("ok") and any(seg in str(res.get("url") or "") for seg in ("/note/", "/slides/", "/article/")):
-        args2 = argparse.Namespace(**vars(args))
-        args2.target = res["url"]
-        args2.clip = getattr(args, "clip", "player")
-        return run_read_note(args2)
-    return res, code
+    p_comments = sub.add_parser("comments", help="极速只读评论巡检（零翻图/零抽帧，支持楼中楼与限评检测）")
+    _add_comments_arguments(p_comments)
 
-
-def cmd_read_subcommand(args: argparse.Namespace) -> None:
-    if not getattr(args, "no_lock", False):
-        cdpmod.ensure_locked(
-            owner="read",
-            lock_wait=float(getattr(args, "lock_wait", 60.0)),
-            lock_timeout=float(getattr(args, "lock_timeout", 240.0)),
-        )
-    res, code = run_read_auto(args)
-    print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
-    sys.exit(code)
-
-
-def register_read_subparser(subparsers: Any) -> argparse.ArgumentParser:
-    p = subparsers.add_parser(
-        "read",
-        help="全量只读阅读作品（自动识别图文/视频，work Tab + 停播 + 全图/抽帧 + 热评 + 自动停泊）",
-    )
-    p.add_argument("target", help="作品 aweme_id 或完整 URL（/note/、/video/、v.douyin.com）")
-    p.add_argument("--type", dest="kind", choices=["auto", "note", "video"], default="auto", help="显式指定类型（默认 auto 自动识别）")
-    p.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help=f"截图输出目录（默认 {DEFAULT_OUT_DIR}）")
-    p.add_argument("--quality", type=int, default=82, help="JPEG 质量 40-95（默认 82）")
-    p.add_argument("--clip", choices=["player", "full"], default="player", help="裁剪模式（默认 player）")
-    p.add_argument("--frames", type=int, default=0, help="视频固定抽帧数（0=按时长自适应）")
-    p.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES, help=f"自适应最大帧数（默认 {DEFAULT_MAX_FRAMES}）")
-    p.add_argument("--comments-limit", type=int, default=5, help="热评条数（默认 5）")
-    p.add_argument("--fixed-names", action="store_true", default=False)
-    p.add_argument("--clean-before", action="store_true", default=False)
-    p.add_argument("--no-cleanup", action="store_true", default=False)
-    p.add_argument("--keep-page", action="store_true", default=False, help="读完不停泊（紧接着要赞/藏/评时使用）")
-    p.add_argument("--lock-wait", type=float, default=60.0)
-    p.add_argument("--lock-timeout", type=float, default=240.0)
-    p.add_argument("--no-lock", action="store_true", default=False)
-    p.set_defaults(fn=cmd_read_subcommand)
     return p
 
 
@@ -2235,14 +4642,20 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
-    # Validate target before taking lock (fast-fail on /chat or malformed URL)
-    kind = "note" if args.cmd == "read-note" else "video"
+    cmd_kind_map = {
+        "read-note": "note",
+        "read-video": "video",
+        "read-article": "article",
+        "read": getattr(args, "kind", "auto"),
+        "comments": "auto",
+    }
+    kind = cmd_kind_map.get(args.cmd, "auto")
     try:
         resolve_target(args.target, kind)
     except ValueError as e:
         print(json.dumps({
             "ok": False, "type": kind, "error": str(e),
-            "read_complete": False, "missing": ["invalid_target"],
+            "read_complete": False, "timed_out": False, "missing": ["invalid_target"],
         }, ensure_ascii=False, indent=2))
         sys.exit(2)
 
@@ -2251,16 +4664,22 @@ def main() -> None:
             sys.argv[1:],
             lock_wait=args.lock_wait,
             lock_timeout=args.lock_timeout,
-            owner=f"douyin-read-{kind}",
+            owner=f"douyin-{args.cmd}",
         )
 
     try:
         if args.cmd == "read-note":
             result, rc = run_read_note(args)
-        else:
+        elif args.cmd == "read-video":
             result, rc = run_read_video(args)
+        elif args.cmd == "read-article":
+            result, rc = run_read_article(args)
+        elif args.cmd == "comments":
+            result, rc = run_comments(args)
+        else:
+            result, rc = run_read_auto(args)
         result["parked"] = not args.keep_page
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(cdpmod.sanitize_surrogates(result), ensure_ascii=False, indent=2))
         sys.exit(rc)
     except Exception as e:
         print(json.dumps({
@@ -2268,6 +4687,7 @@ def main() -> None:
             "type": kind,
             "error": str(e),
             "read_complete": False,
+            "timed_out": False,
             "missing": ["runtime_error"],
         }, ensure_ascii=False, indent=2))
         sys.exit(1)

@@ -1,11 +1,17 @@
 #!/opt/seestars/venv/bin/python
-"""Offline unit tests for douyin_cdp.py (zero network, zero browser writes)."""
+"""Offline unit tests for douyin_cdp.py and douyin_actions.py (zero network, zero browser writes)."""
+import contextlib
+import gc
+import io
 import sys
+import tempfile
 import unittest
+import warnings
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
+import douyin_actions as da
 import douyin_cdp as cdpmod
 
 
@@ -82,6 +88,244 @@ class TestDouyinCdpPure(unittest.TestCase):
         ]
         self.assertEqual(len(wheel_calls), len(res["steps"]))
         self.assertEqual(sum(c.args[1]["deltaY"] for c in wheel_calls), 420)
+
+
+class TestDouyinErrorTranslator(unittest.TestCase):
+    def test_3002123_permission_denied(self):
+        res = cdpmod.translate_douyin_error(3002123)
+        self.assertEqual(res["error_code"], 3002123)
+        self.assertEqual(res["error_category"], "permission_denied")
+        self.assertEqual(res["human_message"], "作者限制评论（仅好友/部分用户可评或该作品已限制评论）")
+        self.assertFalse(res["retryable"])
+        self.assertFalse(res["pause_for_human"])
+        self.assertEqual(res["toast_text"], "")
+
+        res_str = cdpmod.translate_douyin_error("3002123", toast_text="作者限制评论")
+        self.assertEqual(res_str["error_code"], 3002123)
+        self.assertEqual(res_str["error_category"], "permission_denied")
+        self.assertEqual(res_str["toast_text"], "作者限制评论")
+
+    def test_all_known_mapped_codes(self):
+        expected = {
+            "permission_denied": (3002123, 3002122, 3002124, 3002039, 2149),
+            "content_blocked": (3002043, 3002044, 3002050),
+            "blocked_by_user": (2053, 2150, 2151),
+            "target_missing": (3002001, 3002002),
+            "rate_limited": (2032, 2154, 2155, 2166, 3002057, 3002060, 3009007, 3009008),
+            "auth_required": (8, 9, 2002, 2003, 2145, 2146, 3001, 3002, 10008, 10009),
+        }
+        for category, codes in expected.items():
+            for code in codes:
+                self.assertIn(code, cdpmod.DOUYIN_ERROR_MAP)
+                res = cdpmod.translate_douyin_error(code)
+                self.assertEqual(res["error_code"], code)
+                self.assertEqual(res["error_category"], category)
+                self.assertFalse(res["retryable"])
+                self.assertEqual(res["pause_for_human"], category == "auth_required")
+                self.assertTrue(len(res["human_message"]) > 0)
+
+    def test_captcha_and_auth_heuristics(self):
+        r_cap = cdpmod.translate_douyin_error(999001, status_msg="请完成安全验证")
+        self.assertEqual(r_cap["error_category"], "captcha_required")
+        self.assertTrue(r_cap["pause_for_human"])
+        self.assertFalse(r_cap["retryable"])
+
+        r_toast_cap = cdpmod.translate_douyin_error(None, toast_text="向右拖动滑块完成验证")
+        self.assertEqual(r_toast_cap["error_code"], None)
+        self.assertEqual(r_toast_cap["error_category"], "captcha_required")
+        self.assertTrue(r_toast_cap["pause_for_human"])
+
+        r_auth = cdpmod.translate_douyin_error(999002, status_msg="请先登录账号")
+        self.assertEqual(r_auth["error_category"], "auth_required")
+        self.assertTrue(r_auth["pause_for_human"])
+
+        # Mapped non-auth code accompanied by explicit captcha prompt escalates to pause_for_human
+        r_escalated = cdpmod.translate_douyin_error(2154, status_msg="操作频繁，请完成安全验证")
+        self.assertEqual(r_escalated["error_category"], "captcha_required")
+        self.assertTrue(r_escalated["pause_for_human"])
+
+    def test_heuristics_for_rate_limit_permission_privacy_content_missing(self):
+        cases = [
+            ("操作太频繁，请稍后再试", "rate_limited"),
+            ("作者已关闭评论功能", "permission_denied"),
+            ("由于对方隐私设置，当前无法互动", "blocked_by_user"),
+            ("评论包含敏感词，无法发布", "content_blocked"),
+            ("该作品已被删除", "target_missing"),
+        ]
+        for text, expected_cat in cases:
+            res = cdpmod.translate_douyin_error(999123, toast_text=text)
+            self.assertEqual(res["error_category"], expected_cat, msg=text)
+            self.assertFalse(res["retryable"])
+            self.assertFalse(res["pause_for_human"])
+            self.assertEqual(res["toast_text"], text)
+
+    def test_unknown_code_fallbacks_and_edge_inputs(self):
+        r_toast = cdpmod.translate_douyin_error(987654, status_msg="raw err", toast_text="网络开小差了")
+        self.assertEqual(r_toast["error_code"], 987654)
+        self.assertEqual(r_toast["error_category"], "unknown")
+        self.assertEqual(r_toast["human_message"], "网络开小差了")
+        self.assertEqual(r_toast["toast_text"], "网络开小差了")
+
+        r_msg = cdpmod.translate_douyin_error(987654, status_msg="custom server rejection")
+        self.assertEqual(r_msg["error_category"], "unknown")
+        self.assertEqual(r_msg["human_message"], "custom server rejection")
+
+        r_empty = cdpmod.translate_douyin_error(987654, action="comment")
+        self.assertEqual(r_empty["error_category"], "unknown")
+        self.assertIn("987654", r_empty["human_message"])
+        self.assertIn("comment", r_empty["human_message"])
+
+        r_bad = cdpmod.translate_douyin_error(True, status_msg="bad\ud83dtext")
+        self.assertIsNone(r_bad["error_code"])
+        r_bad["human_message"].encode("utf-8")
+
+
+class TestCaptureVisibleToast(unittest.TestCase):
+    def test_captures_and_sanitizes_toast(self):
+        fake = MagicMock()
+        fake.eval_js.return_value = "  作者限制\ud83d评论  "
+        toast = cdpmod.capture_visible_toast(fake)
+        toast.encode("utf-8")
+        self.assertTrue(toast.startswith("作者限制"))
+        self.assertTrue(toast.endswith("评论"))
+
+    def test_non_throwing_on_none_or_exception(self):
+        self.assertEqual(cdpmod.capture_visible_toast(None), "")
+        fake = MagicMock()
+        fake.eval_js.side_effect = RuntimeError("target closed")
+        self.assertEqual(cdpmod.capture_visible_toast(fake), "")
+
+    def test_ignores_non_string_eval_return(self):
+        fake = MagicMock()
+        for val in (True, 123, {"text": "x"}, ["a"], MagicMock()):
+            fake.eval_js.return_value = val
+            self.assertEqual(cdpmod.capture_visible_toast(fake), "")
+
+
+class TestEmitHeartbeat(unittest.TestCase):
+    def test_writes_stderr_only_and_keeps_stdout_empty(self):
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            cdpmod.emit_heartbeat("loading_comments", 5.24, "page=2", enabled=True)
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(err_buf.getvalue(), "[douyin-ctl] 5.2s loading_comments page=2\n")
+
+    def test_disabled_or_empty_detail(self):
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            cdpmod.emit_heartbeat("skipped", 1.0, "ignored", enabled=False)
+            cdpmod.emit_heartbeat("hydrate", 1.0, "", enabled=True)
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertEqual(err_buf.getvalue(), "[douyin-ctl] 1.0s hydrate\n")
+
+
+class TestEnsureChatTab(unittest.TestCase):
+    def test_existing_chat_tab_hydrated(self):
+        existing = {
+            "id": "chat-tab-1",
+            "url": "https://www.douyin.com/chat",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/chat-tab-1",
+        }
+        fake_cdp = MagicMock()
+        fake_cdp.eval_js.return_value = {
+            "ready_state": "complete",
+            "url": "https://www.douyin.com/chat",
+            "is_chat_path": True,
+            "layout_ready": True,
+            "safety_hit": False,
+        }
+        with patch.object(cdpmod, "list_page_tabs", return_value=[existing]), \
+             patch.object(cdpmod, "_create_tab") as mock_create, \
+             patch.object(cdpmod, "CDPClient", return_value=fake_cdp):
+            res = cdpmod.ensure_chat_tab(wait_hydrated=True, timeout=2.0, poll_interval=0.01)
+
+        mock_create.assert_not_called()
+        fake_cdp.close.assert_called_once()
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["created"])
+        self.assertTrue(res["hydrated"])
+        self.assertEqual(res["target_id"], "chat-tab-1")
+        self.assertEqual(res["url"], "https://www.douyin.com/chat")
+        self.assertIsInstance(res["ms"], float)
+
+    def test_missing_chat_tab_created_and_polls_until_hydrated(self):
+        work_only = [{"id": "work-1", "url": "about:blank", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/work-1"}]
+        new_tab = {
+            "id": "chat-tab-new",
+            "url": "https://www.douyin.com/chat",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/chat-tab-new",
+        }
+        fake_cdp = MagicMock()
+        fake_cdp.eval_js.side_effect = [
+            {"ready_state": "loading", "url": "https://www.douyin.com/chat", "is_chat_path": True, "layout_ready": False, "safety_hit": False},
+            RuntimeError("Execution context was destroyed"),
+            {"ready_state": "complete", "url": "https://www.douyin.com/chat", "is_chat_path": True, "layout_ready": True, "safety_hit": False},
+        ]
+        with patch.object(cdpmod, "list_page_tabs", return_value=work_only), \
+             patch.object(cdpmod, "_create_tab", return_value=new_tab) as mock_create, \
+             patch.object(cdpmod, "CDPClient", return_value=fake_cdp):
+            res = cdpmod.ensure_chat_tab(wait_hydrated=True, timeout=3.0, poll_interval=0.01)
+
+        mock_create.assert_called_once_with(cdpmod.CHAT_URL)
+        self.assertEqual(fake_cdp.eval_js.call_count, 3)
+        fake_cdp.close.assert_called_once()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["created"])
+        self.assertTrue(res["hydrated"])
+        self.assertEqual(res["target_id"], "chat-tab-new")
+
+    def test_safety_hit_exits_early(self):
+        existing = {
+            "id": "chat-tab-2",
+            "url": "https://www.douyin.com/chat",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/chat-tab-2",
+        }
+        fake_cdp = MagicMock()
+        fake_cdp.eval_js.return_value = {
+            "ready_state": "complete",
+            "url": "https://www.douyin.com/chat",
+            "is_chat_path": True,
+            "layout_ready": False,
+            "safety_hit": True,
+        }
+        with patch.object(cdpmod, "list_page_tabs", return_value=[existing]), \
+             patch.object(cdpmod, "CDPClient", return_value=fake_cdp):
+            res = cdpmod.ensure_chat_tab(wait_hydrated=True, timeout=5.0, poll_interval=0.01)
+
+        self.assertEqual(fake_cdp.eval_js.call_count, 1)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["hydrated"])
+        self.assertTrue(res["safety_hit"])
+
+    def test_wait_hydrated_false_skips_cdp(self):
+        existing = {
+            "id": "chat-tab-3",
+            "url": "https://www.douyin.com/chat",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/chat-tab-3",
+        }
+        with patch.object(cdpmod, "list_page_tabs", return_value=[existing]), \
+             patch.object(cdpmod, "CDPClient") as mock_cdp_cls:
+            res = cdpmod.ensure_chat_tab(wait_hydrated=False)
+
+        mock_cdp_cls.assert_not_called()
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["created"])
+        self.assertFalse(res["hydrated"])
+        self.assertEqual(res["target_id"], "chat-tab-3")
+
+
+class TestDouyinActionsCleanClose(unittest.TestCase):
+    def test_actions_selftest_emits_zero_resource_warnings(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "state.db"
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                res = da.run_self_test(db_path=db_path)
+                gc.collect()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["remaining_test_rows"], 0)
 
 
 if __name__ == "__main__":

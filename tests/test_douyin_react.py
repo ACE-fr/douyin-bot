@@ -876,6 +876,350 @@ class TestCLIAndLockCompat(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DOUYIN_REACT_LOCKED": "1"}):
             self.assertTrue(dr._already_under_lock())
 
+        # comment-like subcommand registration & args
+        a3 = parser.parse_args(["comment-like", "7000000000000000003", "--cid", "7000000000000000201"])
+        self.assertFalse(a3.send)
+        self.assertEqual(a3.cid, "7000000000000000201")
+        a4 = parser.parse_args(["comment-like", "7000000000000000003", "--match", "路人甲:好看", "--task-id", "t2", "--send"])
+        self.assertTrue(a4.send)
+        self.assertEqual(a4.match, "路人甲:好看")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["comment-like", "7000000000000000003", "--cid", "7000000000000000201", "--send", "--dry-run"])
+
+
+class TestErrorTranslationAndCommentLike(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp.name)
+        self.db_path = self.tmp_dir / "state.db"
+        self.env_file = self.tmp_dir / "send.env"
+        _init_temp_state_db(self.db_path)
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_error_translation_and_toast_in_classify_react_outcome(self):
+        inactive_st = {"state": "inactive"}
+        abbr = {"increased": None}
+
+        # Rate limit 3009008 -> structured fields + backward-compatible reason
+        r_rl = dr.classify_react_outcome(
+            "favorite",
+            dr.parse_submit_payload("favorite", {"status_code": 3009008, "status_msg": "收藏速度太快啦"}, 200),
+            [],
+            inactive_st,
+            abbr,
+            toast_text="操作太快了，休息一下",
+        )
+        self.assertFalse(r_rl["ok"])
+        self.assertEqual(r_rl["error_code"], 3009008)
+        self.assertEqual(r_rl["error_category"], "rate_limited")
+        self.assertIn("限流", r_rl["human_message"])
+        self.assertFalse(r_rl["retryable"])
+        self.assertEqual(r_rl["toast_text"], "操作太快了，休息一下")
+        self.assertTrue(r_rl["reason"].startswith("favorite_rejected:code=3009008:"))
+
+        # Comment-like target missing 3002001
+        r_miss = dr.classify_react_outcome(
+            "comment_like",
+            dr.parse_submit_payload("comment_like", {"status_code": 3002001, "status_msg": ""}, 200),
+            [],
+            inactive_st,
+            abbr,
+            toast_text="该评论已删除",
+        )
+        self.assertEqual(r_miss["error_code"], 3002001)
+        self.assertEqual(r_miss["error_category"], "target_missing")
+        self.assertIn("不存在", r_miss["human_message"])
+        self.assertEqual(r_miss["exit_code"], dr.EXIT_FAILED_DEFINITE)
+
+        # Unknown error code with toast fallback
+        r_toast = dr.classify_react_outcome(
+            "comment_like",
+            dr.parse_submit_payload("comment_like", {"status_code": 912345, "status_msg": ""}, 200),
+            [],
+            inactive_st,
+            abbr,
+            toast_text="操作过于频繁请稍后再试",
+        )
+        self.assertEqual(r_toast["error_code"], 912345)
+        self.assertEqual(r_toast["error_category"], "rate_limited")
+        self.assertTrue(r_toast["rate_limited"])
+        self.assertEqual(r_toast["toast_text"], "操作过于频繁请稍后再试")
+
+    def test_comment_like_state_evaluation_and_ledger_key(self):
+        aweme_id = "7000000000000000003"
+        cid = "7000000000000000201"
+        self.assertEqual(dr.resolve_react_ledger_key("like", aweme_id, cid=cid), aweme_id)
+        self.assertEqual(dr.resolve_react_ledger_key("comment_like", aweme_id, cid=cid), f"{aweme_id}:{cid}")
+
+        # Clean inactive (fiber + live SVG rgba(255,255,255,0.6) + XHR user_digged=0)
+        btn_off = {"active_signal": None, "inactive_signal": True, "svg_fills": ["rgba(255, 255, 255, 0.6)"], "text": "5"}
+        ev_off = dr.evaluate_comment_like_state(btn_off, xhr_comment={"user_digged": 0, "digg_count": 5})
+        self.assertEqual(ev_off["state"], "inactive")
+        self.assertTrue(ev_off["reliable"])
+        self.assertEqual(ev_off["count"]["value"], 5)
+
+        # Clean active (fiber + Douyin red heart + XHR user_digged=1)
+        btn_on = {"active_signal": True, "inactive_signal": None, "svg_fills": ["rgb(254, 44, 85)"], "text": "6"}
+        ev_on = dr.evaluate_comment_like_state(btn_on, xhr_comment={"user_digged": 1, "digg_count": 6})
+        self.assertEqual(ev_on["state"], "active")
+        self.assertTrue(ev_on["reliable"])
+
+        # Color-only fallback without fiber
+        btn_color_only = {"active_signal": None, "inactive_signal": None, "svg_fills": ["rgba(255, 255, 255, 0.6)"], "text": "赞"}
+        ev_col = dr.evaluate_comment_like_state(btn_color_only, xhr_comment=None)
+        self.assertEqual(ev_col["state"], "inactive")
+        self.assertEqual(ev_col["count"]["value"], 0)
+
+        # DOM vs color conflict -> unclear (zero clicks!)
+        btn_bad_col = {"active_signal": None, "inactive_signal": True, "svg_fills": ["rgb(254, 44, 85)"], "text": "5"}
+        ev_c1 = dr.evaluate_comment_like_state(btn_bad_col)
+        self.assertEqual(ev_c1["state"], "unclear")
+        self.assertIn("dom_color_conflict", ev_c1["reason"])
+
+        # DOM vs XHR conflict -> unclear (zero clicks!)
+        ev_c2 = dr.evaluate_comment_like_state(btn_off, xhr_comment={"user_digged": 1})
+        self.assertEqual(ev_c2["state"], "unclear")
+        self.assertIn("xhr_dom_conflict", ev_c2["reason"])
+
+        # Missing button -> unclear
+        self.assertEqual(dr.evaluate_comment_like_state(None)["state"], "unclear")
+
+        # Network capture for comment_like (/aweme/v1/web/comment/digg/)
+        net = dr.ReactNetworkCapture("comment_like")
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = [
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "c1", "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/comment/digg/?aid=6383"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "c1", "response": {"url": "https://www.douyin.com/aweme/v1/web/comment/digg/?aid=6383", "status": 200}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "c1"}},
+        ]
+        fake_cdp.call.return_value = {"body": json.dumps({"status_code": 0, "status_msg": ""}), "base64Encoded": False}
+        net.collect(fake_cdp)
+        self.assertEqual(len(net.submit_responses), 1)
+        self.assertEqual(net.submit_responses[0]["effective_status_code"], 0)
+
+    def _patch_comment_like_browser(
+        self,
+        url: str,
+        aweme_id: str,
+        cid: str,
+        initial_active: bool,
+        post_click_active: bool = True,
+        submit_payload: dict | None = None,
+        initial_unclear: bool = False,
+        toast_text: str = "",
+    ):
+        state_box = {"clicked": 0, "active": initial_active, "parked": False}
+
+        class FakeCDP:
+            def __init__(self, ws_url, role="work", target_id="T_WORK", **kw):
+                self.events = []
+                self.target_id = target_id
+                self.role = role
+
+            def call(self, method, params=None, timeout=15.0):
+                return {}
+
+            def bring_to_front(self):
+                pass
+
+            def pump_events(self, duration=0.25):
+                pass
+
+            def eval_js(self, expr, **kw):
+                if "location.href" in expr:
+                    return url
+                return True
+
+            def human_click(self, x, y):
+                state_box["clicked"] += 1
+                state_box["active"] = post_click_active
+
+            def capture_jpeg(self, out_path, quality=75):
+                return {"path": str(out_path), "bytes": 1234}
+
+            def close(self):
+                pass
+
+        def _fake_read_cl_state(cdp, net, btn_nonce, target_cid="", aweme_id="", check_xhr=True):
+            if initial_unclear and state_box["clicked"] == 0:
+                return dr.evaluate_comment_like_state(None), None
+            act = state_box["active"]
+            dom_btn = {
+                "active_signal": True if act else None,
+                "inactive_signal": None if act else True,
+                "svg_fills": ["rgb(254, 44, 85)" if act else "rgba(255, 255, 255, 0.6)"],
+                "text": "6" if act else "5",
+                "fiber_cid": cid,
+                "rect": {"x": 200.0, "y": 400.0, "width": 40.0, "height": 24.0},
+            }
+            xhr_c = {"user_digged": 1 if act else 0, "digg_count": 6 if act else 5} if check_xhr else None
+            return dr.evaluate_comment_like_state(dom_btn, xhr_comment=xhr_c, check_xhr=check_xhr), dom_btn
+
+        def _fake_collect(self_net, cdp, include_unfinished_submit=False):
+            if state_box["clicked"] > 0 and submit_payload is not None and not self_net.submit_responses:
+                self_net.submit_requests.append({"request_id": "req1", "method": "POST", "url": "/aweme/v1/web/comment/digg/"})
+                self_net.submit_responses.append(dr.parse_submit_payload("comment_like", submit_payload, 200))
+
+        def _fake_park(cdp, tid):
+            state_box["parked"] = True
+            return {"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}
+
+        find_hit = {
+            "found": True,
+            "target_comment": {"cid": cid, "author": "路人甲", "text": "评论内容", "dom_idx": 0, "source": "dom_fiber"},
+            "item_nonce": "titem_cl_1",
+            "scroll_steps": 0,
+            "checked_count": 1,
+        }
+        loc_ok = {
+            "found": True,
+            "source": "comment-item-like-p",
+            "scrolled": False,
+            "click_point": {"x": 212.0, "y": 412.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False, "hit_is_login_or_captcha": False},
+        }
+        patches = [
+            mock.patch.object(dc, "get_work_tab", return_value={"id": "T_WORK", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(dc, "CDPClient", FakeCDP),
+            mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url, "title": "test"}),
+            mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}),
+            mock.patch.object(dc, "detect_page_type", return_value="video"),
+            mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}),
+            mock.patch.object(dc, "scroll_and_find_comment_item", return_value=find_hit),
+            mock.patch.object(dc, "park_work_and_refocus_chat", side_effect=_fake_park),
+            mock.patch.object(dr, "tag_comment_like_button", return_value="tbtn_cl_1"),
+            mock.patch.object(dr, "read_comment_like_state", side_effect=_fake_read_cl_state),
+            mock.patch.object(dr, "prepare_comment_like_button", return_value=loc_ok),
+            mock.patch.object(dr.ReactNetworkCapture, "collect", _fake_collect),
+            mock.patch.object(dr.cdpmod, "capture_visible_toast", return_value=toast_text),
+            mock.patch.object(dr.cdpmod, "clear_element_tag", return_value=None),
+            mock.patch.object(dr.time, "sleep", return_value=None),
+        ]
+        return state_box, patches
+
+    def test_comment_like_static_validation(self):
+        # Missing both --cid and --match -> exit 2
+        res, code = dr.run_react("comment_like", _make_args("comment_like", target_opt="7000000000000000003"), db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code, dr.EXIT_INVALID_ARG)
+        self.assertEqual(res["error"], "missing_--cid_or_--match")
+
+        # Invalid non-numeric --cid -> exit 2
+        res2, code2 = dr.run_react("comment_like", _make_args("comment_like", target_opt="7000000000000000003", cid="abc"), db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code2, dr.EXIT_INVALID_ARG)
+        self.assertIn("invalid_cid", res2["error"])
+
+    def test_comment_like_already_unclear_dry_run_send_and_reject(self):
+        aweme_id = "7000000000000000003"
+        cid = "7000000000000000201"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+
+        # 1. Already liked -> ZERO clicks, status="already", exit 0
+        sb1, p1 = self._patch_comment_like_browser(url, aweme_id, cid, initial_active=True)
+        for p in p1:
+            p.start()
+        try:
+            res1, code1 = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid=cid, task_id="t-cl-alr", send=True),
+                db_path=self.db_path, send_env_file=self.env_file,
+            )
+        finally:
+            for p in p1:
+                p.stop()
+        self.assertEqual(code1, dr.EXIT_OK)
+        self.assertEqual(res1["status"], "already")
+        self.assertEqual(sb1["clicked"], 0)
+        self.assertEqual(da.get_action("t-cl-alr", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_CONFIRMED)
+
+        # 2. Unclear state -> ZERO clicks, exit 4
+        sb2, p2 = self._patch_comment_like_browser(url, aweme_id, cid, initial_active=False, initial_unclear=True)
+        for p in p2:
+            p.start()
+        try:
+            res2, code2 = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid=cid, task_id="t-cl-unk", send=True),
+                db_path=self.db_path, send_env_file=self.env_file,
+            )
+        finally:
+            for p in p2:
+                p.stop()
+        self.assertEqual(code2, dr.EXIT_FAILED_DEFINITE)
+        self.assertEqual(res2["error"], "state_unclear_refuse_click")
+        self.assertEqual(sb2["clicked"], 0)
+
+        # 3. Dry-run -> ZERO clicks, ZERO ledger write, status="would_click"
+        sb3, p3 = self._patch_comment_like_browser(url, aweme_id, cid, initial_active=False)
+        for p in p3:
+            p.start()
+        try:
+            res3, code3 = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid=cid, task_id="t-cl-dry", screenshot="none"),
+                db_path=self.db_path, send_env_file=self.env_file,
+            )
+        finally:
+            for p in p3:
+                p.stop()
+        self.assertEqual(code3, dr.EXIT_OK)
+        self.assertTrue(res3["dry_run"] and res3["would_click"])
+        self.assertEqual(sb3["clicked"], 0)
+        self.assertIsNone(da.get_action("t-cl-dry", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path))
+
+        # 4. Real --send -> single click, dual verified, ledger scoped to aweme_id:cid, second run short-circuits
+        sb4, p4 = self._patch_comment_like_browser(
+            url, aweme_id, cid, initial_active=False, post_click_active=True,
+            submit_payload={"status_code": 0, "status_msg": ""},
+        )
+        for p in p4:
+            p.start()
+        try:
+            args_real = _make_args("comment_like", target_opt=url, cid=cid, task_id="t-cl-real", send=True)
+            res4, code4 = dr.run_react("comment_like", args_real, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in p4:
+                p.stop()
+        self.assertEqual(code4, dr.EXIT_OK)
+        self.assertTrue(res4["ok"] and res4["dual_verified"] and res4["clicked"])
+        self.assertEqual(sb4["clicked"], 1)
+        self.assertEqual(res4["ledger_target"], f"{aweme_id}:{cid}")
+        self.assertEqual(da.get_action("t-cl-real", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_CONFIRMED)
+        self.assertIsNone(da.get_action("t-cl-real", aweme_id, "like", db_path=self.db_path))
+
+        with mock.patch.object(dc, "get_work_tab", side_effect=AssertionError("Should short-circuit before browser")):
+            res4b, code4b = dr.run_react("comment_like", args_real, db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code4b, dr.EXIT_OK)
+        self.assertTrue(res4b["already_confirmed"])
+
+        # 5. Real --send rejected by backend (3002001) + toast capture -> translated error, FAILED_DEFINITE, exit 4
+        sb5, p5 = self._patch_comment_like_browser(
+            url, aweme_id, cid, initial_active=False, post_click_active=False,
+            submit_payload={"status_code": 3002001, "status_msg": ""},
+            toast_text="该评论已被删除",
+        )
+        for p in p5:
+            p.start()
+        try:
+            res5, code5 = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid=cid, task_id="t-cl-rej", send=True),
+                db_path=self.db_path, send_env_file=self.env_file,
+            )
+        finally:
+            for p in p5:
+                p.stop()
+        self.assertEqual(code5, dr.EXIT_FAILED_DEFINITE)
+        self.assertFalse(res5["ok"])
+        self.assertEqual(res5["error_code"], 3002001)
+        self.assertEqual(res5["error_category"], "target_missing")
+        self.assertIn("不存在", res5["human_message"])
+        self.assertEqual(res5["toast_text"], "该评论已被删除")
+        self.assertFalse(res5["retryable"])
+        self.assertEqual(da.get_action("t-cl-rej", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_FAILED_DEFINITE)
+
 
 if __name__ == "__main__":
     unittest.main()

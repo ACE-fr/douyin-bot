@@ -12,6 +12,7 @@ douyin_actions.py — 抖音写操作（点赞/评论等）本地幂等状态机
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
 import sys
@@ -72,7 +73,7 @@ def _connect(db_path: Union[Path, str] = DEFAULT_DB) -> sqlite3.Connection:
 
 def init_schema(db_path: Union[Path, str] = DEFAULT_DB) -> None:
     """Ensure douyin_actions table and indexes exist (idempotent)."""
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         con.executescript(SCHEMA_SQL)
 
 
@@ -86,7 +87,7 @@ def get_action(
     action_type: str,
     db_path: Union[Path, str] = DEFAULT_DB,
 ) -> Optional[Dict[str, Any]]:
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         row = con.execute(
             "SELECT * FROM douyin_actions WHERE task_id=? AND aweme_id=? AND action_type=?",
             (task_id, aweme_id, action_type),
@@ -102,7 +103,7 @@ def ensure_pending(
     db_path: Union[Path, str] = DEFAULT_DB,
 ) -> Dict[str, Any]:
     """Register a planned action in PENDING state if not already present."""
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
             con.execute(
@@ -120,7 +121,8 @@ def ensure_pending(
             con.execute("COMMIT")
             return dict(row)
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
 
 
@@ -145,7 +147,7 @@ def claim(
       - attempt_count (int)
       - cid (Optional[str])
     """
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
             row = con.execute(
@@ -239,7 +241,8 @@ def claim(
                 "cid": cid,
             }
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
 
 
@@ -257,7 +260,7 @@ def mark(
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid status {status!r}; expected one of {sorted(VALID_STATUSES)}")
 
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
             row = con.execute(
@@ -293,7 +296,8 @@ def mark(
             con.execute("COMMIT")
             return dict(updated)
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
 
 
@@ -308,7 +312,7 @@ def release_for_retry_after_audit(
     Transition SENDING or UNKNOWN_NEED_AUDIT -> FAILED_DEFINITE ONLY after a read-only
     remote audit confirmed the action was not applied on Douyin.
     """
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
             row = con.execute(
@@ -336,12 +340,13 @@ def release_for_retry_after_audit(
             con.execute("COMMIT")
             return dict(updated)
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
 
 
 def list_task(task_id: str, db_path: Union[Path, str] = DEFAULT_DB) -> List[Dict[str, Any]]:
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         rows = con.execute(
             "SELECT * FROM douyin_actions WHERE task_id=? ORDER BY id ASC",
             (task_id,),
@@ -350,14 +355,15 @@ def list_task(task_id: str, db_path: Union[Path, str] = DEFAULT_DB) -> List[Dict
 
 
 def delete_task(task_id: str, db_path: Union[Path, str] = DEFAULT_DB) -> int:
-    with _connect(db_path) as con:
+    with contextlib.closing(_connect(db_path)) as con:
         con.execute("BEGIN IMMEDIATE")
         try:
             cur = con.execute("DELETE FROM douyin_actions WHERE task_id=?", (task_id,))
             con.execute("COMMIT")
             return cur.rowcount
         except Exception:
-            con.execute("ROLLBACK")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
             raise
 
 
@@ -457,7 +463,7 @@ def run_self_test(db_path: Union[Path, str] = DEFAULT_DB) -> Dict[str, Any]:
             invalid_rejected = True
         assert invalid_rejected
         unique_enforced = False
-        with _connect(db_path) as con:
+        with contextlib.closing(_connect(db_path)) as con:
             try:
                 con.execute(
                     "INSERT INTO douyin_actions(task_id, aweme_id, action_type, status) VALUES(?,?,?,?)",

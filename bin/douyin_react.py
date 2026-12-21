@@ -81,11 +81,14 @@ BUTTON_MIN_SIZE = 16.0
 
 DIGG_SUBMIT_URL_RE = re.compile(r"/aweme/v1/web/commit/item/digg/?(?:\?|$)")
 COLLECT_SUBMIT_URL_RE = re.compile(r"/aweme/v1/web/aweme/collect/?(?:\?|$)")
+COMMENT_DIGG_SUBMIT_URL_RE = re.compile(r"/aweme/v1/web/comment/digg/?(?:\?|$)")
+COMMENT_LIST_URL_RE = dc.COMMENT_LIST_URL_RE
+COMMENT_REPLY_LIST_URL_RE = dc.COMMENT_REPLY_LIST_URL_RE
 AWEME_DETAIL_URL_RE = dc.AWEME_DETAIL_URL_RE
 
 RATE_LIMIT_MSG_RE = re.compile(r"太快|频繁|封禁|受限|稍后再试")
-AUTH_ERROR_CODES = frozenset({8})
-RATE_LIMIT_ERROR_CODES = frozenset({3009007, 3009008})
+AUTH_ERROR_CODES = frozenset({8}) | frozenset(cdpmod.AUTH_ERROR_CODES)
+RATE_LIMIT_ERROR_CODES = frozenset({3009007, 3009008}) | frozenset(cdpmod.RATE_LIMIT_ERROR_CODES)
 
 RGB_RE = re.compile(
     r"rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)"
@@ -160,7 +163,46 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "default_dryrun_shot": "/tmp/douyin-favorite-dryrun.jpg",
         "active_color_fn": is_favorite_active_rgb,
     },
+    "comment_like": {
+        "action_type": "comment_like",
+        "label_zh": "评论点赞",
+        "e2e_attr": None,
+        "e2e_selector": None,
+        "state_active": "active",
+        "state_inactive": "inactive",
+        "detail_xhr_field": "user_digged",
+        "detail_count_field": "digg_count",
+        "zero_label": "赞",
+        "detail_bar_offset_from_share": 0,
+        "detail_svg_viewbox": "",
+        "submit_url_re": COMMENT_DIGG_SUBMIT_URL_RE,
+        "submit_path_hint": "/aweme/v1/web/comment/digg/",
+        "default_dryrun_shot": "/tmp/douyin-comment-like-dryrun.jpg",
+        "active_color_fn": is_like_active_rgb,
+    },
 }
+
+
+def resolve_react_ledger_key(
+    action_type: str,
+    aweme_id: str,
+    cid: str = "",
+    match_query: str = "",
+) -> str:
+    """
+    Compute douyin_actions target key:
+      - like / favorite: aweme_id
+      - comment_like: f"{aweme_id}:{cid}" (or f"{aweme_id}:m:<match>" if cid absent)
+    """
+    if action_type != "comment_like":
+        return aweme_id
+    c = (cid or "").strip()
+    if c:
+        return f"{aweme_id}:{c}"
+    mq = dc.normalize_comment_text(match_query or "")
+    if mq:
+        return f"{aweme_id}:m:{mq[:48]}"
+    return aweme_id
 
 
 def get_action_spec(action_type: str) -> Dict[str, Any]:
@@ -210,6 +252,172 @@ def _maybe_reexec_with_lock(
 # ---------------------------------------------------------------------------
 # Pure Functions (State Evaluation, Color, Count, Target Selection, Outcome)
 # ---------------------------------------------------------------------------
+
+def is_comment_like_inactive_rgb(r: int, g: int, b: int, a: float) -> bool:
+    """Neutral white/gray/dark icon color used by unliked comment heart icons."""
+    spread = max(r, g, b) - min(r, g, b)
+    return spread <= 35 and a >= 0.15
+
+
+def classify_comment_like_color(
+    fills: List[str],
+    strokes: Optional[List[str]] = None,
+    is_lottie: bool = False,
+) -> str:
+    """Classify comment-like heart icon color into active/inactive/skipped_lottie/no_color/unknown."""
+    if is_lottie:
+        return "skipped_lottie"
+    colors = list(fills or []) + list(strokes or [])
+    parsed = [p for c in colors if (p := parse_rgb(c)) is not None and p[3] > 0.05]
+    if not parsed:
+        return "no_color"
+    has_active = any(is_like_active_rgb(*rgb) for rgb in parsed)
+    has_inactive = any(is_comment_like_inactive_rgb(*rgb) for rgb in parsed)
+    if has_active:
+        return "active"
+    if has_inactive:
+        return "inactive"
+    return "unknown"
+
+
+def evaluate_comment_like_state(
+    dom_btn: Optional[Dict[str, Any]],
+    xhr_comment: Optional[Dict[str, Any]] = None,
+    check_xhr: bool = True,
+) -> Dict[str, Any]:
+    """
+    Conservative multi-signal state evaluation for a comment's like button:
+      - DOM class / attribute signal (active_signal / inactive_signal)
+      - SVG computed fill/stroke color (red active vs neutral inactive)
+      - Passive comment/list or comment/list/reply XHR `user_digged` (0 / 1)
+    Never guesses on missing signals or conflicts -> returns state='unclear'.
+    """
+    spec = get_action_spec("comment_like")
+    if not dom_btn:
+        return {
+            "state": "unclear",
+            "reliable": False,
+            "reason": "comment_like_button_missing",
+            "dom_state": "missing",
+            "attr_state": "missing",
+            "color_state": "no_color",
+            "xhr_state": None,
+            "count": parse_count_text("", spec["zero_label"]),
+        }
+
+    act_sig = dom_btn.get("active_signal")
+    inact_sig = dom_btn.get("inactive_signal")
+    if act_sig is True and inact_sig is True:
+        attr_state = "conflict"
+    elif act_sig is True:
+        attr_state = "active"
+    elif inact_sig is True:
+        attr_state = "inactive"
+    else:
+        attr_state = "unknown"
+
+    fills = list(dom_btn.get("svg_fills") or [])
+    strokes = list(dom_btn.get("svg_strokes") or [])
+    is_lottie = bool(dom_btn.get("is_lottie"))
+    color_state = classify_comment_like_color(fills, strokes, is_lottie=is_lottie)
+
+    xhr_state: Optional[str] = None
+    xhr_raw_val = None
+    xhr_count: Optional[int] = None
+    if check_xhr and isinstance(xhr_comment, dict):
+        if "user_digged" in xhr_comment and xhr_comment["user_digged"] is not None:
+            xhr_raw_val = xhr_comment["user_digged"]
+            try:
+                iv = int(xhr_raw_val)
+                if iv == 1:
+                    xhr_state = "active"
+                elif iv == 0:
+                    xhr_state = "inactive"
+            except Exception:
+                pass
+        if isinstance(xhr_comment.get("digg_count"), int):
+            xhr_count = xhr_comment["digg_count"]
+
+    count_parsed = parse_count_text(str(dom_btn.get("text") or ""), spec["zero_label"])
+    if not count_parsed["exact"] and xhr_count is not None:
+        count_parsed["xhr_count"] = xhr_count
+
+    if attr_state == "conflict":
+        return {
+            "state": "unclear",
+            "reliable": False,
+            "reason": "contradictory_comment_like_attrs",
+            "dom_state": "unknown",
+            "attr_state": attr_state,
+            "color_state": color_state,
+            "svg_fills": fills[:4],
+            "xhr_state": xhr_state,
+            "xhr_raw": xhr_raw_val,
+            "count": count_parsed,
+        }
+
+    if attr_state in ("active", "inactive") and color_state in ("active", "inactive") and attr_state != color_state:
+        return {
+            "state": "unclear",
+            "reliable": False,
+            "reason": f"dom_color_conflict:attr={attr_state},color={color_state}",
+            "dom_state": "unknown",
+            "attr_state": attr_state,
+            "color_state": color_state,
+            "svg_fills": fills[:4],
+            "xhr_state": xhr_state,
+            "xhr_raw": xhr_raw_val,
+            "count": count_parsed,
+        }
+
+    if attr_state in ("active", "inactive"):
+        dom_state = attr_state
+    elif color_state in ("active", "inactive"):
+        dom_state = color_state
+    else:
+        dom_state = "unknown"
+
+    if dom_state == "unknown":
+        return {
+            "state": "unclear",
+            "reliable": False,
+            "reason": "comment_like_dom_state_unknown",
+            "dom_state": dom_state,
+            "attr_state": attr_state,
+            "color_state": color_state,
+            "svg_fills": fills[:4],
+            "xhr_state": xhr_state,
+            "xhr_raw": xhr_raw_val,
+            "count": count_parsed,
+        }
+
+    if check_xhr and xhr_state in ("active", "inactive") and xhr_state != dom_state:
+        return {
+            "state": "unclear",
+            "reliable": False,
+            "reason": f"xhr_dom_conflict:dom={dom_state},xhr={xhr_state}",
+            "dom_state": dom_state,
+            "attr_state": attr_state,
+            "color_state": color_state,
+            "svg_fills": fills[:4],
+            "xhr_state": xhr_state,
+            "xhr_raw": xhr_raw_val,
+            "count": count_parsed,
+        }
+
+    return {
+        "state": dom_state,
+        "reliable": True,
+        "reason": "signals_consistent",
+        "dom_state": dom_state,
+        "attr_state": attr_state,
+        "color_state": color_state,
+        "svg_fills": fills[:4],
+        "xhr_state": xhr_state,
+        "xhr_raw": xhr_raw_val,
+        "count": count_parsed,
+    }
+
 
 def classify_svg_color(
     action_type: str,
@@ -718,10 +926,11 @@ def classify_react_outcome(
     post_captcha: bool = False,
     post_login_expired: bool = False,
     post_drifted: bool = False,
+    toast_text: str = "",
 ) -> Dict[str, Any]:
     """
     Combine submit XHR receipt + DOM state flip + count comparison + post-click safety/drift
-    into deterministic ledger status & exit code.
+    + visible toast translation into deterministic ledger status, exit code & human_message.
     """
     get_action_spec(action_type)
     http_status = (submit_res or {}).get("http_status")
@@ -744,7 +953,23 @@ def classify_react_outcome(
 
     # 1. Explicit backend rejection overrides optimistic UI updates
     if xhr_explicit_reject:
-        pause = bool(post_captcha or post_login_expired or is_auth_err or is_captcha_err)
+        translated = cdpmod.translate_douyin_error(
+            eff_code,
+            status_msg=status_msg or (f"HTTP {http_status}" if isinstance(http_status, int) else ""),
+            toast_text=toast_text,
+            action=action_type,
+        )
+        pause = bool(
+            post_captcha
+            or post_login_expired
+            or is_auth_err
+            or is_captcha_err
+            or translated.get("pause_for_human")
+        )
+        rate_limited = bool(
+            is_rate_limit
+            or translated.get("error_category") == "rate_limited"
+        )
         if eff_code is not None and eff_code != 0:
             reason = f"{action_type}_rejected:code={eff_code}:{status_msg[:80]}"
         else:
@@ -757,9 +982,14 @@ def classify_react_outcome(
             "dom_flipped": dom_flipped,
             "dual_verified": False,
             "count_increased": count_increased,
-            "rate_limited": is_rate_limit,
+            "rate_limited": rate_limited,
             "pause_for_human": pause,
             "reason": reason,
+            "error_code": translated.get("error_code"),
+            "error_category": translated.get("error_category"),
+            "human_message": translated.get("human_message", ""),
+            "retryable": bool(translated.get("retryable", False)),
+            "toast_text": translated.get("toast_text", toast_text or ""),
         }
 
     # 2. XHR confirmed (status_code == 0, valid receipt)
@@ -775,14 +1005,26 @@ def classify_react_outcome(
             "dom_flipped": dom_flipped,
             "dual_verified": dual,
             "count_increased": count_increased,
+            "rate_limited": False,
             "pause_for_human": pause,
             "reason": f"{reason}_but_post_captcha" if pause else reason,
+            "error_code": None,
+            "error_category": ("captcha_required" if post_captcha else "auth_required") if pause else None,
+            "human_message": ("操作后触发安全验证，请人工处理" if post_captcha else "操作后登录态失效，请重新登录") if pause else "",
+            "retryable": False,
+            "toast_text": toast_text or "",
         }
 
     # 3. Post-click captcha / login expiry without XHR confirmation
     if post_captcha or post_login_expired:
         reason = "captcha_after_click" if post_captcha else "login_expired_after_click"
         ledger = da.STATUS_UNKNOWN_NEED_AUDIT if dom_flipped else da.STATUS_FAILED_DEFINITE
+        cat = "captcha_required" if post_captcha else "auth_required"
+        hmsg = "触发安全验证，请人工处理" if post_captcha else "登录态失效或需要重新登录"
+        if toast_text:
+            tr = cdpmod.translate_douyin_error(None, "", toast_text=toast_text, action=action_type)
+            if tr.get("human_message"):
+                hmsg = tr["human_message"]
         return {
             "ok": False,
             "ledger_status": ledger,
@@ -791,8 +1033,14 @@ def classify_react_outcome(
             "dom_flipped": dom_flipped,
             "dual_verified": False,
             "count_increased": count_increased,
+            "rate_limited": False,
             "pause_for_human": True,
             "reason": reason,
+            "error_code": None,
+            "error_category": cat,
+            "human_message": hmsg,
+            "retryable": False,
+            "toast_text": toast_text or "",
         }
 
     # 4. DOM reliably flipped without XHR capture (ONLY if no HTTP error and no network failure!)
@@ -809,6 +1057,11 @@ def classify_react_outcome(
             "pause_for_human": False,
             "warning": "xhr_not_captured_verify_recommended",
             "reason": "dom_flipped_without_xhr",
+            "error_code": None,
+            "error_category": None,
+            "human_message": "",
+            "retryable": False,
+            "toast_text": toast_text or "",
         }
 
     # 5. Ambiguous outcome -> UNKNOWN_NEED_AUDIT (NEVER auto-retry!)
@@ -826,6 +1079,7 @@ def classify_react_outcome(
     if not dom_flipped:
         parts.append(f"dom_state_{state_after.get('state', 'unknown')}")
 
+    tr = cdpmod.translate_douyin_error(None, "", toast_text=toast_text, action=action_type) if toast_text else None
     return {
         "ok": False,
         "ledger_status": da.STATUS_UNKNOWN_NEED_AUDIT,
@@ -834,8 +1088,18 @@ def classify_react_outcome(
         "dom_flipped": dom_flipped,
         "dual_verified": False,
         "count_increased": count_increased,
+        "rate_limited": bool(tr and tr.get("error_category") == "rate_limited"),
         "pause_for_human": False,
         "reason": "+".join(parts),
+        "error_code": tr.get("error_code") if tr else None,
+        "error_category": (tr.get("error_category") if tr else None) or "unknown",
+        "human_message": (
+            tr.get("human_message")
+            if (tr and tr.get("human_message"))
+            else "操作结果未知（未捕获明确回执且状态未确认翻转），请先只读审计"
+        ),
+        "retryable": False,
+        "toast_text": (tr.get("toast_text") if tr else "") or (toast_text or ""),
     }
 
 
@@ -852,6 +1116,8 @@ class ReactNetworkCapture:
         self.finished: set = set()
         self.fetched: set = set()
         self.details: List[Dict[str, Any]] = []
+        self.comment_lists: List[Dict[str, Any]] = []
+        self.reply_lists: List[Dict[str, Any]] = []
         self.submit_requests: List[Dict[str, Any]] = []
         self.submit_responses: List[Dict[str, Any]] = []
         self.submit_failures: List[Dict[str, Any]] = []
@@ -892,6 +1158,10 @@ class ReactNetworkCapture:
                     self.pending[rid] = {"kind": "submit", "url": url, "status": status}
                 elif status == 200 and AWEME_DETAIL_URL_RE.search(url):
                     self.pending[rid] = {"kind": "detail", "url": url, "status": status}
+                elif status == 200 and COMMENT_REPLY_LIST_URL_RE.search(url):
+                    self.pending[rid] = {"kind": "reply_list", "url": url, "status": status}
+                elif status == 200 and COMMENT_LIST_URL_RE.search(url):
+                    self.pending[rid] = {"kind": "comment_list", "url": url, "status": status}
             elif m == "Network.loadingFinished":
                 rid = params.get("requestId")
                 if rid and rid in self.pending:
@@ -934,6 +1204,10 @@ class ReactNetworkCapture:
                     self.submit_responses.append(parsed)
                 elif kind == "detail" and isinstance(payload, dict):
                     self.details.append(payload)
+                elif kind == "comment_list" and isinstance(payload, dict):
+                    self.comment_lists.append(payload)
+                elif kind == "reply_list" and isinstance(payload, dict):
+                    self.reply_lists.append(payload)
             except Exception:
                 if kind == "submit" and rid in self.finished:
                     self.fetched.add(rid)
@@ -959,6 +1233,41 @@ class ReactNetworkCapture:
                 "digg_count": st.get("digg_count"),
                 "collect_count": st.get("collect_count"),
             }
+        return None
+
+    def get_comments_for_aweme(self, aweme_id: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for pl in self.comment_lists + self.reply_lists:
+            if pl.get("status_code") != 0:
+                continue
+            for c in pl.get("comments") or []:
+                if aweme_id and str(c.get("aweme_id") or "") not in ("", str(aweme_id)):
+                    continue
+                cid = str(c.get("cid") or "").strip()
+                if cid and cid in seen:
+                    continue
+                if cid:
+                    seen.add(cid)
+                user = c.get("user") or {}
+                out.append({
+                    "cid": cid,
+                    "author": (user.get("nickname") or "").strip(),
+                    "text": (c.get("text") or "").strip()[:300],
+                    "user_digged": c.get("user_digged"),
+                    "digg_count": c.get("digg_count"),
+                    "reply_id": str(c.get("reply_id") or "").strip(),
+                    "source": "xhr",
+                })
+        return out
+
+    def get_comment_by_cid(self, cid: str, aweme_id: str = "") -> Optional[Dict[str, Any]]:
+        target = str(cid or "").strip()
+        if not target:
+            return None
+        for c in reversed(self.get_comments_for_aweme(aweme_id)):
+            if c.get("cid") == target:
+                return c
         return None
 
 
@@ -1240,7 +1549,1097 @@ def locate_and_prepare_button(
 
 
 # ---------------------------------------------------------------------------
-# Main React Workflow (like / favorite)
+# Comment-Like DOM Helpers (Live DOM Verified)
+# ---------------------------------------------------------------------------
+
+def tag_comment_like_button(cdp: dc.CDPClient, item_nonce: str) -> Optional[str]:
+    """
+    Find & tag the comment item's own like <p> (first <p> inside the tagged comment-item
+    containing <svg viewBox="0 0 20 20">, preferring the heart path 'M7.646' so we NEVER
+    target the sibling dislike/bury <p>).
+    """
+    find_js = f"""(() => {{
+        const item = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
+        if (!item) return null;
+        const ps = [...item.querySelectorAll('p')].filter(p => {{
+            if (p.closest('[data-e2e="comment-item"]') !== item) return false;
+            if (p.closest('.comment-input-container, .comment-input-inner-container')) return false;
+            const svg = p.querySelector('svg[viewBox="0 0 20 20"]');
+            if (!svg) return false;
+            const r = p.getBoundingClientRect();
+            return r.width > 8 && r.height > 8;
+        }});
+        if (!ps.length) return null;
+        // Prefer heart path starting with M7.646; fallback to first <p> (second sibling is bury/dislike)
+        const heart = ps.find(p => {{
+            const path = p.querySelector('svg[viewBox="0 0 20 20"] path');
+            const d = path ? String(path.getAttribute('d') || '') : '';
+            return d.startsWith('M7.646');
+        }});
+        return heart || ps[0];
+    }})()"""
+    return cdpmod.tag_element_by_js(cdp, find_js)
+
+
+def inspect_tagged_comment_like_button(cdp: dc.CDPClient, btn_nonce: str) -> Optional[Dict[str, Any]]:
+    """
+    Read live DOM + React fiber (props.isDigged, props.otherDiggCount, props.commentInfo.cid)
+    + SVG computed fill/stroke color from the tagged comment-like <p>.
+    """
+    raw = cdp.eval_js(f"""(() => {{
+        const btn = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        const svg = btn.querySelector('svg[viewBox="0 0 20 20"]') || btn.querySelector('svg');
+        const sr = svg ? svg.getBoundingClientRect() : null;
+        const paths = svg ? [...svg.querySelectorAll('path')] : [];
+        const fills = [];
+        const strokes = [];
+        for (const p of paths.slice(0, 6)) {{
+            const cs = getComputedStyle(p);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+            if (cs.fill && cs.fill !== 'none') fills.push(cs.fill);
+            if (cs.stroke && cs.stroke !== 'none') strokes.push(cs.stroke);
+        }}
+        let fiberIsDigged = null;
+        let fiberDiggCount = null;
+        let fiberCid = '';
+        try {{
+            const fk = Object.keys(btn).find(k => k.startsWith('__reactFiber'));
+            let f = fk ? btn[fk] : null;
+            for (let d = 0; d < 14 && f; d++, f = f.return) {{
+                const pr = f.memoizedProps || {{}};
+                if (typeof pr.isDigged === 'boolean') {{
+                    fiberIsDigged = pr.isDigged;
+                    if (typeof pr.otherDiggCount === 'number') fiberDiggCount = pr.otherDiggCount;
+                    if (pr.commentInfo && pr.commentInfo.cid) fiberCid = String(pr.commentInfo.cid);
+                    break;
+                }}
+                if (pr.commentInfo && typeof pr.commentInfo === 'object') {{
+                    if (pr.commentInfo.cid && !fiberCid) fiberCid = String(pr.commentInfo.cid);
+                    if (typeof pr.commentInfo.user_digged === 'number' && fiberIsDigged === null) {{
+                        fiberIsDigged = (pr.commentInfo.user_digged === 1);
+                    }}
+                }}
+            }}
+        }} catch (_) {{}}
+        const cls = String(btn.className || '');
+        const ariaPressed = btn.getAttribute('aria-pressed');
+        const e2eState = btn.getAttribute('data-e2e-state') || '';
+        let activeSignal = null;
+        let inactiveSignal = null;
+        if (fiberIsDigged === true) activeSignal = true;
+        else if (fiberIsDigged === false) inactiveSignal = true;
+        else if (ariaPressed === 'true' || /is-digged|digged|liked|active/i.test(e2eState)) activeSignal = true;
+        else if (ariaPressed === 'false' || /no-digged/i.test(e2eState)) inactiveSignal = true;
+        return {{
+            text: String(btn.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40),
+            class_name: cls.slice(0, 80),
+            e2e_state: e2eState || null,
+            aria_pressed: ariaPressed,
+            fiber_is_digged: fiberIsDigged,
+            fiber_digg_count: fiberDiggCount,
+            fiber_cid: fiberCid,
+            active_signal: activeSignal,
+            inactive_signal: inactiveSignal,
+            svg_fills: fills,
+            svg_strokes: strokes,
+            svg_path_count: paths.length,
+            is_lottie: paths.length > 3,
+            rect: {{x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right}},
+            svg_rect: sr ? {{x: sr.x, y: sr.y, width: sr.width, height: sr.height, top: sr.top, bottom: sr.bottom, left: sr.left, right: sr.right}} : null,
+            viewport: {{width: window.innerWidth || 1280, height: window.innerHeight || 720}},
+        }};
+    }})()""")
+    return raw if isinstance(raw, dict) else None
+
+
+def read_comment_like_state(
+    cdp: dc.CDPClient,
+    net: ReactNetworkCapture,
+    btn_nonce: str,
+    target_cid: str = "",
+    aweme_id: str = "",
+    check_xhr: bool = True,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    net.collect(cdp)
+    dom_btn = inspect_tagged_comment_like_button(cdp, btn_nonce)
+    cid = target_cid or ((dom_btn or {}).get("fiber_cid") or "")
+    xhr_comment = net.get_comment_by_cid(cid, aweme_id=aweme_id) if (check_xhr and cid) else None
+    state_eval = evaluate_comment_like_state(dom_btn, xhr_comment=xhr_comment, check_xhr=check_xhr)
+    return state_eval, dom_btn
+
+
+def prepare_comment_like_button(
+    cdp: dc.CDPClient,
+    btn_nonce: str,
+    dom_btn: Optional[Dict[str, Any]] = None,
+    allow_scroll: bool = True,
+) -> Dict[str, Any]:
+    """Scroll tagged comment-like <p> into view if needed, run strict occlusion check + header compensation."""
+    info = dom_btn or inspect_tagged_comment_like_button(cdp, btn_nonce)
+    if not info or not info.get("rect"):
+        return {"found": False, "reason": "comment_like_button_missing"}
+
+    vp = info.get("viewport") or {"width": 1280.0, "height": 720.0}
+    rect_before = info["rect"]
+    scrolled = False
+    if allow_scroll and dc.needs_scroll_into_view(rect_before, vp):
+        cdp.eval_js(f"""(() => {{
+            const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+            if (!el) return false;
+            el.scrollIntoView({{block: 'center', inline: 'nearest'}});
+            return true;
+        }})()""")
+        scrolled = True
+        time.sleep(0.30)
+
+    def _measure_and_occ() -> Dict[str, Any]:
+        cur = inspect_tagged_comment_like_button(cdp, btn_nonce)
+        if not cur or not cur.get("rect"):
+            return {"missing": True}
+        sr = cur.get("svg_rect")
+        use_r = sr if (sr and float(sr.get("width") or 0) >= 12.0 and float(sr.get("height") or 0) >= 12.0) else cur["rect"]
+        pt = _rect_center(use_r)
+        occ = cdpmod.check_strict_occlusion_at_point(cdp, pt["x"], pt["y"], nonce=btn_nonce)
+        return {"rect": cur["rect"], "svg_rect": sr, "click_point": pt, "occlusion": occ}
+
+    m = _measure_and_occ()
+    if m.get("missing"):
+        return {"found": False, "reason": "comment_like_button_disappeared_after_scroll"}
+
+    if allow_scroll and not (m.get("occlusion") or {}).get("ok") and (m.get("occlusion") or {}).get("in_header"):
+        comp = cdpmod.compensate_header_occlusion(cdp, nonce=btn_nonce)
+        if not comp.get("adjusted"):
+            cdp.eval_js(f"""(() => {{
+                const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+                if (el) el.scrollIntoView({{block: 'end', inline: 'nearest'}});
+                return Boolean(el);
+            }})()""")
+            time.sleep(0.30)
+        scrolled = True
+        m = _measure_and_occ()
+
+    r_after = m["rect"]
+    return {
+        "found": True,
+        "source": "comment-item-like-p",
+        "scrolled": scrolled,
+        "rect_before": [round(rect_before["x"], 1), round(rect_before["y"], 1), round(rect_before["width"], 1), round(rect_before["height"], 1)],
+        "rect_after": [round(r_after["x"], 1), round(r_after["y"], 1), round(r_after["width"], 1), round(r_after["height"], 1)],
+        "click_point": m["click_point"],
+        "occlusion": m["occlusion"],
+    }
+
+
+def run_comment_like(
+    args: argparse.Namespace,
+    db_path: Path = STATE_DB,
+    send_env_file: Path = SEND_ENV_FILE,
+) -> Tuple[Dict[str, Any], int]:
+    t0 = time.time()
+    action_type = "comment_like"
+    spec = get_action_spec(action_type)
+
+    # 1. Static argument & safety validation (before lock / browser)
+    try:
+        raw_target = _resolve_target_arg(args)
+        target_url, expected_id, _type_hint = dc.parse_target(raw_target, args.type)
+    except ValueError as e:
+        return {"ok": False, "action": action_type, "error": str(e), "clicked": False, "sent": False}, EXIT_INVALID_ARG
+
+    cid_opt = (getattr(args, "cid", None) or "").strip()
+    match_opt = (getattr(args, "match", None) or "").strip()
+    if not cid_opt and not match_opt:
+        return {
+            "ok": False,
+            "action": action_type,
+            "error": "missing_--cid_or_--match",
+            "clicked": False,
+            "sent": False,
+        }, EXIT_INVALID_ARG
+    if cid_opt and not re.fullmatch(r"\d{10,25}", cid_opt):
+        return {
+            "ok": False,
+            "action": action_type,
+            "error": f"invalid_cid:{cid_opt}",
+            "clicked": False,
+            "sent": False,
+        }, EXIT_INVALID_ARG
+
+    if args.max_attempts < 1 or args.max_attempts > 5:
+        return {
+            "ok": False,
+            "action": action_type,
+            "error": f"invalid_max_attempts:{args.max_attempts}",
+            "clicked": False,
+            "sent": False,
+        }, EXIT_INVALID_ARG
+
+    want_send = bool(getattr(args, "send", False))
+    task_id = (getattr(args, "task_id", None) or "").strip()
+    if want_send and not task_id:
+        return {
+            "ok": False,
+            "action": action_type,
+            "error": "missing_--task-id_required_for_--send",
+            "clicked": False,
+            "sent": False,
+        }, EXIT_INVALID_ARG
+
+    blocked_by: List[str] = []
+    if not want_send:
+        blocked_by.append("--dry-run" if getattr(args, "dry_run", False) else "dry_run_default_missing_--send")
+
+    env = dc.load_send_env(send_env_file)
+    allow_send_env = env.get("SEESTARS_ALLOW_SEND", "0") == "1"
+    if want_send and not allow_send_env:
+        return {
+            "ok": False,
+            "action": action_type,
+            "dry_run": True,
+            "clicked": False,
+            "sent": False,
+            "error": "blocked_by_send_env",
+            "blocked_by": ["send.env_SEESTARS_ALLOW_SEND!=1"],
+            "aweme_id": expected_id,
+            "cid": cid_opt or None,
+            "task_id": task_id,
+        }, EXIT_BLOCKED_GATE
+
+    real_send = bool(want_send and allow_send_env)
+    fsm_state = dc.db_get_state("fsm_state", "IDLE", db_path=db_path)
+    if real_send and fsm_state == "PAUSED_FOR_HUMAN":
+        return {
+            "ok": False,
+            "action": action_type,
+            "dry_run": False,
+            "clicked": False,
+            "sent": False,
+            "error": "fsm_paused_for_human",
+            "fsm_state": fsm_state,
+            "aweme_id": expected_id,
+            "cid": cid_opt or None,
+            "task_id": task_id,
+        }, EXIT_CAPTCHA_OR_AUTH
+
+    # 2. Early ledger pre-check when task_id, expected_id & --cid are already known
+    ledger_precheck: Optional[Dict[str, Any]] = None
+    ledger_target = ""
+    if task_id and expected_id and cid_opt:
+        ledger_target = resolve_react_ledger_key(action_type, expected_id, cid=cid_opt)
+        if real_send:
+            da.init_schema(db_path)
+        existing_row = da.get_action(task_id, ledger_target, action_type, db_path=db_path) if db_path.exists() else None
+        ledger_precheck = dc.evaluate_ledger_precheck(
+            existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
+        )
+        if real_send:
+            if ledger_precheck["action"] == "skip_confirmed":
+                return {
+                    "ok": True,
+                    "action": action_type,
+                    "dry_run": False,
+                    "status": "already",
+                    "already": True,
+                    "already_confirmed": True,
+                    "clicked": False,
+                    "sent": False,
+                    "aweme_id": expected_id,
+                    "cid": cid_opt,
+                    "ledger_target": ledger_target,
+                    "task_id": task_id,
+                    "ledger_status": da.STATUS_CONFIRMED,
+                    "ledger_precheck": ledger_precheck,
+                    "ms": round((time.time() - t0) * 1000, 1),
+                }, EXIT_OK
+            if ledger_precheck["action"] == "block":
+                return {
+                    "ok": False,
+                    "action": action_type,
+                    "dry_run": False,
+                    "clicked": False,
+                    "sent": False,
+                    "error": "blocked_by_ledger_state",
+                    "aweme_id": expected_id,
+                    "cid": cid_opt,
+                    "ledger_target": ledger_target,
+                    "task_id": task_id,
+                    "ledger_precheck": ledger_precheck,
+                    "hint": "UNKNOWN_NEED_AUDIT/SENDING never auto-retries; pass --audit-retry only to perform read-only audit first.",
+                    "ms": round((time.time() - t0) * 1000, 1),
+                }, EXIT_BLOCKED_GATE
+
+    # 3. Connect to work Tab and execute browser workflow
+    work_tab = dc.get_work_tab()
+    if dc.is_chat_url(work_tab.get("url", "")):
+        raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+
+    cdp = dc.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+    net = ReactNetworkCapture(action_type)
+    park_info: Dict[str, Any] = {"parked": False, "skipped": bool(args.no_park)}
+    claimed_row = False
+    click_dispatched = False
+    aweme_id = expected_id or ""
+    target_cid = cid_opt
+    item_nonce: Optional[str] = None
+    btn_nonce: Optional[str] = None
+    result_payload: Dict[str, Any] = {"ok": False, "action": action_type, "error": "uninitialized"}
+    result_code: int = EXIT_RUNTIME_ERR
+
+    def _set_result(payload: Dict[str, Any], code: int) -> None:
+        nonlocal result_payload, result_code
+        payload["action"] = action_type
+        payload["ms"] = round((time.time() - t0) * 1000, 1)
+        payload["tab_role"] = "work"
+        payload["target_id"] = cdp.target_id
+        payload["fsm_state_initial"] = fsm_state
+        result_payload = payload
+        result_code = code
+
+    try:
+        cdp.call("Network.enable")
+        cdp.bring_to_front()
+        try:
+            cdp.eval_js(
+                "document.querySelectorAll('video,audio').forEach(m => { try { m.pause(); m.muted = true; } catch(e){} }); true;",
+                timeout=4.0,
+            )
+        except Exception:
+            pass
+        reuse_loaded = False
+        if getattr(args, "reuse_if_loaded", False) and expected_id:
+            try:
+                cur_tab_url = str(cdp.eval_js("location.href", timeout=4.0) or "")
+                if dc.extract_aweme_id(cur_tab_url) == expected_id:
+                    reuse_loaded = True
+            except Exception:
+                reuse_loaded = False
+        cdp.events.clear()
+        if not reuse_loaded:
+            cdp.call("Page.navigate", {"url": target_url}, timeout=20.0)
+
+        # Wait for page hydration
+        hydrate_dl = time.time() + 15.0
+        while time.time() < hydrate_dl:
+            cdp.pump_events(0.25)
+            net.drain(cdp)
+            try:
+                ready = cdp.eval_js("""(() => {
+                    const p = location.pathname || '';
+                    if (p.startsWith('/note/') || p.startsWith('/slides/') || document.querySelector('[data-e2e="note-detail"]')) {
+                        return Boolean(document.querySelector('[data-e2e="note-detail"]'));
+                    }
+                    const vi = document.querySelector('[data-e2e="detail-video-info"]');
+                    const hasList = Boolean(document.querySelector('[data-e2e="comment-list"]'));
+                    return Boolean((vi && vi.getBoundingClientRect().height > 0) || hasList);
+                })()""")
+            except RuntimeError as exc:
+                if dc._is_transient_nav_error(exc):
+                    time.sleep(0.30)
+                    continue
+                raise
+            if ready:
+                break
+            if time.time() - t0 > 3.0:
+                try:
+                    early = dc.check_safety(cdp)
+                    if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
+                        break
+                except RuntimeError as exc:
+                    if dc._is_transient_nav_error(exc):
+                        time.sleep(0.30)
+                        continue
+                    raise
+
+        time.sleep(0.5)
+        net.collect(cdp)
+
+        # 4. Safety check
+        safety: Dict[str, Any] = {}
+        for _attempt in range(4):
+            try:
+                safety = dc.check_safety(cdp)
+                break
+            except RuntimeError as exc:
+                if dc._is_transient_nav_error(exc) and _attempt < 3:
+                    time.sleep(0.5)
+                    cdp.pump_events(0.25)
+                    net.collect(cdp)
+                    continue
+                raise
+
+        if safety["captcha_detected"] or safety["login_expired"]:
+            reason = "captcha_detected" if safety["captcha_detected"] else "login_expired"
+            dc.log_safety_pause(f"{action_type}_{reason}", f"target={raw_target} url={safety['url']}", db_path=db_path)
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "clicked": False,
+                "sent": False,
+                "error": reason,
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "task_id": task_id,
+                "safety": safety,
+            }, EXIT_CAPTCHA_OR_AUTH)
+            return result_payload, result_code
+
+        if safety["unavailable"]:
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "clicked": False,
+                "sent": False,
+                "error": "work_unavailable",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "task_id": task_id,
+                "url": safety["url"],
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        # 5. URL drift check
+        cur_url = safety["url"] or str(cdp.eval_js("location.href") or "")
+        if dc.is_chat_url(cur_url):
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "clicked": False,
+                "sent": False,
+                "error": "unexpected_redirect_to_chat",
+                "url": cur_url,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        actual_id = dc.extract_aweme_id(cur_url)
+        if expected_id:
+            if actual_id != expected_id:
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "clicked": False,
+                    "sent": False,
+                    "error": "url_aweme_id_drifted",
+                    "drifted": True,
+                    "expected_aweme_id": expected_id,
+                    "actual_aweme_id": actual_id,
+                    "url": cur_url,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+            aweme_id = expected_id
+        else:
+            if not actual_id:
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "clicked": False,
+                    "sent": False,
+                    "error": "cannot_resolve_aweme_id_from_redirect",
+                    "url": cur_url,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
+            aweme_id = actual_id
+
+        # 6. Stop playback & expand comment section
+        playback = dc.read_and_stop_playback(cdp)
+        page_type = dc.detect_page_type(cdp)
+        panel_info = dc.expand_comment_section(cdp, net, page_type)
+
+        # 7. Find & tag target comment item (scrolling comment list if needed)
+        query = cid_opt or match_opt
+        find_res = dc.scroll_and_find_comment_item(cdp, net, aweme_id=aweme_id, query=query)
+        if not find_res.get("found"):
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "clicked": False,
+                "sent": False,
+                "error": "comment_not_found",
+                "reason": find_res.get("reason", "comment_item_not_found"),
+                "error_code": None,
+                "error_category": "target_missing",
+                "human_message": f"未在评论区找到目标评论（{query}）",
+                "retryable": False,
+                "toast_text": "",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "match": match_opt or None,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url,
+                "playback": playback,
+                "comment_panel": panel_info,
+                "comment_search": find_res,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        item_nonce = find_res.get("item_nonce")
+        target_comment = find_res.get("target_comment") or {}
+        if not target_cid and target_comment.get("cid"):
+            target_cid = str(target_comment["cid"]).strip()
+        ledger_target = resolve_react_ledger_key(action_type, aweme_id, cid=target_cid, match_query=match_opt)
+
+        # Deferred ledger pre-check when --match or short URL was used
+        if task_id and ledger_precheck is None:
+            if real_send:
+                da.init_schema(db_path)
+            existing_row = da.get_action(task_id, ledger_target, action_type, db_path=db_path) if db_path.exists() else None
+            ledger_precheck = dc.evaluate_ledger_precheck(
+                existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
+            )
+            if real_send:
+                if ledger_precheck["action"] == "skip_confirmed":
+                    _set_result({
+                        "ok": True,
+                        "dry_run": False,
+                        "status": "already",
+                        "already": True,
+                        "already_confirmed": True,
+                        "clicked": False,
+                        "sent": False,
+                        "aweme_id": aweme_id,
+                        "cid": target_cid or None,
+                        "ledger_target": ledger_target,
+                        "task_id": task_id,
+                        "ledger_status": da.STATUS_CONFIRMED,
+                        "ledger_precheck": ledger_precheck,
+                    }, EXIT_OK)
+                    return result_payload, result_code
+                if ledger_precheck["action"] == "block":
+                    _set_result({
+                        "ok": False,
+                        "dry_run": False,
+                        "clicked": False,
+                        "sent": False,
+                        "error": "blocked_by_ledger_state",
+                        "aweme_id": aweme_id,
+                        "cid": target_cid or None,
+                        "ledger_target": ledger_target,
+                        "task_id": task_id,
+                        "ledger_precheck": ledger_precheck,
+                    }, EXIT_BLOCKED_GATE)
+                    return result_payload, result_code
+
+        # 8. Tag like button & read current remote state (fiber + SVG color + XHR user_digged)
+        btn_nonce = tag_comment_like_button(cdp, item_nonce or "")
+        if not btn_nonce:
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "clicked": False,
+                "sent": False,
+                "error": "comment_like_button_not_found",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "target_comment": target_comment,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        state_before, dom_btn_before = read_comment_like_state(
+            cdp, net, btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=True
+        )
+        if not target_cid and (dom_btn_before or {}).get("fiber_cid"):
+            target_cid = str(dom_btn_before["fiber_cid"]).strip()
+            ledger_target = resolve_react_ledger_key(action_type, aweme_id, cid=target_cid, match_query=match_opt)
+
+        # 8A. State UNCLEAR -> ABORT, ZERO CLICKS!
+        if state_before["state"] not in ("active", "inactive"):
+            if real_send and ledger_precheck and ledger_precheck["action"] == "audit_then_release":
+                _set_result({
+                    "ok": False,
+                    "dry_run": False,
+                    "status": "unclear",
+                    "already": False,
+                    "clicked": False,
+                    "sent": False,
+                    "error": "audit_not_reliable_refuse_retry",
+                    "aweme_id": aweme_id,
+                    "cid": target_cid or None,
+                    "ledger_target": ledger_target,
+                    "target_comment": target_comment,
+                    "task_id": task_id,
+                    "page_type": page_type,
+                    "url": cur_url,
+                    "state_before": state_before,
+                    "ledger_precheck": ledger_precheck,
+                }, EXIT_BLOCKED_GATE)
+                return result_payload, result_code
+
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "status": "unclear",
+                "already": False,
+                "clicked": False,
+                "sent": False,
+                "error": "state_unclear_refuse_click",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "target_comment": target_comment,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url,
+                "state_before": state_before,
+                "ledger_precheck": ledger_precheck,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        # 8B. State ALREADY ACTIVE -> ZERO CLICKS, return "already"!
+        if state_before["state"] == "active":
+            loc_ro = prepare_comment_like_button(cdp, btn_nonce, dom_btn=dom_btn_before, allow_scroll=False)
+            ledger_row = None
+            if real_send and task_id:
+                detail_msg = (
+                    "audit_confirmed_active_remote"
+                    if (ledger_precheck and ledger_precheck["action"] == "audit_then_release")
+                    else "already_active_remote"
+                )
+                ledger_row = da.mark(
+                    task_id,
+                    ledger_target,
+                    action_type,
+                    da.STATUS_CONFIRMED,
+                    cid=target_cid or None,
+                    detail=detail_msg,
+                    upsert=True,
+                    db_path=db_path,
+                )
+                dc.log_info_event(
+                    f"{action_type}_already_confirmed",
+                    f"task={task_id} target={ledger_target} detail={detail_msg}",
+                    db_path=db_path,
+                )
+            shot_info = None
+            if not real_send:
+                shot_arg = getattr(args, "screenshot", spec["default_dryrun_shot"])
+                if shot_arg and str(shot_arg).lower() != "none":
+                    cdp.bring_to_front()
+                    time.sleep(0.08)
+                    shot_info = cdp.capture_jpeg(Path(shot_arg), quality=75)
+
+            _set_result({
+                "ok": True,
+                "dry_run": not real_send,
+                "status": "already",
+                "already": True,
+                "would_click": False,
+                "clicked": False,
+                "sent": False,
+                "blocked_by": blocked_by if not real_send else [],
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "target_comment": target_comment,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url,
+                "drifted": False,
+                "playback": playback,
+                "state_before": state_before,
+                "button_locate": loc_ro,
+                "ledger_precheck": ledger_precheck,
+                "ledger_status": da.STATUS_CONFIRMED if ledger_row else None,
+                "submit_requests": net.submit_requests,
+                "screenshot": shot_info,
+            }, EXIT_OK)
+            return result_payload, result_code
+
+        # 9. State INACTIVE -> Scroll into view & strict occlusion check
+        loc = prepare_comment_like_button(cdp, btn_nonce, dom_btn=dom_btn_before, allow_scroll=True)
+        if not loc.get("found"):
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "status": "inactive",
+                "already": False,
+                "clicked": False,
+                "sent": False,
+                "error": "comment_like_button_not_found",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "target_comment": target_comment,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url,
+                "state_before": state_before,
+                "button_locate": loc,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        occ = loc.get("occlusion") or {}
+        if not occ.get("ok"):
+            occ_safety = dc.check_safety(cdp)
+            if occ.get("hit_is_login_or_captcha") or occ_safety["captcha_detected"] or occ_safety["login_expired"]:
+                reason = (
+                    "occluded_by_login_or_captcha_refused"
+                    if occ.get("hit_is_login_or_captcha")
+                    else ("captcha_detected" if occ_safety["captcha_detected"] else "login_expired")
+                )
+                dc.log_safety_pause(f"{action_type}_{reason}", f"target={ledger_target}", db_path=db_path)
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "clicked": False,
+                    "sent": False,
+                    "error": reason,
+                    "aweme_id": aweme_id,
+                    "cid": target_cid or None,
+                    "ledger_target": ledger_target,
+                    "task_id": task_id,
+                    "button_locate": loc,
+                    "safety": occ_safety,
+                }, EXIT_CAPTCHA_OR_AUTH)
+                return result_payload, result_code
+            _set_result({
+                "ok": False,
+                "dry_run": not real_send,
+                "clicked": False,
+                "sent": False,
+                "error": "comment_like_button_occluded",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "task_id": task_id,
+                "page_type": page_type,
+                "state_before": state_before,
+                "button_locate": loc,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        # 10. DRY-RUN EXIT BOUNDARY (ZERO clicks, ZERO submit XHR, ZERO ledger write!)
+        if not real_send:
+            shot_info = None
+            shot_arg = getattr(args, "screenshot", spec["default_dryrun_shot"])
+            if shot_arg and str(shot_arg).lower() != "none":
+                cdp.bring_to_front()
+                time.sleep(0.08)
+                shot_info = cdp.capture_jpeg(Path(shot_arg), quality=75)
+
+            state_after_dry, _ = read_comment_like_state(
+                cdp, net, btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=True
+            )
+            cur_url_end = str(cdp.eval_js("location.href") or "")
+            _set_result({
+                "ok": True,
+                "dry_run": True,
+                "status": "would_click",
+                "already": False,
+                "would_click": True,
+                "clicked": False,
+                "sent": False,
+                "blocked_by": blocked_by,
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "target_comment": target_comment,
+                "task_id": task_id,
+                "page_type": page_type,
+                "url": cur_url_end,
+                "drifted": dc.extract_aweme_id(cur_url_end) != aweme_id,
+                "playback": playback,
+                "state_before": state_before,
+                "state_after": state_after_dry,
+                "state_unchanged": (state_after_dry["state"] == state_before["state"]),
+                "button_locate": loc,
+                "ledger_precheck": ledger_precheck,
+                "submit_requests": net.submit_requests,
+                "screenshot": shot_info,
+            }, EXIT_OK)
+            return result_payload, result_code
+
+        # 11. REAL SEND PATH: audit-retry release -> claim() -> pre-click guard -> single click -> dual verify
+        if ledger_precheck and ledger_precheck["action"] == "audit_then_release":
+            da.release_for_retry_after_audit(
+                task_id,
+                ledger_target,
+                action_type,
+                audit_detail="audit_confirmed_inactive_remote",
+                db_path=db_path,
+            )
+
+        claim_res = da.claim(
+            task_id,
+            ledger_target,
+            action_type,
+            detail=f"clicking:{loc['source']}",
+            allow_retry_failed=True,
+            max_attempts=args.max_attempts,
+            db_path=db_path,
+        )
+        if not claim_res.get("can_send"):
+            _set_result({
+                "ok": False,
+                "dry_run": False,
+                "clicked": False,
+                "sent": False,
+                "error": "ledger_claim_rejected",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "task_id": task_id,
+                "claim": claim_res,
+            }, EXIT_BLOCKED_GATE)
+            return result_payload, result_code
+        claimed_row = True
+
+        time.sleep(random.uniform(0.3, 0.7))
+
+        pre_safety = dc.check_safety(cdp)
+        if pre_safety["captcha_detected"] or pre_safety["login_expired"]:
+            reason = "captcha_before_click" if pre_safety["captcha_detected"] else "login_expired_before_click"
+            da.mark(task_id, ledger_target, action_type, da.STATUS_FAILED_DEFINITE, detail=reason, db_path=db_path)
+            dc.log_safety_pause(f"{action_type}_{reason}", f"target={ledger_target}", db_path=db_path)
+            _set_result({
+                "ok": False,
+                "dry_run": False,
+                "clicked": False,
+                "sent": False,
+                "error": reason,
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "task_id": task_id,
+                "claim": claim_res,
+                "safety": pre_safety,
+            }, EXIT_CAPTCHA_OR_AUTH)
+            return result_payload, result_code
+
+        cur_url_pre = pre_safety["url"] or str(cdp.eval_js("location.href") or "")
+        if dc.extract_aweme_id(cur_url_pre) != aweme_id:
+            da.mark(task_id, ledger_target, action_type, da.STATUS_FAILED_DEFINITE, detail="drifted_before_click", db_path=db_path)
+            _set_result({
+                "ok": False,
+                "dry_run": False,
+                "clicked": False,
+                "sent": False,
+                "error": "url_aweme_id_drifted",
+                "drifted": True,
+                "expected_aweme_id": aweme_id,
+                "actual_aweme_id": dc.extract_aweme_id(cur_url_pre),
+                "url": cur_url_pre,
+                "claim": claim_res,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        recheck_state, _ = read_comment_like_state(
+            cdp, net, btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=False
+        )
+        if recheck_state["state"] == "active":
+            da.mark(task_id, ledger_target, action_type, da.STATUS_CONFIRMED, cid=target_cid or None, detail="already_active_before_click", db_path=db_path)
+            _set_result({
+                "ok": True,
+                "dry_run": False,
+                "status": "already",
+                "already": True,
+                "clicked": False,
+                "sent": False,
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "task_id": task_id,
+                "ledger_status": da.STATUS_CONFIRMED,
+                "state_before": recheck_state,
+                "claim": claim_res,
+            }, EXIT_OK)
+            return result_payload, result_code
+        if recheck_state["state"] != "inactive":
+            da.mark(task_id, ledger_target, action_type, da.STATUS_FAILED_DEFINITE, detail="state_became_unclear_before_click", db_path=db_path)
+            _set_result({
+                "ok": False,
+                "dry_run": False,
+                "status": "unclear",
+                "clicked": False,
+                "sent": False,
+                "error": "state_unclear_before_click",
+                "aweme_id": aweme_id,
+                "cid": target_cid or None,
+                "ledger_target": ledger_target,
+                "task_id": task_id,
+                "state_before": recheck_state,
+                "claim": claim_res,
+            }, EXIT_FAILED_DEFINITE)
+            return result_payload, result_code
+
+        # Arm network listener & perform SINGLE click (NEVER double-click!)
+        cdp.events.clear()
+        net.reset_submit()
+        cdp.bring_to_front()
+        time.sleep(0.06)
+        click_dispatched = True
+        pt = loc["click_point"]
+        cdp.human_click(pt["x"], pt["y"])
+
+        # Poll for /aweme/v1/web/comment/digg/ XHR receipt + DOM state flip
+        submit_res: Optional[Dict[str, Any]] = None
+        toast_text = ""
+        state_after: Dict[str, Any] = state_before
+        wait_dl = time.time() + 5.0
+        got_xhr_ts: Optional[float] = None
+        while time.time() < wait_dl:
+            cdp.pump_events(0.25)
+            net.collect(cdp, include_unfinished_submit=(time.time() > wait_dl - 1.0))
+            if net.submit_responses and submit_res is None:
+                submit_res = net.submit_responses[-1]
+                got_xhr_ts = time.time()
+                if submit_res.get("effective_status_code") not in (None, 0):
+                    time.sleep(0.45)
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
+                    break
+
+            state_after, _ = read_comment_like_state(
+                cdp, net, btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=False
+            )
+            if submit_res and state_after.get("state") == "active":
+                break
+            if submit_res and submit_res.get("effective_status_code") == 0 and got_xhr_ts and (time.time() - got_xhr_ts >= 1.5):
+                break
+
+        net.collect(cdp, include_unfinished_submit=True)
+        if net.submit_responses:
+            submit_res = net.submit_responses[-1]
+        if not toast_text and (not submit_res or submit_res.get("effective_status_code") != 0):
+            toast_text = cdpmod.capture_visible_toast(cdp)
+        state_after, _ = read_comment_like_state(
+            cdp, net, btn_nonce, target_cid=target_cid, aweme_id=aweme_id, check_xhr=False
+        )
+        count_cmp = compare_counts(state_before.get("count"), state_after.get("count"))
+
+        post_safety = dc.check_safety(cdp)
+        post_url = post_safety["url"] or str(cdp.eval_js("location.href") or "")
+        post_drifted = (dc.extract_aweme_id(post_url) != aweme_id)
+
+        outcome = classify_react_outcome(
+            action_type=action_type,
+            submit_res=submit_res,
+            submit_failures=net.submit_failures,
+            state_after=state_after,
+            count_cmp=count_cmp,
+            post_captcha=bool(post_safety.get("captcha_detected")),
+            post_login_expired=bool(post_safety.get("login_expired")),
+            post_drifted=post_drifted,
+            toast_text=toast_text,
+        )
+
+        da.mark(
+            task_id,
+            ledger_target,
+            action_type,
+            outcome["ledger_status"],
+            cid=target_cid or None,
+            detail=outcome["reason"],
+            db_path=db_path,
+        )
+        if outcome["pause_for_human"]:
+            dc.log_safety_pause(
+                f"{action_type}_submit_{outcome['reason']}",
+                f"target={ledger_target} task={task_id}",
+                db_path=db_path,
+            )
+        else:
+            dc.log_info_event(
+                f"{action_type}_{outcome['ledger_status'].lower()}",
+                f"task={task_id} target={ledger_target} reason={outcome['reason']}",
+                db_path=db_path,
+            )
+
+        shot_info = None
+        shot_arg = getattr(args, "screenshot", "")
+        if shot_arg and shot_arg != spec["default_dryrun_shot"] and str(shot_arg).lower() != "none":
+            try:
+                shot_info = cdp.capture_jpeg(Path(shot_arg), quality=75)
+            except Exception:
+                pass
+
+        _set_result({
+            "ok": outcome["ok"],
+            "dry_run": False,
+            "status": "applied" if outcome["ledger_status"] == da.STATUS_CONFIRMED else outcome["ledger_status"].lower(),
+            "already": False,
+            "clicked": True,
+            "sent": True,
+            "aweme_id": aweme_id,
+            "cid": target_cid or None,
+            "ledger_target": ledger_target,
+            "target_comment": target_comment,
+            "task_id": task_id,
+            "page_type": page_type,
+            "url": post_url,
+            "drifted": post_drifted,
+            "ledger_status": outcome["ledger_status"],
+            "xhr_confirmed": outcome["xhr_confirmed"],
+            "dom_flipped": outcome["dom_flipped"],
+            "dual_verified": outcome["dual_verified"],
+            "rate_limited": bool(outcome.get("rate_limited", False)),
+            "count_change": count_cmp,
+            "reason": outcome["reason"],
+            "error_code": outcome.get("error_code"),
+            "error_category": outcome.get("error_category"),
+            "human_message": outcome.get("human_message", ""),
+            "retryable": bool(outcome.get("retryable", False)),
+            "toast_text": outcome.get("toast_text", ""),
+            "claim": claim_res,
+            "submit_xhr": submit_res,
+            "submit_requests": net.submit_requests,
+            "submit_failures": net.submit_failures,
+            "button_locate": loc,
+            "state_before": state_before,
+            "state_after": state_after,
+            "safety_after": post_safety,
+            "screenshot": shot_info,
+        }, outcome["exit_code"])
+        return result_payload, result_code
+
+    except Exception as e:
+        if claimed_row and task_id and ledger_target:
+            try:
+                fallback_status = da.STATUS_UNKNOWN_NEED_AUDIT if click_dispatched else da.STATUS_FAILED_DEFINITE
+                da.mark(
+                    task_id,
+                    ledger_target,
+                    action_type,
+                    fallback_status,
+                    cid=target_cid or None,
+                    detail=f"exception:{repr(e)[:200]}",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        _set_result({
+            "ok": False,
+            "dry_run": not real_send,
+            "clicked": click_dispatched,
+            "sent": click_dispatched,
+            "error": repr(e)[:300],
+            "aweme_id": aweme_id,
+            "cid": target_cid or None,
+            "ledger_target": ledger_target or None,
+            "task_id": task_id,
+            "ledger_status": (da.STATUS_UNKNOWN_NEED_AUDIT if click_dispatched else da.STATUS_FAILED_DEFINITE) if claimed_row else None,
+        }, EXIT_UNKNOWN_AUDIT if (claimed_row and click_dispatched) else EXIT_RUNTIME_ERR)
+        return result_payload, result_code
+
+    finally:
+        for _nonce in (btn_nonce, item_nonce):
+            if _nonce:
+                cdpmod.clear_element_tag(cdp, _nonce)
+        if not getattr(args, "no_park", False):
+            try:
+                park_info = dc.park_work_and_refocus_chat(cdp, cdp.target_id)
+            except Exception as pe:
+                park_info = {"parked": False, "error": repr(pe)[:160]}
+        result_payload["park"] = park_info
+        cdp.close()
+
+
+# ---------------------------------------------------------------------------
+# Main React Workflow (like / favorite / comment_like)
 # ---------------------------------------------------------------------------
 
 def _resolve_target_arg(args: argparse.Namespace) -> str:
@@ -1260,6 +2659,8 @@ def run_react(
     db_path: Path = STATE_DB,
     send_env_file: Path = SEND_ENV_FILE,
 ) -> Tuple[Dict[str, Any], int]:
+    if action_type == "comment_like":
+        return run_comment_like(args, db_path=db_path, send_env_file=send_env_file)
     t0 = time.time()
     spec = get_action_spec(action_type)
 
@@ -1887,6 +3288,7 @@ def run_react(
 
         # Poll for submit XHR receipt + DOM state flip + count update
         submit_res: Optional[Dict[str, Any]] = None
+        toast_text = ""
         state_after: Dict[str, Any] = state_before
         wait_dl = time.time() + 5.0
         got_xhr_ts: Optional[float] = None
@@ -1897,8 +3299,9 @@ def run_react(
                 submit_res = net.submit_responses[-1]
                 got_xhr_ts = time.time()
                 if submit_res.get("effective_status_code") not in (None, 0):
-                    # Wait briefly for any optimistic UI rollback
-                    time.sleep(0.6)
+                    # Wait briefly for toast mount & any optimistic UI rollback
+                    time.sleep(0.45)
+                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
                     break
 
             state_after, _ = read_react_state(cdp, net, action_type, aweme_id=aweme_id, check_xhr=False)
@@ -1911,6 +3314,8 @@ def run_react(
         net.collect(cdp, include_unfinished_submit=True)
         if net.submit_responses:
             submit_res = net.submit_responses[-1]
+        if not toast_text and (not submit_res or submit_res.get("effective_status_code") != 0):
+            toast_text = cdpmod.capture_visible_toast(cdp)
         state_after, _ = read_react_state(cdp, net, action_type, aweme_id=aweme_id, check_xhr=False)
         count_cmp = compare_counts(state_before.get("count"), state_after.get("count"))
 
@@ -1927,6 +3332,7 @@ def run_react(
             post_captcha=bool(post_safety.get("captcha_detected")),
             post_login_expired=bool(post_safety.get("login_expired")),
             post_drifted=post_drifted,
+            toast_text=toast_text,
         )
 
         da.mark(
@@ -1977,6 +3383,11 @@ def run_react(
             "rate_limited": bool(outcome.get("rate_limited", False)),
             "count_change": count_cmp,
             "reason": outcome["reason"],
+            "error_code": outcome.get("error_code"),
+            "error_category": outcome.get("error_category"),
+            "human_message": outcome.get("human_message", ""),
+            "retryable": bool(outcome.get("retryable", False)),
+            "toast_text": outcome.get("toast_text", ""),
             "claim": claim_res,
             "submit_xhr": submit_res,
             "submit_requests": net.submit_requests,
@@ -2033,6 +3444,9 @@ def add_react_arguments(parser: argparse.ArgumentParser, action_type: str) -> No
     spec = get_action_spec(action_type)
     parser.add_argument("target_pos", nargs="?", default=None, help="目标作品 aweme_id 或 /note/ /video/ URL（也可使用 --target）")
     parser.add_argument("--target", dest="target_opt", default=None, help="目标作品 aweme_id 或 URL")
+    if action_type == "comment_like":
+        parser.add_argument("--cid", default="", help="目标评论 cid（15-22 位数字，与 --match 二选一）")
+        parser.add_argument("--match", default="", help="按 '作者:片段'、作者昵称或评论文本片段匹配目标评论（与 --cid 二选一）")
     parser.add_argument("--task-id", default="", help=f"幂等账本 task_id（action_type={action_type}；--send 时必填，dry-run 仅只读预检）")
     parser.add_argument("--type", choices=["auto", "note", "video"], default="auto", help="作品页类型提示（默认 auto）")
 
@@ -2069,6 +3483,28 @@ def _make_cmd_handler(action_type: str) -> Callable[[argparse.Namespace], None]:
             print(json.dumps({"ok": False, "action": action_type, "error": str(e), "clicked": False, "sent": False}, ensure_ascii=False))
             sys.exit(EXIT_INVALID_ARG)
 
+        if action_type == "comment_like":
+            cid_val = (getattr(args, "cid", "") or "").strip()
+            match_val = (getattr(args, "match", "") or "").strip()
+            if not cid_val and not match_val:
+                print(json.dumps({
+                    "ok": False,
+                    "action": action_type,
+                    "error": "missing_--cid_or_--match",
+                    "clicked": False,
+                    "sent": False,
+                }, ensure_ascii=False))
+                sys.exit(EXIT_INVALID_ARG)
+            if cid_val and not re.fullmatch(r"\d{10,25}", cid_val):
+                print(json.dumps({
+                    "ok": False,
+                    "action": action_type,
+                    "error": f"invalid_cid:{cid_val}",
+                    "clicked": False,
+                    "sent": False,
+                }, ensure_ascii=False))
+                sys.exit(EXIT_INVALID_ARG)
+
         if getattr(args, "send", False) and not (getattr(args, "task_id", "") or "").strip():
             print(json.dumps({
                 "ok": False,
@@ -2095,9 +3531,12 @@ def _make_cmd_handler(action_type: str) -> Callable[[argparse.Namespace], None]:
 
 cmd_like = _make_cmd_handler("like")
 cmd_favorite = _make_cmd_handler("favorite")
+cmd_comment_like = _make_cmd_handler("comment_like")
 
 
-def register_react_subparsers(subparsers: Any) -> Tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+def register_react_subparsers(
+    subparsers: Any,
+) -> Tuple[argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser]:
     p_like = subparsers.add_parser(
         "like",
         help="作品点赞原子命令（先读态防误取消 + work Tab + 账本幂等 + XHR/DOM 双验真，默认 dry-run）",
@@ -2112,7 +3551,14 @@ def register_react_subparsers(subparsers: Any) -> Tuple[argparse.ArgumentParser,
     add_react_arguments(p_fav, "favorite")
     p_fav.set_defaults(fn=cmd_favorite)
 
-    return p_like, p_fav
+    p_clike = subparsers.add_parser(
+        "comment-like",
+        help="评论点赞原子命令（按 --cid / --match 定位评论 + 先读态防误取消 + 账本幂等 + XHR/DOM 双验真，默认 dry-run）",
+    )
+    add_react_arguments(p_clike, "comment_like")
+    p_clike.set_defaults(fn=cmd_comment_like)
+
+    return p_like, p_fav, p_clike
 
 
 def main() -> None:

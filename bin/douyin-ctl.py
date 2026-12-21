@@ -10,6 +10,7 @@ douyin-ctl.py — 超轻量抖音网页版原生 CDP 控制 CLI（零常驻内�
 """
 import argparse
 import base64
+import contextlib
 import json
 import os
 import random
@@ -21,9 +22,12 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-import websocket
+try:
+    import websocket
+except ImportError:  # pragma: no cover - allows offline CLI --help & unit tests without websocket-client
+    websocket = None  # type: ignore
 
 _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
@@ -82,6 +86,8 @@ class CDPClient:
         target_id: str = "",
         tab_url: str = "",
     ):
+        if websocket is None:
+            raise RuntimeError("Missing dependency: websocket-client (install with: pip install websocket-client)")
         self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
         self.seq = 0
         self.events: List[Dict[str, Any]] = []
@@ -127,6 +133,7 @@ class CDPClient:
 
     def pump_events(self, duration: float = 0.5):
         end = time.time() + duration
+        timeout_exc = websocket.WebSocketTimeoutException if websocket is not None else TimeoutError
         while time.time() < end:
             rem = max(0.05, end - time.time())
             self.ws.settimeout(rem)
@@ -135,7 +142,7 @@ class CDPClient:
                 msg = json.loads(raw)
                 if "method" in msg:
                     self.events.append(msg)
-            except websocket.WebSocketTimeoutException:
+            except timeout_exc:
                 break
             except Exception:
                 break
@@ -214,6 +221,11 @@ def activate_page_tab(target_id: str) -> bool:
         return False
 
 
+def _ensure_chat_tab(wait_hydrated: bool = True, timeout: float = 12.0) -> Dict[str, Any]:
+    """Delegate chat Tab self-healing & hydration wait to cdpmod.ensure_chat_tab."""
+    return cdpmod.ensure_chat_tab(wait_hydrated=wait_hydrated, timeout=timeout)
+
+
 def get_page_tab(role: str = "chat", create_if_missing: bool = True) -> Dict[str, Any]:
     if role not in ("chat", "work"):
         raise ValueError(f"Invalid tab role: {role!r} (expected 'chat' or 'work')")
@@ -224,9 +236,17 @@ def get_page_tab(role: str = "chat", create_if_missing: bool = True) -> Dict[str
         if chat_pages:
             return chat_pages[0]
         if create_if_missing:
-            tab = create_page_tab(CHAT_URL)
-            time.sleep(1.5)
-            return tab
+            ensured = _ensure_chat_tab(wait_hydrated=True)
+            if not ensured.get("ok"):
+                raise RuntimeError(ensured.get("error") or "Failed to ensure /chat tab")
+            refreshed = [t for t in list_page_tabs() if is_chat_url(t.get("url", ""))]
+            target_id = ensured.get("target_id", "")
+            for t in refreshed:
+                if target_id and t.get("id") == target_id:
+                    return t
+            if refreshed:
+                return refreshed[0]
+            raise RuntimeError("Newly ensured /chat tab did not appear in /json/list")
         raise RuntimeError("No chat tab (/chat) found on CDP 127.0.0.1:9222")
     # role == "work"
     if work_pages:
@@ -240,6 +260,15 @@ def get_page_tab(role: str = "chat", create_if_missing: bool = True) -> Dict[str
     if create_if_missing:
         return create_page_tab(WORK_PARK_URL)
     raise RuntimeError("No work tab found on CDP 127.0.0.1:9222")
+
+
+def connect_chat_hydrated(bring_to_front: bool = True, timeout: float = 12.0) -> Tuple[CDPClient, Dict[str, Any]]:
+    """Ensure the /chat tab exists and is hydrated via cdpmod.ensure_chat_tab, then connect to it."""
+    ensured = _ensure_chat_tab(wait_hydrated=True, timeout=timeout)
+    if not ensured.get("ok"):
+        raise RuntimeError(ensured.get("error") or "ensure_chat_tab_failed")
+    cdp = connect(role="chat", bring_to_front=bring_to_front, create_if_missing=False)
+    return cdp, ensured
 
 
 def connect(role: str = "chat", bring_to_front: bool = False, create_if_missing: bool = True) -> CDPClient:
@@ -293,10 +322,11 @@ def load_refs(role: str, expected_target_id: str = "") -> Dict[str, Any]:
     return raw
 
 
-def db_conn() -> sqlite3.Connection:
-    con = sqlite3.connect(str(STATE_DB), timeout=10)
-    con.row_factory = sqlite3.Row
-    return con
+@contextlib.contextmanager
+def db_conn():
+    """Context manager yielding a SQLite connection that is always closed on exit (zero ResourceWarning)."""
+    with cdpmod.open_db(STATE_DB) as con:
+        yield con
 
 
 def db_get(key: str, default: str = "") -> str:
@@ -611,14 +641,40 @@ def focus_chat_input(cdp: CDPClient, click: bool = True, move_caret_end: bool = 
     return info
 
 
+def cmd_ensure_chat(args):
+    """Ensure the /chat Tab exists and is hydrated via cdpmod.ensure_chat_tab."""
+    t0 = time.time()
+    wait_hydrated = bool(getattr(args, "wait_hydrated", True))
+    timeout = float(getattr(args, "timeout", 12.0))
+    res = _ensure_chat_tab(wait_hydrated=wait_hydrated, timeout=timeout)
+    payload = {
+        "ok": bool(res.get("ok")),
+        "tab_role": "chat",
+        "created": bool(res.get("created", False)),
+        "hydrated": bool(res.get("hydrated", False)),
+        "safety_hit": bool(res.get("safety_hit", False)),
+        "target_id": str(res.get("target_id") or ""),
+        "url": str(res.get("url") or ""),
+        "ms": round(float(res.get("ms") if res.get("ms") is not None else (time.time() - t0) * 1000), 1),
+    }
+    if res.get("error"):
+        payload["error"] = res["error"]
+    out_json(payload, 0 if payload["ok"] else 1)
+
+
 def cmd_status(args):
     t0 = time.time()
     role = getattr(args, "tab", "chat")
+    ensure_res = None
+    if getattr(args, "ensure_chat", False):
+        ensure_res = _ensure_chat_tab(wait_hydrated=True)
+
     all_pages = list_page_tabs()
     chat_pages = [t for t in all_pages if is_chat_url(t.get("url", ""))]
     work_pages = [t for t in all_pages if not is_chat_url(t.get("url", ""))]
+    chat_tab_missing = len(chat_pages) == 0
 
-    # Pure read-only status: prefer requested tab without spawning new tabs if missing
+    # Pure read-only status (unless --ensure-chat was explicitly passed): prefer requested tab without spawning
     actual_role = role
     try:
         cdp = connect(role=role, bring_to_front=False, create_if_missing=False)
@@ -636,11 +692,12 @@ def cmd_status(args):
         with db_conn() as con:
             allowed = [r["chat_name"] for r in con.execute("SELECT chat_name FROM allowed_chats").fetchall()]
             sends_1h = con.execute("SELECT COUNT(*) c FROM send_log WHERE sent_at >= datetime('now', '-1 hour')").fetchone()["c"]
-        out_json({
+        payload = {
             "ok": True,
             "ms": round((time.time() - t0) * 1000, 1),
             "tab_role": actual_role,
             "target_id": cdp.target_id,
+            "chat_tab_missing": chat_tab_missing,
             "tabs": {
                 "count": len(all_pages),
                 "chat": [{"id": t.get("id", ""), "url": t.get("url", ""), "title": t.get("title", "")} for t in chat_pages],
@@ -652,7 +709,10 @@ def cmd_status(args):
             "sends_last_1h": sends_1h,
             "page": health,
             "pi": {"mem": mem, "swap": swap, "temp": temp, "throttled": throttled},
-        })
+        }
+        if ensure_res is not None:
+            payload["ensure_chat"] = ensure_res
+        out_json(payload)
     finally:
         cdp.close()
 
@@ -1017,9 +1077,35 @@ def open_im_drawer(cdp: CDPClient) -> bool:
     return True
 
 
+def evaluate_chat_send_gates(chat: str, send_flag: bool, text: str = "") -> Dict[str, Any]:
+    """
+    Evaluate all 3 chat write gates (--send, send.env SEESTARS_ALLOW_SEND=1, allowed_chats whitelist)
+    plus sensitive content patterns. Shared by reply/say, chat-react, and chat-recall.
+    """
+    env = load_send_env()
+    blocked_by: List[str] = []
+    if not send_flag:
+        blocked_by.append("missing_--send_flag")
+    if env.get("SEESTARS_ALLOW_SEND", "0") != "1":
+        blocked_by.append("send.env_SEESTARS_ALLOW_SEND!=1")
+    if text:
+        for pat in SENSITIVE_PATTERNS:
+            if re.search(pat, text, re.IGNORECASE):
+                blocked_by.append("sensitive_content_matched")
+                break
+    last_sec = None
+    with db_conn() as con:
+        allowed = con.execute("SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')", (chat,)).fetchone()
+        if not allowed:
+            blocked_by.append(f"chat_not_in_whitelist:{chat}")
+        row = con.execute("SELECT CAST((julianday('now') - julianday(MAX(sent_at))) * 86400 AS INT) s FROM send_log").fetchone()
+        last_sec = row["s"] if row else None
+    return {"blocked_by": blocked_by, "env": env, "last_sec": last_sec}
+
+
 def cmd_check_inbox(args):
     t0 = time.time()
-    cdp = connect(role="chat", bring_to_front=True)
+    cdp, chat_ensured = connect_chat_hydrated(bring_to_front=True)
     db_set("fsm_state", "PATROLLING")
     try:
         health = check_page_health(cdp)
@@ -1029,7 +1115,7 @@ def cmd_check_inbox(args):
         cdp.call("Network.enable")
         if not is_chat_url(health["url"]):
             cdp.call("Page.navigate", {"url": CHAT_URL})
-            time.sleep(3.0)
+            _ensure_chat_tab(wait_hydrated=True, timeout=12.0)
             health = check_page_health(cdp)
             if not health["logged_in"] or health["captcha_detected"]:
                 out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 2)
@@ -1106,6 +1192,7 @@ def cmd_check_inbox(args):
             "ms": round((time.time() - t0) * 1000, 1),
             "tab_role": "chat",
             "target_id": cdp.target_id,
+            "chat_tab_created": bool(chat_ensured.get("created", False)),
             "url": health["url"],
             "drawer_opened": clicked,
             "im_xhr_seen": im_urls[:12],
@@ -1125,50 +1212,78 @@ def cmd_check_inbox(args):
 def cmd_read_chat(args):
     """Read-only structured messages & shared work URLs from a specific private/group conversation."""
     t0 = time.time()
-    cdp = connect(role="chat", bring_to_front=True)
+    scroll_up = douyin_chat.clamp_scroll_up_steps(getattr(args, "scroll_up", 0))
+    raw_limit = getattr(args, "limit", None)
+    if raw_limit is None:
+        effective_limit = 200 if scroll_up > 0 else 15
+    else:
+        effective_limit = max(1, int(raw_limit))
+
+    cdp, chat_ensured = connect_chat_hydrated(bring_to_front=True)
     try:
         health = check_page_health(cdp)
         if not health["logged_in"] or health["captcha_detected"]:
             out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 3)
         if not is_chat_url(health["url"]):
             cdp.call("Page.navigate", {"url": CHAT_URL})
-            time.sleep(2.5)
+            _ensure_chat_tab(wait_hydrated=True, timeout=12.0)
         opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
         if not opened.get("ok"):
             out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "chat": args.chat}, 4)
-        res = douyin_chat.collect_chat_messages(cdp, args.chat, limit=args.limit)
+        if scroll_up > 0:
+            res = douyin_chat.scroll_chat_history_up(
+                cdp, steps=scroll_up, chat_name=args.chat, limit=effective_limit
+            )
+        else:
+            res = douyin_chat.collect_chat_messages(cdp, args.chat, limit=effective_limit)
+            res["scroll_up_steps"] = 0
+            res["loaded_more"] = False
         res["ms"] = round((time.time() - t0) * 1000, 1)
         res["tab_role"] = "chat"
+        res["chat_tab_created"] = bool(chat_ensured.get("created", False))
+        res["found_via"] = opened.get("found_via")
         out_json(cdpmod.sanitize_surrogates(res), 0 if res.get("ok") else 4)
     finally:
         cdp.close()
 
 
 def cmd_reply(args):
-    """Natural human-paced DM/group reply with optional single-message quote (--quote) and group @mentions (--mention)."""
-    env = load_send_env()
-    blocked_by = []
-    if not args.send:
-        blocked_by.append("missing_--send_flag")
-    if env.get("SEESTARS_ALLOW_SEND", "0") != "1":
-        blocked_by.append("send.env_SEESTARS_ALLOW_SEND!=1")
-    for pat in SENSITIVE_PATTERNS:
-        if re.search(pat, args.text, re.IGNORECASE):
-            blocked_by.append("sensitive_content_matched")
-            break
-    with db_conn() as con:
-        allowed = con.execute("SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')", (args.chat,)).fetchone()
-        if not allowed:
-            blocked_by.append(f"chat_not_in_whitelist:{args.chat}")
-        # Light human-like spacing only when firing back-to-back within 2.5s (no rigid hourly quota wall)
-        last_sec = con.execute("SELECT CAST((julianday('now') - julianday(MAX(sent_at))) * 86400 AS INT) s FROM send_log").fetchone()["s"]
-        if args.send and last_sec is not None and 0 <= last_sec < 3:
-            time.sleep(random.uniform(1.2, 2.6))
+    """
+    Natural human-paced DM/group reply with optional single-message quote (--quote),
+    group @mentions (--mention), and local image (--image).
+    """
+    text = getattr(args, "text", "") or ""
+    image_path = (getattr(args, "image", "") or "").strip()
+    if not text and not image_path:
+        out_json({
+            "ok": False,
+            "tab_role": "chat",
+            "error": "missing_text_and_image",
+            "detail": "请至少提供 --text（或 say 的文本）或 --image 本地图片路径。",
+        }, 2)
+
+    img_check = None
+    if image_path:
+        img_check = douyin_chat.validate_local_image(image_path)
+        if not img_check.get("ok"):
+            out_json({
+                "ok": False,
+                "tab_role": "chat",
+                "error": img_check.get("error") or "invalid_image",
+                "image": img_check,
+            }, 2)
+
+    gate_info = evaluate_chat_send_gates(args.chat, bool(args.send), text=text)
+    blocked_by = gate_info["blocked_by"]
+    last_sec = gate_info["last_sec"]
+    # Light human-like spacing only when firing back-to-back within 2.5s (no rigid hourly quota wall)
+    if args.send and not blocked_by and last_sec is not None and 0 <= last_sec < 3:
+        time.sleep(random.uniform(1.2, 2.6))
 
     mentions = [m for m in (getattr(args, "mention", None) or []) if (m or "").strip()]
     quote_query = (getattr(args, "quote", None) or "").strip()
 
-    cdp = connect(role="chat", bring_to_front=True)
+    cdp, chat_ensured = connect_chat_hydrated(bring_to_front=True)
     try:
         health = check_page_health(cdp)
         if not health["logged_in"] or health["captcha_detected"]:
@@ -1180,39 +1295,58 @@ def cmd_reply(args):
         if not opened.get("ok"):
             out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
 
+        # Dry-run image verification (NEVER calls DOM.setFileInputFiles when blocked_by is non-empty!)
+        image_dryrun_info = None
+        if image_path and blocked_by:
+            image_dryrun_info = douyin_chat.send_chat_image(cdp, img_check["path"], dry_run=True)
+            if not image_dryrun_info.get("ok"):
+                out_json({
+                    "ok": False,
+                    "tab_role": "chat",
+                    "error": image_dryrun_info.get("error") or "image_input_check_failed",
+                    "image": img_check,
+                    "image_check": image_dryrun_info,
+                    "blocked_by": blocked_by,
+                }, 4)
+
+        has_text_payload = bool(text or quote_query or mentions)
+
         quote_info = None
-        if quote_query:
-            quote_info = douyin_chat.quote_message_in_open_chat(cdp, args.chat, quote_query)
-            if not quote_info.get("ok"):
-                out_json({"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "blocked_by": blocked_by}, 4)
-
-        # Locate & verify focus on chat composer before typing
-        focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
-        if not focus_pre.get("found"):
-            if quote_info:
-                douyin_chat.clear_quote_bar(cdp)
-            out_json({"ok": False, "tab_role": "chat", "error": "chat_input_not_found", "blocked_by": blocked_by}, 1)
-        if not focus_pre.get("focused"):
-            if quote_info:
-                douyin_chat.clear_quote_bar(cdp)
-            out_json({"ok": False, "tab_role": "chat", "error": "chat_input_focus_failed", "blocked_by": blocked_by}, 1)
-
         mention_info = None
-        if mentions:
-            mention_info = douyin_chat.insert_group_mentions(cdp, mentions)
-            if not mention_info.get("ok"):
-                douyin_chat.clear_chat_composer(cdp)
-                if quote_info:
-                    douyin_chat.clear_quote_bar(cdp)
-                out_json({"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "blocked_by": blocked_by}, 4)
+        composer_preview = ""
 
-        cdp.call("Input.insertText", {"text": args.text})
-        # Natural human typing/review pause
-        time.sleep(min(2.6, 0.40 + len(args.text) * 0.03) + random.uniform(0.15, 0.55))
-
-        composer_preview = str(cdp.eval_js("""(document.querySelector('.messageEditorinputArea')?.innerText || '').replace(/\u200b/g, '').trim()""") or "")
-
+        # If dry-run, stage quote/mentions/text preview in composer (never image upload!) and clean up
         if blocked_by:
+            if has_text_payload:
+                if quote_query:
+                    quote_info = douyin_chat.quote_message_in_open_chat(cdp, args.chat, quote_query)
+                    if not quote_info.get("ok"):
+                        out_json({"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "blocked_by": blocked_by}, 4)
+
+                focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
+                if not focus_pre.get("found"):
+                    if quote_info:
+                        douyin_chat.clear_quote_bar(cdp)
+                    out_json({"ok": False, "tab_role": "chat", "error": "chat_input_not_found", "blocked_by": blocked_by}, 1)
+                if not focus_pre.get("focused"):
+                    if quote_info:
+                        douyin_chat.clear_quote_bar(cdp)
+                    out_json({"ok": False, "tab_role": "chat", "error": "chat_input_focus_failed", "blocked_by": blocked_by}, 1)
+
+                if mentions:
+                    mention_info = douyin_chat.insert_group_mentions(cdp, mentions)
+                    if not mention_info.get("ok"):
+                        douyin_chat.clear_chat_composer(cdp)
+                        if quote_info:
+                            douyin_chat.clear_quote_bar(cdp)
+                        out_json({"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "blocked_by": blocked_by}, 4)
+
+                if text:
+                    cdp.call("Input.insertText", {"text": text})
+                    time.sleep(min(2.6, 0.40 + len(text) * 0.03) + random.uniform(0.15, 0.55))
+
+                composer_preview = str(cdp.eval_js("""(document.querySelector('.messageEditorinputArea')?.innerText || '').replace(/\\u200b/g, '').trim()""") or "")
+
             cdp.bring_to_front()
             time.sleep(0.1)
             shot = "/tmp/douyin-dryrun.jpg"
@@ -1220,11 +1354,11 @@ def cmd_reply(args):
             Path(shot).write_bytes(base64.b64decode(res["data"]))
             cleaned_composer = False
             cleaned_quote = False
-            if not getattr(args, "keep_draft", False):
+            if has_text_payload and not getattr(args, "keep_draft", False):
                 cleaned_composer = douyin_chat.clear_chat_composer(cdp)
                 if quote_info:
                     cleaned_quote = douyin_chat.clear_quote_bar(cdp)
-            log_event("INFO", "reply_dryrun", f"chat={args.chat} blocked={blocked_by}")
+            log_event("INFO", "reply_dryrun", f"chat={args.chat} has_img={bool(image_path)} blocked={blocked_by}")
             out_json(cdpmod.sanitize_surrogates({
                 "ok": True,
                 "tab_role": "chat",
@@ -1232,62 +1366,361 @@ def cmd_reply(args):
                 "sent": False,
                 "blocked_by": blocked_by,
                 "chat": args.chat,
+                "image": img_check,
+                "image_input": (image_dryrun_info or {}).get("image_input"),
+                "image_staged": False,
                 "quote": quote_info,
                 "mentions": mention_info,
                 "composer_preview": composer_preview[:200],
-                "preview_chars": len(args.text),
+                "preview_chars": len(text),
                 "cleaned_up": {"composer": cleaned_composer, "quote_bar": cleaned_quote},
                 "screenshot": shot,
             }))
 
-        # Re-verify composer still has focus right before Enter (without clearing typed text)
-        focus_send = focus_chat_input(cdp, click=False, move_caret_end=True)
-        if not focus_send.get("focused"):
-            out_json({"ok": False, "tab_role": "chat", "error": "chat_input_lost_focus_before_send"}, 1)
-
-        # All 3 gates open -> send & verify via backend XHR + DOM read-back
+        # All 3 gates open -> LIVE SEND
         db_set("fsm_state", "SEND_VERIFY")
-        cdp.call("Network.enable")
-        cdp.events.clear()
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "windowsVirtualKeyCode": 13})
-        time.sleep(0.05)
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "windowsVirtualKeyCode": 13})
-        cdp.pump_events(2.0)
+        image_send_info = None
+        image_verified = True
+        if image_path:
+            image_send_info = douyin_chat.send_chat_image(cdp, img_check["path"], dry_run=False)
+            image_verified = bool(image_send_info.get("ok"))
+            if not image_verified and not has_text_payload:
+                db_set("fsm_state", "IDLE")
+                log_event("WARN", "reply_image_failed", f"chat={args.chat} err={image_send_info.get('error')}")
+                out_json(cdpmod.sanitize_surrogates({
+                    "ok": False,
+                    "tab_role": "chat",
+                    "dry_run": False,
+                    "sent": bool(image_send_info.get("sent")),
+                    "verified": False,
+                    "chat": args.chat,
+                    "image": img_check,
+                    "image_send": image_send_info,
+                    "error": image_send_info.get("error") or "image_send_unverified",
+                }), 3)
+            if has_text_payload:
+                time.sleep(random.uniform(0.6, 1.2))
 
-        # Douyin chat blurs/remounts composer after sending; restore focus cleanly for subsequent keyboard actions
-        focus_post = focus_chat_input(cdp, click=True, move_caret_end=True)
+        text_verified = True
+        focus_post: Dict[str, Any] = {}
+        send_xhrs: List[Dict[str, Any]] = []
+        dom_present: Optional[bool] = None
 
-        send_xhrs = []
-        for ev in cdp.events:
-            if ev.get("method") == "Network.responseReceived":
-                resp = ev["params"].get("response", {})
-                u = resp.get("url", "")
-                if any(k in u for k in ("send_message", "message/send", "/im/", "im_api")):
-                    send_xhrs.append({"status": resp.get("status"), "url": u.split("?")[0][-70:]})
+        if has_text_payload:
+            if quote_query:
+                quote_info = douyin_chat.quote_message_in_open_chat(cdp, args.chat, quote_query)
+                if not quote_info.get("ok"):
+                    db_set("fsm_state", "IDLE")
+                    out_json({"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "image_send": image_send_info}, 4)
 
-        text_json = json.dumps(args.text[:20])
-        dom_present = bool(cdp.eval_js(f"""(() => document.body.innerText.includes({text_json}))()"""))
-        http_ok = any(x.get("status") == 200 for x in send_xhrs) if send_xhrs else None
-        verified = bool(dom_present and (http_ok is True or http_ok is None))
+            focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
+            if not focus_pre.get("found"):
+                if quote_info:
+                    douyin_chat.clear_quote_bar(cdp)
+                db_set("fsm_state", "IDLE")
+                out_json({"ok": False, "tab_role": "chat", "error": "chat_input_not_found", "image_send": image_send_info}, 1)
+            if not focus_pre.get("focused"):
+                if quote_info:
+                    douyin_chat.clear_quote_bar(cdp)
+                db_set("fsm_state", "IDLE")
+                out_json({"ok": False, "tab_role": "chat", "error": "chat_input_focus_failed", "image_send": image_send_info}, 1)
 
+            if mentions:
+                mention_info = douyin_chat.insert_group_mentions(cdp, mentions)
+                if not mention_info.get("ok"):
+                    douyin_chat.clear_chat_composer(cdp)
+                    if quote_info:
+                        douyin_chat.clear_quote_bar(cdp)
+                    db_set("fsm_state", "IDLE")
+                    out_json({"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "image_send": image_send_info}, 4)
+
+            if text:
+                cdp.call("Input.insertText", {"text": text})
+                time.sleep(min(2.6, 0.40 + len(text) * 0.03) + random.uniform(0.15, 0.55))
+
+            focus_send = focus_chat_input(cdp, click=False, move_caret_end=True)
+            if not focus_send.get("focused"):
+                db_set("fsm_state", "IDLE")
+                out_json({"ok": False, "tab_role": "chat", "error": "chat_input_lost_focus_before_send", "image_send": image_send_info}, 1)
+
+            cdp.call("Network.enable")
+            cdp.events.clear()
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "windowsVirtualKeyCode": 13})
+            time.sleep(0.05)
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "windowsVirtualKeyCode": 13})
+            cdp.pump_events(2.0)
+
+            focus_post = focus_chat_input(cdp, click=True, move_caret_end=True)
+
+            for ev in cdp.events:
+                if ev.get("method") == "Network.responseReceived":
+                    resp = ev["params"].get("response", {})
+                    u = resp.get("url", "")
+                    if any(k in u for k in ("send_message", "message/send", "/im/", "im_api")):
+                        send_xhrs.append({"status": resp.get("status"), "url": u.split("?")[0][-70:]})
+
+            probe_text = text[:20] if text else (mentions[0][:20] if mentions else "")
+            if probe_text:
+                text_json = json.dumps(probe_text)
+                dom_present = bool(cdp.eval_js(f"""(() => document.body.innerText.includes({text_json}))()"""))
+            else:
+                dom_present = True
+            http_ok = any(x.get("status") == 200 for x in send_xhrs) if send_xhrs else None
+            text_verified = bool(dom_present and (http_ok is True or http_ok is None))
+
+        verified = bool(image_verified and text_verified)
         with db_conn() as con:
             con.execute("INSERT INTO send_log(chat_name) VALUES(?)", (args.chat,))
         db_set("fsm_state", "IDLE")
-        log_event("INFO", "reply_sent", f"chat={args.chat} verified={verified} xhr={len(send_xhrs)}")
-        out_json({
+        log_event("INFO", "reply_sent", f"chat={args.chat} has_img={bool(image_path)} verified={verified} xhr={len(send_xhrs)}")
+        out_json(cdpmod.sanitize_surrogates({
             "ok": verified,
             "tab_role": "chat",
+            "chat_tab_created": bool(chat_ensured.get("created", False)),
             "dry_run": False,
             "sent": True,
             "verified": verified,
-            "input_refocused": bool(focus_post.get("focused")),
+            "input_refocused": bool(focus_post.get("focused")) if has_text_payload else None,
             "dom_present": dom_present,
             "send_xhrs": send_xhrs[:8],
             "chat": args.chat,
+            "image": img_check,
+            "image_send": image_send_info,
             "quote": quote_info,
             "mentions": mention_info,
-        }, 0 if verified else 3)
+        }), 0 if verified else 3)
     finally:
+        cdp.close()
+
+
+def cmd_chat_react(args):
+    """React with an emoji to a specific message in a /chat conversation (default dry-run, --send executes)."""
+    t0 = time.time()
+    gate_info = evaluate_chat_send_gates(args.chat, bool(args.send))
+    blocked_by = gate_info["blocked_by"]
+
+    cdp, chat_ensured = connect_chat_hydrated(bring_to_front=True)
+    try:
+        health = check_page_health(cdp)
+        if not health["logged_in"] or health["captcha_detected"]:
+            out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 3)
+        if not is_chat_url(health["url"]):
+            out_json({"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health['url']}"}, 1)
+
+        opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
+        if not opened.get("ok"):
+            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
+
+        res = douyin_chat.react_to_message_in_open_chat(
+            cdp,
+            chat_name=args.chat,
+            target_query=args.target,
+            emoji_query=args.emoji,
+            dry_run=bool(blocked_by),
+        )
+        res["ms"] = round((time.time() - t0) * 1000, 1)
+        res["tab_role"] = "chat"
+        res["chat"] = args.chat
+        res["chat_tab_created"] = bool(chat_ensured.get("created", False))
+        if blocked_by:
+            res["blocked_by"] = blocked_by
+        log_event(
+            "INFO" if res.get("ok") else "WARN",
+            "chat_react_dryrun" if blocked_by else "chat_react",
+            f"chat={args.chat} target={args.target} emoji={args.emoji} ok={res.get('ok')}",
+        )
+        out_json(cdpmod.sanitize_surrogates(res), 0 if res.get("ok") else 4)
+    finally:
+        cdp.close()
+
+
+def cmd_chat_recall(args):
+    """Recall one of OUR OWN messages in a /chat conversation (default dry-run, --send executes)."""
+    t0 = time.time()
+    gate_info = evaluate_chat_send_gates(args.chat, bool(args.send))
+    blocked_by = gate_info["blocked_by"]
+
+    cdp, chat_ensured = connect_chat_hydrated(bring_to_front=True)
+    try:
+        health = check_page_health(cdp)
+        if not health["logged_in"] or health["captcha_detected"]:
+            out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 3)
+        if not is_chat_url(health["url"]):
+            out_json({"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health['url']}"}, 1)
+
+        opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
+        if not opened.get("ok"):
+            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
+
+        res = douyin_chat.recall_message_in_open_chat(
+            cdp,
+            chat_name=args.chat,
+            target_query=args.target,
+            dry_run=bool(blocked_by),
+        )
+        res["ms"] = round((time.time() - t0) * 1000, 1)
+        res["tab_role"] = "chat"
+        res["chat"] = args.chat
+        res["chat_tab_created"] = bool(chat_ensured.get("created", False))
+        if blocked_by:
+            res["blocked_by"] = blocked_by
+        log_event(
+            "INFO" if res.get("ok") else "WARN",
+            "chat_recall_dryrun" if blocked_by else "chat_recall",
+            f"chat={args.chat} target={args.target} ok={res.get('ok')} err={res.get('error', '')}",
+        )
+        exit_code = 0 if res.get("ok") else (2 if res.get("error") == "cannot_recall_other_users_message" else 4)
+        out_json(cdpmod.sanitize_surrogates(res), exit_code)
+    finally:
+        cdp.close()
+
+
+def cmd_dm_user(args):
+    """
+    Initiate a DM thread from a creator's profile (/user/<sec_uid>) while strictly preserving
+    dual-Tab isolation (NEVER leaves or navigates work Tab onto /chat).
+    """
+    t0 = time.time()
+    try:
+        profile_url = douyin_chat.normalize_dm_profile_url(args.target)
+    except ValueError as e:
+        out_json({"ok": False, "tab_role": "work", "error": str(e), "target": args.target}, 2)
+
+    cdp = connect(role="work", bring_to_front=True)
+    work_tid = cdp.target_id
+    should_park = not bool(getattr(args, "no_park", False))
+    try:
+        cdp.pause_media()
+        cdp.call("Page.navigate", {"url": profile_url})
+        time.sleep(max(0.8, float(getattr(args, "wait", 2.5))))
+        cdp.pause_media()
+
+        safety = cdpmod.check_safety(cdp)
+        if safety.get("captcha_detected") or safety.get("login_expired"):
+            cdpmod.log_safety_pause("dm_user_safety", f"url={safety.get('url')}")
+            out_json({"ok": False, "tab_role": "work", "fsm_state": "PAUSED_FOR_HUMAN", "safety": safety}, 3)
+
+        profile_title = str(cdp.eval_js("document.title || ''") or "").strip()
+        btn = douyin_chat.locate_profile_dm_button(cdp)
+        if not btn.get("found"):
+            out_json({
+                "ok": False,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "tab_role": "work",
+                "profile_url": profile_url,
+                "profile_title": profile_title,
+                "error": "profile_dm_button_not_found",
+            }, 4)
+
+        href = str(btn.get("href") or "").strip()
+        target_attr = str(btn.get("target_attr") or "").strip()
+        # Guard dual-Tab isolation: if button is a same-tab <a href="/chat...">, DO NOT navigate work Tab to /chat!
+        if href and is_chat_url(urllib.parse.urljoin("https://www.douyin.com", href)) and target_attr != "_blank":
+            dm_url = urllib.parse.urljoin("https://www.douyin.com", href)
+            chat_cdp, _ = connect_chat_hydrated(bring_to_front=True)
+            try:
+                chat_cdp.call("Page.navigate", {"url": dm_url})
+                _ensure_chat_tab(wait_hydrated=True, timeout=10.0)
+                cur_chat_title = str(chat_cdp.eval_js("document.title || ''") or "").strip()
+                cur_chat_url = str(chat_cdp.eval_js("location.href") or "").strip()
+            finally:
+                chat_cdp.close()
+            out_json(cdpmod.sanitize_surrogates({
+                "ok": True,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "tab_role": "chat",
+                "mode": "chat_tab_navigated",
+                "profile_url": profile_url,
+                "profile_title": profile_title,
+                "chat_url": cur_chat_url,
+                "chat_title": cur_chat_title,
+            }))
+
+        tabs_before = {t.get("id", "") for t in list_page_tabs()}
+        human_move_and_click(cdp, btn["x"], btn["y"])
+        time.sleep(1.5)
+
+        tabs_after = list_page_tabs()
+        new_tabs = [t for t in tabs_after if t.get("id", "") not in tabs_before]
+        new_chat_tabs = [t for t in new_tabs if is_chat_url(t.get("url", ""))]
+        work_url_after = str(cdp.eval_js("location.href") or "").strip()
+
+        # Check if an inline IM drawer opened on the profile page
+        drawer = douyin_chat.inspect_inline_dm_drawer(cdp) if not is_chat_url(work_url_after) else {"open": False}
+
+        # Enforce dual-Tab isolation if clicking 私信 navigated work Tab itself to /chat
+        if is_chat_url(work_url_after):
+            # Park work Tab back to about:blank FIRST so work_tid is no longer on /chat
+            # when connect_chat_hydrated() scans /json/list (prevents connecting to work_tid
+            # and then destroying it in finally).
+            cdpmod.park_work_and_refocus_chat(cdp, work_target_id=work_tid)
+            should_park = False
+            chat_cdp, _ = connect_chat_hydrated(bring_to_front=True)
+            try:
+                if work_url_after != chat_cdp.tab_url:
+                    chat_cdp.call("Page.navigate", {"url": work_url_after})
+                    _ensure_chat_tab(wait_hydrated=True, timeout=10.0)
+                cur_chat_title = str(chat_cdp.eval_js("document.title || ''") or "").strip()
+                cur_chat_url = str(chat_cdp.eval_js("location.href") or "").strip()
+            finally:
+                chat_cdp.close()
+            out_json(cdpmod.sanitize_surrogates({
+                "ok": True,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "tab_role": "chat",
+                "mode": "handed_off_to_chat_tab",
+                "profile_url": profile_url,
+                "profile_title": profile_title,
+                "chat_url": cur_chat_url,
+                "chat_title": cur_chat_title,
+            }))
+
+        if new_chat_tabs:
+            ntab = new_chat_tabs[0]
+            # Wait briefly for new /chat tab title & hand off cleanly
+            time.sleep(1.0)
+            refreshed = next((t for t in list_page_tabs() if t.get("id") == ntab.get("id")), ntab)
+            out_json(cdpmod.sanitize_surrogates({
+                "ok": True,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "tab_role": "chat",
+                "mode": "new_chat_tab_opened",
+                "profile_url": profile_url,
+                "profile_title": profile_title,
+                "chat_target_id": refreshed.get("id", ""),
+                "chat_url": refreshed.get("url", ""),
+                "chat_title": refreshed.get("title", ""),
+            }))
+
+        if drawer.get("open"):
+            out_json(cdpmod.sanitize_surrogates({
+                "ok": True,
+                "ms": round((time.time() - t0) * 1000, 1),
+                "tab_role": "work",
+                "mode": drawer.get("kind") or "im_dialog",
+                "profile_url": profile_url,
+                "profile_title": profile_title,
+                "drawer": drawer,
+                "note": "私信弹窗 [data-e2e=im-dialog] 已在个人主页打开（work Tab 未跳转 /chat）；如需继续发消息请传 --no-park 或切回 chat Tab。",
+            }))
+
+        toast = cdpmod.capture_visible_toast(cdp) if hasattr(cdpmod, "capture_visible_toast") else ""
+        out_json(cdpmod.sanitize_surrogates({
+            "ok": False,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": "work",
+            "profile_url": profile_url,
+            "profile_title": profile_title,
+            "dm_button": btn,
+            "toast_text": toast,
+            "error": "dm_thread_not_opened_after_click",
+        }), 4)
+    finally:
+        try:
+            if should_park:
+                cdpmod.park_work_and_refocus_chat(cdp, work_target_id=work_tid)
+        except Exception:
+            pass
         cdp.close()
 
 
@@ -1318,13 +1751,19 @@ def cmd_fsm(args):
         out_json({"ok": True, "added_chat": args.value})
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Fast raw-CDP Douyin Web control CLI (dual-Tab isolated)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_status = sub.add_parser("status", help="状态体检（默认检查 chat Tab，不新建标签）")
+    p_status = sub.add_parser("status", help="状态体检（默认检查 chat Tab，不新建标签；可选 --ensure-chat 自愈）")
     p_status.add_argument("--tab", choices=["chat", "work"], default="chat")
+    p_status.add_argument("--ensure-chat", action="store_true", default=False, help="体检前若 chat Tab 缺失则自动创建并等待水合")
     p_status.set_defaults(fn=cmd_status)
+
+    p_echat = sub.add_parser("ensure-chat", help="确保 /chat Tab 存在并完成 DOM 水合（返回 created/hydrated/target_id/url）")
+    p_echat.add_argument("--timeout", type=float, default=12.0, help="等待 /chat DOM 水合超时秒数（默认 12.0）")
+    p_echat.add_argument("--no-wait-hydrated", dest="wait_hydrated", action="store_false", default=True, help="仅确保标签页存在，不等待 DOM 水合")
+    p_echat.set_defaults(fn=cmd_ensure_chat)
 
     p_snap = sub.add_parser("snapshot", help="无障碍树快照并保存按 Tab 隔离的 @eN 引用（默认 work Tab）")
     p_snap.add_argument("--tab", choices=["chat", "work"], default="work")
@@ -1384,32 +1823,57 @@ def main():
     p_shot.add_argument("--quality", type=int, default=70)
     p_shot.set_defaults(fn=cmd_screenshot)
 
-    p_inbox = sub.add_parser("check-inbox", help="只读巡检私信（强制绑定 chat Tab）")
+    p_inbox = sub.add_parser("check-inbox", help="只读巡检私信（强制绑定 chat Tab，缺失自动水合恢复）")
     p_inbox.add_argument("--park-after", action="store_true", default=True)
     p_inbox.set_defaults(fn=cmd_check_inbox)
 
     p_rchat = sub.add_parser("read-chat", help="只读提取指定私聊/群聊最近消息、msg_id 与分享作品链接（chat Tab）")
     p_rchat.add_argument("chat", help="会话名称（如 示例群聊）")
-    p_rchat.add_argument("--limit", type=int, default=15, help="读取最近消息条数（默认 15）")
+    p_rchat.add_argument("--limit", type=int, default=None, help="读取最近消息条数（默认 15；指定 --scroll-up 时默认最多返回 200 条已加载消息）")
+    p_rchat.add_argument("--scroll-up", type=int, default=0, help="向上惯性滚动加载更多历史消息的步数（0-10，默认 0）")
     p_rchat.set_defaults(fn=cmd_read_chat)
 
-    p_reply = sub.add_parser("reply", help="私聊/群聊回复（支持 --quote 引用单条消息与 --mention 群聊艾特人，默认 dry-run）")
+    p_reply = sub.add_parser("reply", help="私聊/群聊回复（支持 --text、--image 发图、--quote 引用与 --mention 艾特，默认 dry-run）")
     p_reply.add_argument("--chat", required=True)
-    p_reply.add_argument("--text", required=True)
-    p_reply.add_argument("--quote", default="", help="引用单条消息（传 read-chat 返回的 msg_id、消息片段、last 或 last_other；私聊/群聊通用）")
+    p_reply.add_argument("--text", default="", help="回复文本内容（可与 --image 同时使用，或仅传 --image）")
+    p_reply.add_argument("--image", default="", help="发送本地图片路径（.jpg/.jpeg/.png/.webp/.gif，<=20MB；dry-run 绝不自动上传）")
+    p_reply.add_argument("--quote", default="", help="引用单条消息（传 read-chat 返回的 msg_id、消息片段、last、last_other 或 last_me）")
     p_reply.add_argument("--mention", action="append", default=[], help="群聊艾特指定成员昵称（可重复传多次）")
     p_reply.add_argument("--keep-draft", action="store_true", default=False, help="dry-run 后保留草稿与引用栏不清空")
     p_reply.add_argument("--send", action="store_true")
     p_reply.set_defaults(fn=cmd_reply)
 
-    p_say = sub.add_parser("say", help="便捷直接发送私聊/群聊（支持 --quote 引用单条与 --mention 群聊艾特人，敏感词拦截 + 后端验真）")
+    p_say = sub.add_parser("say", help="便捷直接发送私聊/群聊（支持文本与 --image 发图、--quote、--mention，三道闸 + 后端验真）")
     p_say.add_argument("chat")
-    p_say.add_argument("text")
-    p_say.add_argument("--quote", default="", help="引用单条消息（msg_id / 消息片段 / last / last_other；私聊/群聊通用）")
+    p_say.add_argument("text", nargs="?", default="", help="回复文本内容（传 --image 时可省略）")
+    p_say.add_argument("--image", default="", help="发送本地图片路径（.jpg/.jpeg/.png/.webp/.gif，<=20MB）")
+    p_say.add_argument("--quote", default="", help="引用单条消息（msg_id / 消息片段 / last / last_other / last_me）")
     p_say.add_argument("--mention", action="append", default=[], help="群聊艾特指定成员昵称（可重复传多次）")
     p_say.set_defaults(fn=cmd_reply, send=True)
 
-    douyin_read.register_read_subparser(sub)
+    p_creact = sub.add_parser("chat-react", help="对私聊/群聊中单条消息进行表情回应（右键气泡，默认 dry-run，--send 执行）")
+    p_creact.add_argument("chat", help="会话名称")
+    p_creact.add_argument("--target", default="last_other", help="目标消息（msg_id / 片段 / last / last_other / last_me，默认 last_other）")
+    p_creact.add_argument("--emoji", required=True, help="表情名称或别名（如 赞/爱心/笑哭/like/heart/👍）")
+    p_creact.add_argument("--send", action="store_true", default=False, help="真实执行点击（仍受 send.env 与白名单门禁保护）")
+    p_creact.set_defaults(fn=cmd_chat_react)
+
+    p_crecall = sub.add_parser("chat-recall", help="撤回自己在私聊/群聊中发出的消息（仅允许撤回本人消息，默认 dry-run，--send 执行）")
+    p_crecall.add_argument("chat", help="会话名称")
+    p_crecall.add_argument("--target", default="last_me", help="目标消息（msg_id / 片段 / last_me，默认 last_me）")
+    p_crecall.add_argument("--send", action="store_true", default=False, help="真实执行撤回（仍受 send.env 与白名单门禁保护）")
+    p_crecall.set_defaults(fn=cmd_chat_recall)
+
+    p_dm = sub.add_parser("dm-user", help="从创作者主页发起私信会话（严守双 Tab 隔离，绝不让 work Tab 停留在 /chat）")
+    p_dm.add_argument("target", help="创作者 sec_uid 或 /user/... 主页 URL")
+    p_dm.add_argument("--wait", type=float, default=2.5, help="主页加载等待秒数（默认 2.5）")
+    p_dm.add_argument("--no-park", action="store_true", default=False, help="结束后不自动停泊 work Tab（仅当未跳转到 /chat 时生效）")
+    p_dm.set_defaults(fn=cmd_dm_user)
+
+    if hasattr(douyin_read, "register_read_subparsers"):
+        douyin_read.register_read_subparsers(sub)
+    else:
+        douyin_read.register_read_subparser(sub)
     douyin_comment.register_comment_subparser(sub)
     douyin_react.register_react_subparsers(sub)
     douyin_browse.register_browse_subparsers(sub)
@@ -1419,6 +1883,11 @@ def main():
     p_fsm.add_argument("value", nargs="?", default="")
     p_fsm.set_defaults(fn=cmd_fsm)
 
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     args.fn(args)
 

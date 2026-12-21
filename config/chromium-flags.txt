@@ -24,4 +24,4 @@
 --lang=zh-CN
 --accept-lang=zh-CN,zh
 --password-store=basic
-https://www.douyin.com/user/self
+https://www.douyin.com/chat
