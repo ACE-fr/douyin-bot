@@ -269,6 +269,67 @@ class TestDouyinChatPure(unittest.TestCase):
         with self.assertRaises(ValueError):
             dchat.normalize_dm_profile_url("https://example.com/user/abc")
 
+    def test_format_chat_timestamp_variants(self):
+        # 10-digit epoch sec & 13-digit epoch ms (int and string, matching ext['s:server_message_create_time'])
+        ts_sec = dchat.format_chat_timestamp(1766304000)
+        ts_ms = dchat.format_chat_timestamp(1766304000123)
+        ts_str_ms = dchat.format_chat_timestamp("1766304000123")
+        self.assertRegex(ts_sec, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        self.assertEqual(ts_sec, ts_ms)
+        self.assertEqual(ts_sec, ts_str_ms)
+        # ISO string
+        ts_iso = dchat.format_chat_timestamp("2026-12-21T10:15:30.000Z")
+        self.assertRegex(ts_iso, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        # Plain local string
+        self.assertEqual(dchat.format_chat_timestamp("2026-12-21 18:15:30"), "2026-12-21 18:15:30")
+        # Missing / invalid / boolean
+        self.assertEqual(dchat.format_chat_timestamp(None), "")
+        self.assertEqual(dchat.format_chat_timestamp(""), "")
+        self.assertEqual(dchat.format_chat_timestamp(0), "")
+        self.assertEqual(dchat.format_chat_timestamp(True), "")
+
+    def test_resolve_chat_messages_group_sender_and_timestamps_bug8(self):
+        # Newest-first raw_items (mimicking column-reverse boxes[0..4]):
+        # - box 0: consecutive message from member A (sender_dom="", sender_id="100001"), time_dom=""
+        # - box 1: unmapped group member B (sender_dom="", sender_id="100002") -> must NOT become group name!
+        # - box 2: unmapped group member with no sender_id -> must become "unknown", NEVER group name!
+        # - box 3: own message (is_from_me=True, sender_dom="") -> "我"
+        # - box 4 (OUTSIDE limit=4!): first bubble of member A burst carrying sender_dom="示例成员A"
+        raw_group = [
+            {"box_idx": 0, "msg_id": "7000000000000000505", "sender_dom": "", "sender_id": "100001", "is_from_me": False, "created_at": "1766304120000", "time_dom": "", "kind": "text", "text": "连续第二句"},
+            {"box_idx": 1, "msg_id": "7000000000000000504", "sender_dom": "", "sender_id": "100002", "is_from_me": False, "created_at": 1766304060000, "time_dom": "", "kind": "text", "text": "未出现在前排的成员"},
+            {"box_idx": 2, "msg_id": "7000000000000000503", "sender_dom": "", "sender_id": "", "is_from_me": False, "created_at": None, "time_dom": "18:00", "kind": "text", "text": "匿名特殊气泡"},
+            {"box_idx": 3, "msg_id": "7000000000000000502", "sender_dom": "", "sender_id": "999999", "is_from_me": True, "created_at": 1766304010000, "time_dom": "", "kind": "text", "text": "我发的回复"},
+            {"box_idx": 4, "msg_id": "7000000000000000501", "sender_dom": "示例成员A", "sender_id": "100001", "is_from_me": False, "created_at": 1766304000000, "time_dom": "17:58", "kind": "text", "text": "第一句"},
+        ]
+        res = dchat.resolve_chat_messages(raw_group, chat_name="示例群聊", is_group=True, limit=4)
+        self.assertTrue(res["is_group"])
+        msgs = res["messages"]
+        self.assertEqual(len(msgs), 4)
+        # Chronological oldest -> newest: box 3, 2, 1, 0
+        self.assertEqual(msgs[0]["sender"], "我")
+        self.assertRegex(msgs[0]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        self.assertEqual(msgs[1]["sender"], "unknown")
+        self.assertEqual(msgs[1]["time"], "18:00")
+        self.assertEqual(msgs[2]["sender"], "user:100002")
+        self.assertRegex(msgs[2]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        # Consecutive bubble mapped from box 4 outside limit!
+        self.assertEqual(msgs[3]["sender"], "示例成员A")
+        self.assertEqual(msgs[3]["sender_id"], "100001")
+        self.assertRegex(msgs[3]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        # CRITICAL: group name MUST NEVER appear as sender in a group chat
+        for m in msgs:
+            self.assertNotEqual(m["sender"], "示例群聊")
+
+        # 1-on-1 DM: peer message without sender_dom still resolves cleanly to chat_name
+        raw_dm = [
+            {"box_idx": 0, "msg_id": "7000000000000000601", "sender_dom": "", "sender_id": "200001", "is_from_me": False, "created_at": 1766304000000, "time_dom": "", "kind": "text", "text": "私聊消息"},
+        ]
+        res_dm = dchat.resolve_chat_messages(raw_dm, chat_name="示例好友", is_group=False, limit=5)
+        self.assertFalse(res_dm["is_group"])
+        self.assertEqual(res_dm["messages"][0]["sender"], "示例好友")
+        self.assertRegex(res_dm["messages"][0]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
 
 class _FakeCDP:
     """Minimal mocked CDP client recording calls for offline behavior verification."""
@@ -367,6 +428,42 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             self.assertEqual(len(set_calls), 1)
             self.assertEqual(set_calls[0][1]["nodeId"], 42)
             self.assertEqual(set_calls[0][1]["files"], [str(img.resolve())])
+
+    def test_collect_chat_messages_js_never_uses_is_my_message_bug8(self):
+        captured_js = []
+        cdp = _FakeCDP(
+            eval_side_effects=[
+                lambda expr: (captured_js.append(expr) or {
+                    "ok": True,
+                    "title": "示例群聊",
+                    "is_group": True,
+                    "member_map": {"100001": "示例成员A"},
+                    "total_dom_boxes": 1,
+                    "items": [
+                        {
+                            "box_idx": 0,
+                            "msg_id": "7000000000000000701",
+                            "sender_dom": "",
+                            "sender_id": "100001",
+                            "is_from_me": False,
+                            "created_at": "1766304120000",
+                            "time_dom": "",
+                            "kind": "text",
+                            "text": "测试",
+                        }
+                    ],
+                })
+            ]
+        )
+        res = dchat.collect_chat_messages(cdp, "示例群聊", limit=5)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured_js), 1)
+        # Bug 8 regression: must NEVER read m.isMyMessage (true even on other members' messages on live Douyin Web!)
+        self.assertNotIn("isMyMessage", captured_js[0])
+        self.assertIn("isFromMe", captured_js[0])
+        self.assertIn("s:server_message_create_time", captured_js[0])
+        self.assertEqual(res["messages"][0]["sender"], "示例成员A")
+        self.assertRegex(res["messages"][0]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
     @mock.patch("douyin_chat.time.sleep", return_value=None)
     def test_scroll_chat_history_up_loads_more_chronologically(self, _sleep):
@@ -759,6 +856,57 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
             [("park_work", "WORK_TID_1"), ("connect_chat_hydrated", True)],
         )
 
+    def test_check_page_health_delegates_cookie_retry_and_visible_modal_bug6(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            _init_temp_state_db(db_path)
+            # Attempt 1 empty cookies, attempt 2 has sessionid; loginModal=False -> stays logged_in, NOT paused
+            cookie_responses = iter([
+                {"cookies": []},
+                {"cookies": [{"name": "sessionid", "value": "x"}]},
+            ])
+            cdp = _FakeCDP(
+                eval_side_effects=[
+                    {
+                        "url": "https://www.douyin.com/search/python?type=user",
+                        "title": "搜索",
+                        "hasCaptchaText": False,
+                        "visibleCaptchaBoxes": 0,
+                        "loginModal": False,
+                        "videoCount": 0,
+                        "playingVideos": 0,
+                    }
+                ],
+                call_responses={"Network.getCookies": lambda _p: next(cookie_responses)},
+            )
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(cdpmod.time, "sleep", return_value=None):
+                health = self.ctl.check_page_health(cdp)
+                self.assertTrue(health["logged_in"])
+                self.assertTrue(health["has_login_cookie"])
+                self.assertFalse(health["captcha_detected"])
+                self.assertEqual(self.ctl.db_get("fsm_state", "IDLE"), "IDLE")
+
+            # Visible blocking loginModal=True pauses FSM even with cookie
+            cdp2 = _FakeCDP(
+                eval_side_effects=[
+                    {
+                        "url": "https://www.douyin.com/chat",
+                        "title": "抖音",
+                        "hasCaptchaText": False,
+                        "visibleCaptchaBoxes": 0,
+                        "loginModal": True,
+                        "videoCount": 0,
+                        "playingVideos": 0,
+                    }
+                ],
+                call_responses={"Network.getCookies": {"cookies": [{"name": "sessionid", "value": "x"}]}},
+            )
+            with mock.patch.object(self.ctl, "STATE_DB", db_path):
+                health2 = self.ctl.check_page_health(cdp2)
+                self.assertFalse(health2["logged_in"])
+                self.assertEqual(self.ctl.db_get("fsm_state", "IDLE"), "PAUSED_FOR_HUMAN")
+
     def test_cli_parser_registration_smoke(self):
         parser = self.ctl.build_parser()
 
@@ -809,13 +957,34 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
         self.assertTrue(a_comments.with_replies)
         self.assertEqual(a_comments.replies_of, "7000000000000000010")
 
-        a_comment_reply = parser.parse_args(["comment", "7000000000000000001", "--text", "赞同", "--reply-to", "7000000000000000010"])
+        a_comment_reply = parser.parse_args([
+            "comment", "7000000000000000001", "--text", "赞同",
+            "--reply-to", "7000000000000000010", "--type", "article", "--timeout", "30", "--heartbeat", "5",
+        ])
         self.assertEqual(a_comment_reply.reply_to, "7000000000000000010")
+        self.assertEqual(a_comment_reply.type, "article")
+        self.assertEqual(a_comment_reply.timeout, 30.0)
+        self.assertEqual(a_comment_reply.heartbeat, 5.0)
         self.assertFalse(a_comment_reply.send)
 
-        a_clike = parser.parse_args(["comment-like", "7000000000000000001", "--cid", "7000000000000000010", "--task-id", "t1"])
+        a_clike = parser.parse_args([
+            "comment-like", "7000000000000000001", "--cid", "7000000000000000010",
+            "--task-id", "t1", "--type", "article", "--timeout", "30", "--heartbeat", "4",
+        ])
         self.assertEqual(a_clike.cid, "7000000000000000010")
+        self.assertEqual(a_clike.type, "article")
+        self.assertEqual(a_clike.timeout, 30.0)
+        self.assertEqual(a_clike.heartbeat, 4.0)
         self.assertFalse(a_clike.send)
+
+        a_like_art = parser.parse_args(["like", "7000000000000000001", "--type", "article"])
+        self.assertEqual(a_like_art.type, "article")
+
+        a_fav_art = parser.parse_args(["favorite", "7000000000000000001", "--type", "article"])
+        self.assertEqual(a_fav_art.type, "article")
+
+        a_eng_art = parser.parse_args(["engage", "7000000000000000001", "--like", "--type", "article"])
+        self.assertEqual(a_eng_art.type, "article")
 
         a_search_user = parser.parse_args(["search", "测试用户", "--type", "user", "--limit", "5"])
         self.assertEqual(a_search_user.search_type, "user")

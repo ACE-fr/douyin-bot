@@ -49,6 +49,61 @@ NETWORK_ENABLE_PARAMS: Dict[str, int] = {
     "maxTotalBufferSize": 8 * 1024 * 1024,
     "maxResourceBufferSize": 2 * 1024 * 1024,
 }
+LOGIN_COOKIE_NAMES = frozenset({"sessionid", "sessionid_ss", "sid_tt", "uid_tt"})
+
+# Reusable JS IIFE detecting an actual visible, viewport-overlaying login dialog/modal.
+# Never triggers on background/footer/search-card/chat text when cookies are present.
+VISIBLE_LOGIN_MODAL_JS = """(() => {
+    const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+    const loginRe = /扫码登录|验证码登录|手机号登录|密码登录|一键登录|登录后免费畅享|登录后即可/;
+    const modalSels = [
+        '[role="dialog"]',
+        '[aria-modal="true"]',
+        '[id*="login-full"]',
+        '[id*="login_modal"]',
+        '[class*="login-modal"]',
+        '[class*="loginModal"]',
+        '[class*="LoginModal"]',
+        '[class*="login-guide"]',
+        '[class*="loginGuide"]',
+        '[class*="web-login"]',
+        '.semi-modal',
+        '[class*="modal-mask"]',
+    ].join(',');
+    const nodes = [...document.querySelectorAll(modalSels)];
+    for (const el of nodes) {
+        if (el.closest('.search-result-card, [data-e2e="comment-list"], [data-e2e="comment-item"], .messageMessageListlist')) {
+            continue;
+        }
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.1) continue;
+        if (cs.pointerEvents === 'none') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 200 || r.height < 160) continue;
+        if (r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh) continue;
+        let isOverlay = el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true';
+        let cur = el;
+        while (cur && cur !== document.body && cur !== document.documentElement && !isOverlay) {
+            const ccs = getComputedStyle(cur);
+            const zi = parseInt(ccs.zIndex || '0', 10);
+            if (ccs.position === 'fixed' || (ccs.position === 'absolute' && zi >= 50) || zi >= 100) {
+                isOverlay = true;
+                break;
+            }
+            cur = cur.parentElement;
+        }
+        if (!isOverlay) continue;
+        const txt = Array.from(String(el.innerText || '')).slice(0, 600).join('');
+        if (!loginRe.test(txt)) continue;
+        const cx = Math.min(vw - 2, Math.max(2, (Math.max(0, r.left) + Math.min(vw, r.right)) / 2));
+        const cy = Math.min(vh - 2, Math.max(2, (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2));
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && (hit === el || el.contains(hit))) {
+            return true;
+        }
+    }
+    return false;
+})()"""
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERR = 1
@@ -1160,33 +1215,31 @@ def ensure_chat_tab(
 
     hydrated = False
     safety_hit = False
-    probe_js = """(() => {
+    probe_js = f"""(() => {{
         const readyState = document.readyState || '';
         const href = location.href || '';
         const isChatPath = location.pathname === '/chat' || location.pathname.startsWith('/chat/');
         const body = document.body ? Array.from(String(document.body.innerText || '')).slice(0, 3000).join('') : '';
         const hasCaptcha = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证|验证后继续访问/.test(body);
-        const hasLoginModal = /扫码登录|验证码登录|登录后免费畅享/.test(body)
-            && !document.querySelector('[data-e2e=user-info]')
-            && !document.querySelector('.messageMessageListlist');
+        const hasLoginModal = Boolean({VISIBLE_LOGIN_MODAL_JS});
         const hasMsgList = Boolean(document.querySelector('.messageMessageListlist, [class*="messageList"], [class*="MessageList"]'));
         const hasComposer = Boolean(document.querySelector('.messageEditorinputArea, [contenteditable="true"], textarea'));
         const hasConvContainer = Boolean(document.querySelector('[class*="conversation"], [class*="Conversation"], [class*="chat-list"], [class*="ChatList"], [class*="im-panel"], [class*="session"]'));
         let layoutReady = Boolean(hasMsgList || hasComposer || hasConvContainer);
-        if (!layoutReady) {
-            layoutReady = [...document.querySelectorAll('div,li')].some(e => {
+        if (!layoutReady) {{
+            layoutReady = [...document.querySelectorAll('div,li')].some(e => {{
                 const r = e.getBoundingClientRect();
                 return r.left >= 0 && r.left < 360 && r.top >= 40 && r.width >= 160 && r.height >= 44 && r.height <= 110 && (e.innerText || '').trim().length > 0;
-            });
-        }
-        return {
+            }});
+        }}
+        return {{
             ready_state: readyState,
             url: href,
             is_chat_path: isChatPath,
             layout_ready: layoutReady,
             safety_hit: Boolean(hasCaptcha || hasLoginModal),
-        };
-    })()"""
+        }};
+    }})()"""
 
     deadline = time.time() + max(0.1, float(timeout))
     sleep_step = max(0.01, float(poll_interval))
@@ -1464,13 +1517,20 @@ def scroll_to_comment_section(cdp: CDPClient) -> Dict[str, Any]:
     """
     Scroll /video/ detail page to hydrate comment section.
     Handles Douyin's real inner scroll container (.parent-route-container.route-scroll-container)
-    instead of relying solely on window.scrollTo.
+    instead of relying solely on window.scrollTo, and skips 0x0 hidden DOM copies.
     """
     res = cdp.eval_js("""(() => {
-        const el = document.querySelector('#comment-input-container .comment-input-inner-container')
-            || document.querySelector('#comment-input-container')
-            || document.querySelector('[data-e2e="comment-list"]')
-            || [...document.querySelectorAll('.comment-input-inner-container')].find(e => e.getBoundingClientRect().width >= 120);
+        const isVis = (e, minW, minH) => {
+            if (!e) return false;
+            const cs = getComputedStyle(e);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+            const r = e.getBoundingClientRect();
+            return r.width >= minW && r.height >= minH;
+        };
+        const el = [...document.querySelectorAll('#comment-input-container .comment-input-inner-container')].find(e => isVis(e, 120, 20))
+            || [...document.querySelectorAll('#comment-input-container')].find(e => isVis(e, 120, 20))
+            || [...document.querySelectorAll('[data-e2e="comment-list"]')].find(e => isVis(e, 100, 80))
+            || [...document.querySelectorAll('.comment-input-inner-container')].find(e => isVis(e, 120, 20));
         if (el) {
             el.scrollIntoView({block: 'center', inline: 'nearest'});
             return {scrolled: true, method: 'scrollIntoView'};
@@ -1517,7 +1577,16 @@ def human_scroll(
         const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
         let sc = null;
         if ({sel_js}) {{
-            const t = document.querySelector({sel_js});
+            const matches = [...document.querySelectorAll({sel_js})];
+            const visMatches = matches.filter(e => {{
+                const cs = getComputedStyle(e);
+                const r = e.getBoundingClientRect();
+                return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0 && r.width > 20 && r.height > 20;
+            }}).sort((a, b) => {{
+                const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+                return (rb.width * rb.height) - (ra.width * ra.height);
+            }});
+            const t = visMatches[0] || null;
             if (t) {{
                 let cur = t;
                 while (cur && cur !== document.body) {{
@@ -1622,45 +1691,79 @@ def human_scroll(
 # Shared Safety & Playback Stop Helpers
 # ---------------------------------------------------------------------------
 
-def check_safety(cdp: CDPClient) -> Dict[str, Any]:
-    try:
-        cookies_res = cdp.call("Network.getCookies", {"urls": ["https://www.douyin.com"]}, timeout=5.0)
-        names = {c.get("name", "") for c in cookies_res.get("cookies", [])}
-        has_login = any(k in names for k in ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"))
-    except Exception:
-        has_login = True
+def check_login_cookies(
+    cdp: Any,
+    retry_delay: float = 0.4,
+    fail_open: Optional[bool] = True,
+) -> Optional[bool]:
+    """
+    Check Douyin login cookies via CDP Network.getCookies.
+    Retries once after retry_delay if cookies transiently come back empty/missing
+    to avoid false login_expired pauses during page navigations.
+    """
+    def _probe_once() -> Tuple[Optional[bool], bool]:
+        try:
+            cookies_res = cdp.call(
+                "Network.getCookies",
+                {"urls": ["https://www.douyin.com"]},
+                timeout=5.0,
+            )
+            cookies = (cookies_res or {}).get("cookies")
+            if not isinstance(cookies, list):
+                return fail_open, False
+            names = {str(c.get("name") or "") for c in cookies if isinstance(c, dict)}
+            return any(k in names for k in LOGIN_COOKIE_NAMES), True
+        except Exception:
+            return fail_open, False
 
-    info = cdp.eval_js("""(() => {
+    has_login, ok = _probe_once()
+    if has_login or not ok:
+        return has_login
+    if retry_delay > 0:
+        time.sleep(retry_delay)
+    has_login_retry, _ = _probe_once()
+    return has_login_retry
+
+
+def check_safety(cdp: CDPClient, cookie_retry_delay: float = 0.4) -> Dict[str, Any]:
+    has_login = bool(check_login_cookies(cdp, retry_delay=cookie_retry_delay, fail_open=True))
+
+    info = cdp.eval_js(f"""(() => {{
         const body = document.body ? Array.from(String(document.body.innerText || '')).slice(0, 4000).join('') : "";
         const hasCaptchaText = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证|验证后继续访问/.test(body);
         const visibleCaptchaBoxes = [...document.querySelectorAll("[class*=captcha],[id*=captcha],[class*=verify],[id*=secsdk]")]
-            .filter(e => {
+            .filter(e => {{
                 const r = e.getBoundingClientRect();
                 const cs = getComputedStyle(e);
                 return r.width > 120 && r.height > 120 && cs.visibility !== "hidden" && cs.display !== "none" && parseFloat(cs.opacity || "1") > 0;
-            }).length;
-        const loginBlocking = (/扫码登录|验证码登录|登录后免费畅享/.test(body)) &&
-            !document.querySelector("[data-e2e=user-info]") &&
-            !document.querySelector("[data-e2e=player-container]") &&
-            !document.querySelector("video") &&
-            !document.querySelector(".messageMessageListlist");
-        const unavailable = /你要观看的视频不存在|该作品已被删除|作品已删除|当前视频暂无法观看|私密账号|设为私密/.test(body);
-        return {
+            }}).length;
+        const visibleLoginModal = Boolean({VISIBLE_LOGIN_MODAL_JS});
+        const loginBlocking = visibleLoginModal;
+        const unavailable = /你要观看的视频不存在|该作品已被删除|作品已删除|当前视频暂无法观看|私密账号|设为私密|该内容已被删除|文章不存在/.test(body);
+        return {{
             url: location.href,
             title: Array.from(String(document.title || '')).slice(0, 80).join(''),
             hasCaptchaText,
             visibleCaptchaBoxes,
+            visibleLoginModal,
             loginBlocking,
             unavailable,
-        };
-    })()""") or {}
+        }};
+    }})()""") or {}
 
     captcha = bool(info.get("hasCaptchaText") or (info.get("visibleCaptchaBoxes") or 0) > 0)
-    login_expired = (not has_login) or bool(info.get("loginBlocking"))
+    if "visibleLoginModal" in info:
+        visible_login_modal = bool(info.get("visibleLoginModal"))
+    else:
+        visible_login_modal = bool(info.get("loginBlocking"))
+    # When login cookies are present, only a real visible viewport-overlaying login modal
+    # should declare login_expired (never background/footer/search-result page text).
+    login_expired = (not has_login) or visible_login_modal
     return {
         "has_login_cookie": has_login,
         "captcha_detected": captcha,
         "login_expired": login_expired,
+        "visible_login_modal": visible_login_modal,
         "unavailable": bool(info.get("unavailable")),
         "url": info.get("url") or "",
         "title": info.get("title") or "",

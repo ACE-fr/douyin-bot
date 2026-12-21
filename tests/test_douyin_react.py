@@ -1228,5 +1228,274 @@ class TestErrorTranslationAndCommentLike(unittest.TestCase):
         self.assertEqual(da.get_action("t-cl-rej", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path)["status"], da.STATUS_FAILED_DEFINITE)
 
 
+def _article_dom_snap(action_type: str, active: bool = False, aweme_id: str = "7000000000000000009", missing_collect_anchor: bool = False) -> dict:
+    """Synthetic /article/ DOM snapshot matching live Pi DOM (hidden 0x0 e2e anchors + 3-item detail bar: like/comment/share)."""
+    spec = dr.get_action_spec(action_type)
+    e2e_state = spec["state_active"] if active else spec["state_inactive"]
+    state_cands = []
+    if not (action_type == "favorite" and missing_collect_anchor):
+        state_cands = [{
+            "idx": 0,
+            "e2e": spec["e2e_attr"],
+            "e2e_state": e2e_state,
+            "text": "1" if active else ("赞" if action_type == "like" else "收藏"),
+            "in_feed_active": False,
+            "feed_active_vid": None,
+            "in_note_detail": False,
+            "display": "block",
+            "visibility": "visible",
+            "opacity": "1",
+            "rect": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0, "top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0},
+            "svg_rect": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0},
+            "svg_viewbox": "",
+            "svg_path_count": 0,
+            "svg_fills": [],
+            "is_lottie": False,
+        }]
+    return {
+        "viewport": {"width": 1280.0, "height": 720.0},
+        "state_candidates": state_cands,
+        "detail_bar": {
+            "exists": True,
+            "aweme_id_attr": aweme_id,
+            "has_share_anchor": True,
+            "share_idx": 2,
+            "items": [
+                {
+                    "idx": 0, "e2e": None, "text": "2", "display": "flex", "visibility": "visible", "opacity": "1",
+                    "rect": {"x": 160.0, "y": 500.0, "width": 52.0, "height": 46.0, "top": 500.0, "bottom": 546.0, "left": 160.0, "right": 212.0},
+                    "svg_rect": {"x": 160.0, "y": 500.0, "width": 42.0, "height": 42.0, "top": 500.0, "bottom": 542.0, "left": 160.0, "right": 202.0},
+                    "svg_viewbox": "0 0 90 94",
+                },
+                {
+                    "idx": 1, "e2e": None, "text": "3", "display": "flex", "visibility": "visible", "opacity": "1",
+                    "rect": {"x": 235.0, "y": 500.0, "width": 52.0, "height": 46.0, "top": 500.0, "bottom": 546.0, "left": 235.0, "right": 287.0},
+                    "svg_rect": {"x": 235.0, "y": 500.0, "width": 42.0, "height": 42.0, "top": 500.0, "bottom": 542.0, "left": 235.0, "right": 277.0},
+                    "svg_viewbox": "0 0 99 99",
+                },
+                {
+                    "idx": 2, "e2e": "video-share-icon-container", "text": "分享", "display": "flex", "visibility": "visible", "opacity": "1",
+                    "rect": {"x": 310.0, "y": 500.0, "width": 60.0, "height": 46.0, "top": 500.0, "bottom": 546.0, "left": 310.0, "right": 370.0},
+                    "svg_rect": {"x": 310.0, "y": 500.0, "width": 42.0, "height": 42.0, "top": 500.0, "bottom": 542.0, "left": 310.0, "right": 352.0},
+                    "svg_viewbox": "0 0 99 99",
+                },
+            ],
+        },
+    }
+
+
+class TestArticleAndBugfixRegressions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp.name)
+        self.db_path = self.tmp_dir / "state.db"
+        self.env_file = self.tmp_dir / "send.env"
+        _init_temp_state_db(self.db_path)
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_bug5_article_three_item_detail_bar_like_works_favorite_refuses_misclick(self):
+        aweme_id = "7000000000000000009"
+        snap_like = _article_dom_snap("like", active=False, aweme_id=aweme_id)
+        loc_like = dr.select_click_target("like", snap_like["state_candidates"], snap_like["detail_bar"], expected_aweme_id=aweme_id)
+        self.assertTrue(loc_like["found"])
+        self.assertEqual(loc_like["detail_item_idx"], 0)
+        self.assertEqual(loc_like["svg_viewbox"], "0 0 90 94")
+        self.assertEqual(loc_like["click_point"], {"x": 181.0, "y": 521.0})
+
+        # Favorite MUST return found=False (NEVER mis-click comment [1] or share [2]!)
+        snap_fav = _article_dom_snap("favorite", active=False, aweme_id=aweme_id)
+        loc_fav = dr.select_click_target("favorite", snap_fav["state_candidates"], snap_fav["detail_bar"], expected_aweme_id=aweme_id)
+        self.assertFalse(loc_fav["found"])
+        self.assertIn("detail_bar_target_not_found", loc_fav["reason"])
+
+        # Priority 2A also rejects viewBox mismatch on 4-item bars so wrong icon is never clicked
+        bad_bar = _video_dom_snap("favorite", active=False, aweme_id=aweme_id)
+        bad_bar["detail_bar"]["items"][2]["svg_viewbox"] = "0 0 99 99"
+        loc_bad = dr.select_click_target("favorite", bad_bar["state_candidates"], bad_bar["detail_bar"], expected_aweme_id=aweme_id)
+        self.assertFalse(loc_bad["found"])
+        self.assertTrue(any("detail_bar_viewbox_mismatch" in r.get("reason", "") for r in loc_bad["rejected"]))
+
+    def test_bug5_run_react_favorite_on_article_returns_unsupported_zero_clicks(self):
+        aweme_id = "7000000000000000009"
+        url = f"https://www.douyin.com/article/{aweme_id}"
+        for missing_anchor, send_mode, task_id in (
+            (False, False, "t-art-dry"),
+            (False, True, "t-art-send"),
+            (True, False, "t-art-unclear"),
+        ):
+            clicked = {"n": 0}
+
+            class FakeCDP:
+                def __init__(self, ws_url, role="work", target_id="T_ART", **kw):
+                    self.events = []
+                    self.target_id = target_id
+                    self.role = role
+
+                def call(self, method, params=None, timeout=15.0):
+                    return {}
+
+                def bring_to_front(self):
+                    pass
+
+                def pump_events(self, duration=0.25):
+                    pass
+
+                def eval_js(self, expr, **kw):
+                    if "location.href" in expr:
+                        return url
+                    return True
+
+                def human_click(self, x, y):
+                    clicked["n"] += 1
+
+                def close(self):
+                    pass
+
+            snap = _article_dom_snap("favorite", active=False, aweme_id=aweme_id, missing_collect_anchor=missing_anchor)
+            anchor, rej, err = dr.select_state_anchor(snap["state_candidates"], expected_aweme_id=aweme_id)
+            ev = dr.evaluate_action_state("favorite", anchor, detail_xhr={"collect_stat": 0, "collect_count": 0}, check_xhr=True, anchor_error=err)
+
+            with mock.patch.object(dc, "get_work_tab", return_value={"id": "T_ART", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}), \
+                 mock.patch.object(dc, "CDPClient", FakeCDP), \
+                 mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url, "title": "article"}), \
+                 mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+                 mock.patch.object(dc, "detect_page_type", return_value="article"), \
+                 mock.patch.object(dr, "read_react_state", return_value=(ev, snap)), \
+                 mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+                 mock.patch.object(dr.time, "sleep", return_value=None):
+                res, code = dr.run_react(
+                    "favorite",
+                    _make_args("favorite", target_opt=url, task_id=task_id, send=send_mode),
+                    db_path=self.db_path,
+                    send_env_file=self.env_file,
+                )
+
+            self.assertEqual(code, dr.EXIT_FAILED_DEFINITE)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["page_type"], "article")
+            self.assertEqual(res["error"], "favorite_unsupported_on_article")
+            self.assertEqual(res["error_category"], "unsupported_on_article")
+            self.assertIn("长文", res["human_message"])
+            self.assertFalse(res["retryable"])
+            self.assertEqual(clicked["n"], 0)
+            if send_mode:
+                row = da.get_action(task_id, aweme_id, "favorite", db_path=self.db_path)
+                self.assertEqual(row["status"], da.STATUS_FAILED_DEFINITE)
+            else:
+                self.assertIsNone(da.get_action(task_id, aweme_id, "favorite", db_path=self.db_path))
+
+    def test_bug5e_article_like_hydration_waits_for_digg_anchor_and_read_react_state_retries_once(self):
+        aweme_id = "7000000000000000009"
+        url = f"https://www.douyin.com/article/{aweme_id}"
+        captured_hydrate_js = {}
+
+        for act in ("like", "favorite"):
+            exprs = []
+
+            class FakeCDP:
+                def __init__(self, ws_url, role="work", target_id="T_HYD", **kw):
+                    self.events = []
+                    self.target_id = target_id
+                    self.role = role
+
+                def call(self, method, params=None, timeout=15.0):
+                    return {}
+
+                def bring_to_front(self):
+                    pass
+
+                def pump_events(self, duration=0.25):
+                    pass
+
+                def eval_js(self, expr, **kw):
+                    exprs.append(expr)
+                    if "location.href" in expr:
+                        return url
+                    return True
+
+                def close(self):
+                    pass
+
+            snap = _article_dom_snap(act, active=False, aweme_id=aweme_id)
+            anchor, _, err = dr.select_state_anchor(snap["state_candidates"], expected_aweme_id=aweme_id)
+            ev = dr.evaluate_action_state(act, anchor, detail_xhr={"user_digged": 0, "collect_stat": 0}, check_xhr=True, anchor_error=err)
+            with mock.patch.object(dc, "get_work_tab", return_value={"id": "T_HYD", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}), \
+                 mock.patch.object(dc, "CDPClient", FakeCDP), \
+                 mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url}), \
+                 mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+                 mock.patch.object(dc, "detect_page_type", return_value="article"), \
+                 mock.patch.object(dr, "read_react_state", return_value=(ev, snap)), \
+                 mock.patch.object(dr, "locate_and_prepare_button", return_value={"found": True, "source": "detail-video-info-viewbox-fallback", "click_point": {"x": 181.0, "y": 521.0}, "occlusion": {"ok": True}}), \
+                 mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+                 mock.patch.object(dr.time, "sleep", return_value=None):
+                dr.run_react(act, _make_args(act, target_opt=url, screenshot="none"), db_path=self.db_path, send_env_file=self.env_file)
+            captured_hydrate_js[act] = "\n".join(exprs)
+
+        # like MUST NOT take the /article/ hasDetailBar early-exit before video-player-digg mounts!
+        self.assertIn("if (false && p.startsWith('/article/') && hasDetailBar) return true;", captured_hydrate_js["like"])
+        # favorite MAY take the /article/ hasDetailBar early-exit (no visible collect button on /article/)
+        self.assertIn("if (true && p.startsWith('/article/') && hasDetailBar) return true;", captured_hydrate_js["favorite"])
+
+        # read_react_state retries once when initial anchor hasn't mounted yet (fixes /article/ like race)
+        empty_snap = {"viewport": {"width": 1280.0, "height": 720.0}, "state_candidates": [], "detail_bar": {"exists": True, "items": []}}
+        ready_snap = _article_dom_snap("like", active=False, aweme_id=aweme_id)
+        fake_cdp = mock.MagicMock()
+        fake_net = mock.MagicMock()
+        fake_net.get_detail_for_aweme.return_value = {"user_digged": 0, "digg_count": 2}
+        with mock.patch.object(dr, "collect_react_dom_snapshot", side_effect=[empty_snap, ready_snap]) as m_snap, \
+             mock.patch.object(dr.time, "sleep", return_value=None):
+            ev_retry, snap_retry = dr.read_react_state(fake_cdp, fake_net, "like", aweme_id=aweme_id, check_xhr=True)
+        self.assertEqual(m_snap.call_count, 2)
+        self.assertEqual(ev_retry["state"], "inactive")
+        self.assertTrue(ev_retry["reliable"])
+        self.assertEqual(snap_retry, ready_snap)
+
+    def test_bug3_and_bug1_comment_like_on_note_and_timeout_and_cli_flags(self):
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="cmd", required=True)
+        dr.register_react_subparsers(sub)
+        for subcmd, extra in (
+            ("like", []),
+            ("favorite", []),
+            ("comment-like", ["--cid", "7000000000000000201"]),
+        ):
+            parsed = parser.parse_args([subcmd, "7000000000000000009", "--type", "article", "--timeout", "25", "--heartbeat", "4"] + extra)
+            self.assertEqual(parsed.type, "article")
+            self.assertEqual(parsed.timeout, 25.0)
+            self.assertEqual(parsed.heartbeat, 4.0)
+
+        # comment-like timeout on /note/ returns structured timeout_exceeded (retryable=True, exit 4)
+        aweme_id = "7000000000000000004"
+        url = f"https://www.douyin.com/note/{aweme_id}"
+        fake_cdp = mock.MagicMock()
+        fake_cdp.target_id = "T_NOTE"
+        fake_cdp.events = []
+        fake_cdp.eval_js.side_effect = lambda expr, **kw: url if "location.href" in expr else True
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "T_NOTE", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": url}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="note"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "note_click_comment_tab", "clicked": True, "label": "评论(60022)", "visible_items": 7}), \
+             mock.patch.object(dc, "scroll_and_find_comment_item", return_value={"found": False, "timed_out": True, "reason": "timeout_exceeded", "scroll_steps": 6, "checked_count": 20}), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}), \
+             mock.patch.object(dr.time, "sleep", return_value=None):
+            res_to, code_to = dr.run_react(
+                "comment_like",
+                _make_args("comment_like", target_opt=url, cid="7000000000000000201", task_id="t-cl-to", timeout=5.0, heartbeat=2.0),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code_to, dr.EXIT_FAILED_DEFINITE)
+        self.assertTrue(res_to["timed_out"])
+        self.assertEqual(res_to["error"], "timeout_exceeded")
+        self.assertEqual(res_to["error_category"], "timeout")
+        self.assertTrue(res_to["retryable"])
+        self.assertEqual(res_to["page_type"], "note")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -90,6 +90,8 @@ EXIT_FAILED_DEFINITE = 4
 EXIT_BLOCKED_GATE = 5
 EXIT_UNKNOWN_AUDIT = 6
 
+DEFAULT_COMMENT_TIMEOUT = 45.0
+DEFAULT_HEARTBEAT_INTERVAL = 5.0
 MAX_COMMENT_CHARS = 500
 INPUT_MIN_WIDTH = 120.0
 INPUT_MIN_HEIGHT = 24.0
@@ -221,12 +223,53 @@ def extract_aweme_id(text: str) -> Optional[str]:
     return None
 
 
+class ActionBudget:
+    """Timeout + stderr-only heartbeat budget (uses monotonic clock; stdout stays pure JSON)."""
+
+    def __init__(
+        self,
+        timeout_s: float = DEFAULT_COMMENT_TIMEOUT,
+        heartbeat_s: float = DEFAULT_HEARTBEAT_INTERVAL,
+        cleanup_buffer_s: float = 2.0,
+    ) -> None:
+        self.started_at = time.monotonic()
+        self.timeout_s = max(0.0, float(timeout_s or 0.0))
+        self.heartbeat_s = max(0.0, float(heartbeat_s or 0.0))
+        self.cleanup_buffer_s = max(0.0, float(cleanup_buffer_s))
+        self.last_heartbeat_at = self.started_at
+        self.heartbeat_count = 0
+
+    def elapsed(self) -> float:
+        return max(0.0, time.monotonic() - self.started_at)
+
+    def remaining(self) -> float:
+        if self.timeout_s <= 0.0:
+            return float("inf")
+        return max(0.0, (self.timeout_s - self.cleanup_buffer_s) - self.elapsed())
+
+    def expired(self) -> bool:
+        if self.timeout_s <= 0.0:
+            return False
+        return self.remaining() <= 0.0
+
+    def beat(self, stage: str, detail: str = "", force: bool = False) -> bool:
+        if self.heartbeat_s <= 0.0:
+            return False
+        now = time.monotonic()
+        if not force and (now - self.last_heartbeat_at) < self.heartbeat_s:
+            return False
+        self.last_heartbeat_at = now
+        self.heartbeat_count += 1
+        cdpmod.emit_heartbeat(stage, max(0.0, now - self.started_at), detail=detail, enabled=True)
+        return True
+
+
 def parse_target(target: str, work_type: str = "auto") -> Tuple[str, Optional[str], str]:
     """
     Parse target (bare aweme_id or Douyin URL) into (canonical_url, expected_aweme_id, type_hint).
     Raises ValueError on /chat URLs, non-Douyin URLs, or malformed input.
     """
-    if work_type not in ("auto", "note", "video"):
+    if work_type not in ("auto", "note", "video", "article"):
         raise ValueError(f"invalid_work_type:{work_type}")
     raw = (target or "").strip()
     if not raw:
@@ -235,7 +278,7 @@ def parse_target(target: str, work_type: str = "auto") -> Tuple[str, Optional[st
         raise ValueError("refused_chat_url_on_work_tab")
 
     if re.fullmatch(r"\d{10,25}", raw):
-        path_kind = "note" if work_type == "note" else "video"
+        path_kind = work_type if work_type in ("note", "article") else "video"
         return f"https://www.douyin.com/{path_kind}/{raw}", raw, work_type
 
     if not raw.startswith(("http://", "https://")):
@@ -253,15 +296,15 @@ def parse_target(target: str, work_type: str = "auto") -> Tuple[str, Optional[st
         return raw, aweme_id, work_type
 
     if aweme_id:
-        if work_type in ("note", "video"):
+        if work_type in ("note", "video", "article"):
             return f"https://www.douyin.com/{work_type}/{aweme_id}", aweme_id, work_type
         if re.search(r"/(?:note|slides)/\d{10,25}", path):
             return f"https://www.douyin.com/note/{aweme_id}", aweme_id, "note"
         if re.search(r"/article/\d{10,25}", path):
-            return f"https://www.douyin.com/article/{aweme_id}", aweme_id, "video"
+            return f"https://www.douyin.com/article/{aweme_id}", aweme_id, "article"
         if re.search(r"/video/\d{10,25}", path):
             return f"https://www.douyin.com/video/{aweme_id}", aweme_id, "video"
-        # e.g. ?modal_id=<id> on /jingxuan or /user/... -> canonicalize to /video/<id> (Douyin auto-handles notes)
+        # e.g. ?modal_id=<id> on /jingxuan or /user/... -> canonicalize to /video/<id> (Douyin auto-handles notes/articles)
         return f"https://www.douyin.com/video/{aweme_id}", aweme_id, "auto"
 
     raise ValueError(f"cannot_extract_aweme_id:{raw}")
@@ -557,13 +600,9 @@ def check_duplicate_comments(
         c_author = normalize_comment_text(str(c.get("author") or ""))
         c_text = str(c.get("text") or "")
         c_raw = normalize_comment_text(str(c.get("raw_text") or ""))
-        author_hit = bool(
-            author_key
-            and (
-                author_key in c_author.lower()
-                or (c.get("source") == "dom" and c_raw and author_key in c_raw.lower())
-            )
-        )
+        # Strictly match ONLY against the comment's actual author field (NEVER c_raw body text,
+        # which would falsely match '@self_nickname' mentions inside other users' comments!)
+        author_hit = bool(author_key and c_author and author_key in c_author.lower())
         if not author_hit:
             continue
         author_matches.append(c)
@@ -1505,6 +1544,7 @@ class CommentNetworkCapture:
             ctrl = ad.get("aweme_control") if isinstance(ad.get("aweme_control"), dict) else {}
             return {
                 "aweme_id": str(ad.get("aweme_id") or ""),
+                "aweme_type": ad.get("aweme_type"),
                 "allow_comment": status_obj.get("allow_comment"),
                 "in_reviewing": status_obj.get("in_reviewing"),
                 "private_status": status_obj.get("private_status"),
@@ -1623,47 +1663,7 @@ def check_comment_restriction(
 
 
 def check_safety(cdp: CDPClient) -> Dict[str, Any]:
-    try:
-        cookies_res = cdp.call("Network.getCookies", {"urls": ["https://www.douyin.com"]}, timeout=5.0)
-        names = {c.get("name", "") for c in cookies_res.get("cookies", [])}
-        has_login = any(k in names for k in ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"))
-    except Exception:
-        has_login = True
-
-    info = cdp.eval_js("""(() => {
-        const body = document.body ? document.body.innerText.slice(0, 4000) : "";
-        const hasCaptchaText = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证|验证后继续访问/.test(body);
-        const visibleCaptchaBoxes = [...document.querySelectorAll("[class*=captcha],[id*=captcha],[class*=verify],[id*=secsdk]")]
-            .filter(e => {
-                const r = e.getBoundingClientRect();
-                const cs = getComputedStyle(e);
-                return r.width > 120 && r.height > 120 && cs.visibility !== "hidden" && cs.display !== "none" && parseFloat(cs.opacity || "1") > 0;
-            }).length;
-        const loginBlocking = (/扫码登录|验证码登录|登录后免费畅享/.test(body)) &&
-            !document.querySelector("[data-e2e=user-info]") &&
-            !document.querySelector("[data-e2e=player-container]") &&
-            !document.querySelector("video");
-        const unavailable = /你要观看的视频不存在|该作品已被删除|作品已删除|当前视频暂无法观看|私密账号|设为私密/.test(body);
-        return {
-            url: location.href,
-            title: document.title,
-            hasCaptchaText,
-            visibleCaptchaBoxes,
-            loginBlocking,
-            unavailable,
-        };
-    })()""") or {}
-
-    captcha = bool(info.get("hasCaptchaText") or (info.get("visibleCaptchaBoxes") or 0) > 0)
-    login_expired = (not has_login) or bool(info.get("loginBlocking"))
-    return {
-        "has_login_cookie": has_login,
-        "captcha_detected": captcha,
-        "login_expired": login_expired,
-        "unavailable": bool(info.get("unavailable")),
-        "url": info.get("url") or "",
-        "title": info.get("title") or "",
-    }
+    return cdpmod.check_safety(cdp)
 
 
 def read_and_stop_playback(cdp: CDPClient) -> Dict[str, Any]:
@@ -1748,10 +1748,15 @@ def read_and_stop_playback(cdp: CDPClient) -> Dict[str, Any]:
     return {"actions": actions, "after": after}
 
 
-def detect_page_type(cdp: CDPClient) -> str:
+def detect_page_type(cdp: CDPClient, detail_info: Optional[Dict[str, Any]] = None) -> str:
+    if isinstance(detail_info, dict) and detail_info.get("aweme_type") == 163:
+        return "article"
     res = cdp.eval_js("""(() => {
         const p = location.pathname || '';
         const q = location.search || '';
+        if (p.startsWith('/article/')) {
+            return 'article';
+        }
         if (p.startsWith('/note/') || p.startsWith('/slides/') || document.querySelector('[data-e2e="note-detail"]')) {
             return 'note';
         }
@@ -1766,72 +1771,144 @@ def detect_page_type(cdp: CDPClient) -> str:
     return str(res or "video")
 
 
+_VISIBLE_COMMENT_LIST_JS = """(() => {
+    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
+    }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
+    lists.sort((a, b) => b.area - a.area);
+    return lists.length ? lists[0].el : null;
+})()"""
+
+
 def expand_comment_section(
     cdp: CDPClient,
     net: CommentNetworkCapture,
     page_type: str,
+    budget: Optional[ActionBudget] = None,
 ) -> Dict[str, Any]:
     """
     Expand comment section safely:
-      - /note/: semantic click on '评论(N)' tab inside [data-e2e="note-detail"] (if not already open)
-      - /video/: ensure comment section is hydrated (scroll #comment-input-container into view if lazy)
+      - /note/: semantic click on right-panel '评论(N)' / '评论(1.2万)' tab (if visible comment-list not already open),
+        with trusted CDP mouse-click fallback when JS .click() doesn't switch the right sidebar
+      - /video/ & /article/: ensure comment section is hydrated (scroll #comment-input-container into view if lazy)
       - modal/feed: click [data-e2e="feed-comment-icon"] inside active video if drawer closed
     """
     if page_type == "note":
-        already = cdp.eval_js("""(() => {
-            const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
+        check_open_js = f"""(() => {{
+            const list = {_VISIBLE_COMMENT_LIST_JS};
+            const inputs = [...document.querySelectorAll('.comment-input-inner-container')].filter(el => {{
                 const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            });
-            const inputs = [...document.querySelectorAll('.comment-input-inner-container')].filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width >= 120 && r.height >= 24 && r.height <= 200;
-            });
-            return {has_list: lists.length > 0, has_input: inputs.length > 0};
-        })()""") or {}
+                const cs = getComputedStyle(el);
+                return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width >= {INPUT_MIN_WIDTH} && r.height >= {INPUT_MIN_HEIGHT} && r.height <= {INPUT_MAX_HEIGHT};
+            }});
+            return {{has_list: Boolean(list), has_input: inputs.length > 0}};
+        }})()"""
+        already = cdp.eval_js(check_open_js) or {}
         if already.get("has_list") and already.get("has_input"):
             return {"action": "note_already_open"}
 
-        click_res = cdp.eval_js("""(() => {
-            const root = document.querySelector('[data-e2e="note-detail"]') || document;
-            const cands = [...root.querySelectorAll('div,span,button')].filter(el => {
-                if (el.children.length > 0) return false;
-                const t = (el.textContent || '').trim();
-                if (!/^评论(\\s*\\(\\d+\\)|\\s*\\d+)?$/.test(t)) return false;
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            });
-            if (!cands.length) return {clicked: false, reason: 'comment_tab_not_found'};
-            let pick = cands.find(el => {
-                const p = el.parentElement;
-                const gp = p ? p.parentElement : null;
-                return (p && (p.innerText || '').includes('相关推荐')) || (gp && (gp.innerText || '').includes('相关推荐'));
-            }) || cands[0];
-            pick.click();
-            return {clicked: true, label: (pick.textContent || '').trim()};
-        })()""") or {}
+        # Poll up to 6.0s (budget-capped) in case /note/ right-panel tabs finish hydrating slowly on cold Pi loads
+        click_res: Dict[str, Any] = {"clicked": False, "reason": "comment_tab_not_found"}
+        tab_wait = 6.0
+        if budget is not None:
+            rem = budget.remaining()
+            tab_wait = min(tab_wait, max(0.5, rem - 1.0))
+        tab_dl = time.time() + tab_wait
+        while True:
+            if budget is not None:
+                budget.beat("note_comment_tab", "waiting_for_tab")
+            cur_open = cdp.eval_js(check_open_js) or {}
+            if cur_open.get("has_list") and cur_open.get("has_input"):
+                return {"action": "note_already_open"}
+            click_res = cdp.eval_js("""(() => {
+                const tabRe = /^评论(?:\\s*[\\(（]\\s*\\d+(?:\\.\\d+)?[万wW]?\\s*[\\)）]|\\s+\\d+(?:\\.\\d+)?[万wW]?)?$/;
+                const findIn = (root) => {
+                    const raw = [...root.querySelectorAll('div,span,button')].filter(el => {
+                        if (el.closest('#douyin-header, header, nav, [data-e2e="comment-item"]')) return false;
+                        if (el.children.length > 2) return false;
+                        const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (!tabRe.test(t)) return false;
+                        const cs = getComputedStyle(el);
+                        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 10 && r.height > 10;
+                    });
+                    // Prefer deepest matching nodes (drop parent wrappers if a descendant also matched)
+                    return raw.filter(el => !raw.some(other => other !== el && el.contains(other)));
+                };
+                const noteRoot = document.querySelector('[data-e2e="note-detail"]');
+                let cands = noteRoot ? findIn(noteRoot) : [];
+                if (!cands.length) cands = findIn(document);
+                if (!cands.length) return {clicked: false, reason: 'comment_tab_not_found'};
+                const score = (el) => {
+                    let s = 0;
+                    const r = el.getBoundingClientRect();
+                    if (r.left > 700) s += 4;
+                    else if (r.left > 500) s += 2;
+                    const p = el.parentElement;
+                    const gp = p ? p.parentElement : null;
+                    if ((p && (p.innerText || '').includes('相关推荐')) || (gp && (gp.innerText || '').includes('相关推荐'))) s += 8;
+                    if (el.children.length === 0) s += 1;
+                    return s;
+                };
+                cands.sort((a, b) => score(b) - score(a));
+                const pick = cands[0];
+                const r = pick.getBoundingClientRect();
+                pick.click();
+                return {
+                    clicked: true,
+                    label: (pick.textContent || '').replace(/\\s+/g, ' ').trim(),
+                    rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+                };
+            })()""") or {}
+            if click_res.get("clicked") or time.time() >= tab_dl or (budget is not None and budget.expired()):
+                break
+            cdp.pump_events(0.30)
+            net.collect(cdp)
 
         if click_res.get("clicked"):
-            dl = time.time() + 4.0
+            vis_probe_js = f"""(() => {{
+                const list = {_VISIBLE_COMMENT_LIST_JS};
+                const inputs = [...document.querySelectorAll('.comment-input-inner-container')].filter(el => {{
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width >= {INPUT_MIN_WIDTH} && r.height >= {INPUT_MIN_HEIGHT} && r.height <= {INPUT_MAX_HEIGHT};
+                }});
+                if (!list || !inputs.length) return -1;
+                const items = list.querySelectorAll('[data-e2e="comment-item"]').length;
+                const empty = /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
+                return items > 0 ? items : (empty ? 0 : -1);
+            }})()"""
+            click_ts = time.time()
+            dl = click_ts + 4.5
+            did_cdp_fallback = False
             while time.time() < dl:
+                if budget is not None:
+                    budget.beat("note_comment_tab", "waiting_for_list")
                 cdp.pump_events(0.25)
                 net.collect(cdp)
-                vis = cdp.eval_js("""(() => {
-                    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0;
-                    });
-                    const inputs = [...document.querySelectorAll('.comment-input-inner-container')].filter(el => {
-                        const r = el.getBoundingClientRect();
-                        return r.width >= 120 && r.height >= 24 && r.height <= 200;
-                    });
-                    if (!lists.length || !inputs.length) return -1;
-                    const items = lists[0].querySelectorAll('[data-e2e="comment-item"]').length;
-                    const empty = /暂时没有更多评论|暂无评论|抢首评/.test(lists[0].innerText || '');
-                    return items > 0 ? items : (empty ? 0 : -1);
-                })()""")
+                vis = cdp.eval_js(vis_probe_js)
                 if isinstance(vis, int) and vis >= 0:
                     click_res["visible_items"] = vis
+                    break
+                # Live /note/ right-sidebar often ignores synthetic JS pick.click();
+                # dispatch a trusted CDP mouse click after ~0.5s if visible list hasn't opened.
+                if not did_cdp_fallback and (time.time() - click_ts >= 0.45):
+                    rect = click_res.get("rect")
+                    if isinstance(rect, list) and len(rect) == 4 and rect[2] > 0 and rect[3] > 0:
+                        cx = round(float(rect[0]) + float(rect[2]) / 2.0, 1)
+                        cy = round(float(rect[1]) + float(rect[3]) / 2.0, 1)
+                        try:
+                            cdp.bring_to_front()
+                        except Exception:
+                            pass
+                        cdp.human_click(cx, cy)
+                        did_cdp_fallback = True
+                        click_res["cdp_click_fallback"] = True
+                        click_res["cdp_click_point"] = [cx, cy]
+                if budget is not None and budget.expired():
                     break
         return {"action": "note_click_comment_tab", **click_res}
 
@@ -1853,20 +1930,18 @@ def expand_comment_section(
             net.collect(cdp)
         return {"action": "modal_comment_drawer", **opened}
 
-    # /video/ detail page: comments sit directly below player (often y > 720, lazy-loaded on scroll)
+    # /video/ & /article/ detail page: comments sit directly below player (often y > 720, lazy-loaded on scroll)
     # Wait briefly for initial XHR, and if comment list not hydrated yet, scroll #comment-input-container into view
     cdp.pump_events(0.8)
     net.collect(cdp)
-    hydrated = cdp.eval_js("""(() => {
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-        });
-        if (!lists.length) return false;
-        const items = lists[0].querySelectorAll('[data-e2e="comment-item"]').length;
-        const empty = /暂时没有更多评论|暂无评论|抢首评/.test(lists[0].innerText || '');
+    hydrated_js = f"""(() => {{
+        const list = {_VISIBLE_COMMENT_LIST_JS};
+        if (!list) return false;
+        const items = list.querySelectorAll('[data-e2e="comment-item"]').length;
+        const empty = /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
         return items > 0 || empty;
-    })()""")
+    }})()"""
+    hydrated = cdp.eval_js(hydrated_js)
     scrolled_for_load = False
     if not hydrated:
         sc_res = cdpmod.scroll_to_comment_section(cdp)
@@ -1875,19 +1950,10 @@ def expand_comment_section(
         while time.time() < dl:
             cdp.pump_events(0.25)
             net.collect(cdp)
-            ok = cdp.eval_js("""(() => {
-                const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                });
-                if (!lists.length) return false;
-                const items = lists[0].querySelectorAll('[data-e2e="comment-item"]').length;
-                const empty = /暂时没有更多评论|暂无评论|抢首评/.test(lists[0].innerText || '');
-                return items > 0 || empty;
-            })()""")
+            ok = cdp.eval_js(hydrated_js)
             if ok:
                 break
-    return {"action": "video_comment_section", "scrolled_for_load": scrolled_for_load}
+    return {"action": f"{page_type}_comment_section", "scrolled_for_load": scrolled_for_load}
 
 
 def read_comments_snapshot(
@@ -1903,11 +1969,7 @@ def read_comments_snapshot(
     net.collect(cdp)
     dom_res = cdp.eval_js(f"""(() => {{
         const limit = {int(limit)};
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {{
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        }});
+        const list = {_VISIBLE_COMMENT_LIST_JS};
         // Parse header count label if visible (e.g. '评论(3)' or '全部评论(5)')
         let headerCount = null;
         for (const el of document.querySelectorAll('div,span')) {{
@@ -1922,10 +1984,9 @@ def read_comments_snapshot(
                 }}
             }}
         }}
-        if (!lists.length) {{
+        if (!list) {{
             return {{found_visible_list: false, total_dom_items: 0, empty_hint: false, header_count: headerCount, items: []}};
         }}
-        const list = lists[0];
         const txtAll = list.innerText || '';
         const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(txtAll);
         const allItems = [...list.querySelectorAll('[data-e2e="comment-item"]')];
@@ -1941,15 +2002,45 @@ def read_comments_snapshot(
         }});
         const items = [];
         for (const it of topItems.slice(0, limit)) {{
+            let fiberAuthor = '';
+            let fiberCid = '';
+            let fiberText = '';
+            try {{
+                const ownPs = [...it.querySelectorAll('p')].filter(p => p.closest('[data-e2e="comment-item"]') === it && p.querySelector('svg[viewBox="0 0 20 20"]'));
+                const probe = ownPs[0] || it;
+                const fk = Object.keys(probe).find(k => k.startsWith('__reactFiber'));
+                let f = fk ? probe[fk] : null;
+                for (let d = 0; d < 16 && f; d++, f = f.return) {{
+                    const pr = f.memoizedProps || {{}};
+                    const ci = pr.commentInfo || pr.comment || pr.data;
+                    if (ci && typeof ci === 'object' && (ci.cid || ci.comment_id)) {{
+                        fiberCid = String(ci.cid || ci.comment_id || '');
+                        fiberAuthor = String((ci.user && ci.user.nickname) || ci.nickname || '').trim().slice(0, 60);
+                        fiberText = String(ci.text || '').trim().slice(0, 300);
+                        break;
+                    }}
+                }}
+            }} catch (_) {{}}
+            let anchorAuthor = '';
+            if (!fiberAuthor) {{
+                const aNodes = [...it.querySelectorAll('a[href*="/user/"]')].filter(a => a.closest('[data-e2e="comment-item"]') === it);
+                for (const a of aNodes) {{
+                    const at = String(a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (at && !at.startsWith('@')) {{
+                        anchorAuthor = at.slice(0, 60);
+                        break;
+                    }}
+                }}
+            }}
             const clone = it.cloneNode(true);
             clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
             const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|收起|留下你的精彩评论吧)$/.test(l));
-            if (!cleaned.length) continue;
-            const author = cleaned[0].slice(0, 60);
-            const rest = cleaned.slice(1).join(' ').slice(0, 300);
+            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多|收起|留下你的精彩评论吧)$/.test(l));
+            if (!cleaned.length && !fiberAuthor) continue;
+            const author = fiberAuthor || anchorAuthor || (cleaned[0] || '').slice(0, 60);
+            const rest = fiberText || (cleaned.slice(1).join(' ') || cleaned[0] || '').slice(0, 300);
             const rawText = cleaned.join(' ').slice(0, 360);
-            items.push({{author, text: rest || cleaned[0].slice(0, 300), raw_text: rawText, cid: '', source: 'dom'}});
+            items.push({{author, text: rest, raw_text: rawText, cid: fiberCid, source: fiberCid ? 'dom_fiber' : 'dom'}});
         }}
         return {{
             found_visible_list: true,
@@ -2345,13 +2436,8 @@ def collect_dom_comment_items_with_meta(
     """
     raw = cdp.eval_js(f"""(() => {{
         const includeNested = {'true' if include_nested else 'false'};
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {{
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        }});
-        if (!lists.length) return {{found_list: false, reached_end: false, items: []}};
-        const list = lists[0];
+        const list = {_VISIBLE_COMMENT_LIST_JS};
+        if (!list) return {{found_list: false, reached_end: false, items: []}};
         const listText = list.innerText || '';
         const reachedEnd = /暂时没有更多评论|没有更多评论|暂无评论/.test(listText);
         const allNodes = [...list.querySelectorAll('[data-e2e="comment-item"]')];
@@ -2485,25 +2571,132 @@ def _enrich_dom_items_with_xhr(
     return enriched
 
 
+def scroll_visible_comment_list(
+    cdp: CDPClient,
+    delta_y: int = 620,
+) -> Dict[str, Any]:
+    """
+    Scroll the exact visible [data-e2e="comment-list"] container (avoiding hidden 0x0 Copy 0 on /note/).
+    Tags the visible list via cdpmod.tag_element_by_js, delegates wheel scrolling to cdpmod.human_scroll,
+    and falls back to explicit scrollTop + Event('scroll') when wheel scrolling doesn't advance the list.
+    """
+    list_nonce = cdpmod.tag_element_by_js(cdp, _VISIBLE_COMMENT_LIST_JS)
+    try:
+        sel = f'[{cdpmod.TARGET_TAG_ATTR}="{list_nonce}"]' if list_nonce else '[data-e2e="comment-list"]'
+        sres = cdpmod.human_scroll(cdp, delta_y=delta_y, target_selector=sel)
+        if not isinstance(sres, dict):
+            sres = {"moved": False, "reached_edge": False}
+        if not sres.get("moved"):
+            vis_expr = (
+                f"document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{list_nonce}\"]') || ({_VISIBLE_COMMENT_LIST_JS})"
+                if list_nonce
+                else f"({_VISIBLE_COMMENT_LIST_JS})"
+            )
+            try:
+                fb = cdp.eval_js(f"""(() => {{
+                    const visList = {vis_expr};
+                    let sc = null;
+                    if (visList) {{
+                        let cur = visList;
+                        while (cur && cur !== document.body && cur !== document.documentElement) {{
+                            const cs = getComputedStyle(cur);
+                            if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {{
+                                sc = cur;
+                                break;
+                            }}
+                            cur = cur.parentElement;
+                        }}
+                    }}
+                    if (!sc) sc = document.querySelector('.parent-route-container.route-scroll-container');
+                    if (!sc) return {{moved: false, top: 0, max_top: 0, found: false}};
+                    const before = sc.scrollTop;
+                    const maxT = Math.max(0, sc.scrollHeight - sc.clientHeight);
+                    if (maxT <= before + 2) {{
+                        return {{moved: false, top: Math.round(before), max_top: Math.round(maxT), reached_edge: true, found: true}};
+                    }}
+                    sc.scrollTop = Math.min(maxT, before + {int(delta_y)});
+                    sc.dispatchEvent(new Event('scroll', {{bubbles: true}}));
+                    const after = sc.scrollTop;
+                    return {{
+                        moved: after !== before,
+                        top_before: Math.round(before),
+                        top: Math.round(after),
+                        max_top: Math.round(maxT),
+                        reached_edge: after >= maxT - 4,
+                        found: true,
+                    }};
+                }})()""")
+            except Exception:
+                fb = None
+            if isinstance(fb, dict):
+                sres = dict(sres)
+                if fb.get("moved"):
+                    sres["moved"] = True
+                    sres["reached_edge"] = bool(fb.get("reached_edge"))
+                    sres["scroll_top_before"] = fb.get("top_before")
+                    sres["scroll_top_after"] = fb.get("top")
+                    sres["fallback"] = "scrollTop"
+                elif fb.get("reached_edge"):
+                    sres["reached_edge"] = True
+        return sres
+    finally:
+        if list_nonce:
+            cdpmod.clear_element_tag(cdp, list_nonce)
+
+
 def scroll_and_find_comment_item(
     cdp: CDPClient,
     net: Any,
     aweme_id: str,
     query: str,
-    max_scrolls: int = 6,
+    max_scrolls: int = 18,
+    budget: Optional[ActionBudget] = None,
+    page_type: str = "",
 ) -> Dict[str, Any]:
     """
     Locate target comment item matching `query` (exact cid, 'author:snippet', author, or text),
-    scrolling the comment list if needed, and tag the winning [data-e2e="comment-item"] with
+    scrolling the visible comment list if needed, and tag the winning [data-e2e="comment-item"] with
     cdpmod.tag_element_by_js to prevent virtual-list index drift.
     """
     checked_count = 0
+    timed_out = False
+    stalled_edge_ticks = 0
+    steps_taken = 0
+    retried_open_panel = False
     for step in range(max_scrolls + 1):
+        steps_taken = step
+        if budget is not None:
+            budget.beat("comment_search", f"step={step}/{max_scrolls} checked={checked_count}")
+            if step > 0 and budget.expired():
+                timed_out = True
+                break
         net.collect(cdp)
         dom_snap = collect_dom_comment_items_with_meta(cdp, include_nested=True)
+        # Self-heal if /note/ comment tab didn't open on first attempt instead of spinning with checked=0 until timeout
+        if not dom_snap.get("found_list") and checked_count == 0:
+            if not retried_open_panel and (page_type in ("", "note", "modal")):
+                retried_open_panel = True
+                expand_comment_section(cdp, net, page_type or "note", budget=budget)
+                cdp.pump_events(0.35)
+                net.collect(cdp)
+                dom_snap = collect_dom_comment_items_with_meta(cdp, include_nested=True)
+            if not dom_snap.get("found_list"):
+                return {
+                    "found": False,
+                    "timed_out": False,
+                    "target_comment": None,
+                    "xhr_comment": None,
+                    "item_nonce": None,
+                    "scroll_steps": step,
+                    "checked_count": 0,
+                    "reason": "comment_list_not_visible",
+                }
         xhr_comments = _collect_xhr_comments_from_net(net, aweme_id)
         enriched = _enrich_dom_items_with_xhr(dom_snap.get("items") or [], xhr_comments)
+        prev_checked = checked_count
         checked_count = max(checked_count, len(enriched))
+        if len(enriched) > prev_checked:
+            stalled_edge_ticks = 0
 
         matched = select_reply_target_comment(enriched, query)
         if not matched and xhr_comments:
@@ -2527,10 +2720,8 @@ def scroll_and_find_comment_item(
         if matched is not None:
             dom_idx = int(matched["dom_idx"])
             tag_js = (
-                "(() => { const lists = [...document.querySelectorAll('[data-e2e=\"comment-list\"]')].filter(el => {"
-                " const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);"
-                " return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; });"
-                f" return lists.length ? ([...lists[0].querySelectorAll('[data-e2e=\"comment-item\"]')][{dom_idx}] || null) : null; }})()"
+                f"(() => {{ const list = {_VISIBLE_COMMENT_LIST_JS};"
+                f" return list ? ([...list.querySelectorAll('[data-e2e=\"comment-item\"]')][{dom_idx}] || null) : null; }})()"
             )
             item_nonce = cdpmod.tag_element_by_js(cdp, tag_js)
             if item_nonce:
@@ -2556,20 +2747,25 @@ def scroll_and_find_comment_item(
         if dom_snap.get("reached_end") or step >= max_scrolls:
             break
 
-        sc = cdpmod.human_scroll(cdp, delta_y=480, target_selector='[data-e2e="comment-list"]')
-        cdp.pump_events(0.45)
+        sc = scroll_visible_comment_list(cdp, delta_y=620)
+        cdp.pump_events(0.55 if (not sc.get("moved") and sc.get("reached_edge")) else 0.45)
         net.collect(cdp)
-        if not sc.get("moved") and sc.get("reached_edge"):
-            break
+        if sc.get("moved"):
+            stalled_edge_ticks = 0
+        elif sc.get("reached_edge"):
+            stalled_edge_ticks += 1
+            if stalled_edge_ticks >= 2:
+                break
 
     return {
         "found": False,
+        "timed_out": timed_out,
         "target_comment": None,
         "xhr_comment": None,
         "item_nonce": None,
-        "scroll_steps": max_scrolls,
+        "scroll_steps": steps_taken,
         "checked_count": checked_count,
-        "reason": "comment_item_not_found",
+        "reason": "timeout_exceeded" if timed_out else "comment_item_not_found",
     }
 
 
@@ -2698,17 +2894,34 @@ def locate_and_prepare_reply_button(
         cdpmod.clear_element_tag(cdp, btn_nonce)
         return {"found": False, "reason": "reply_button_disappeared_after_scroll"}
 
-    if not (m.get("occlusion") or {}).get("ok") and (m.get("occlusion") or {}).get("in_header"):
-        comp = cdpmod.compensate_header_occlusion(cdp, nonce=btn_nonce)
-        if not comp.get("adjusted"):
+    occ_cur = m.get("occlusion") or {}
+    if not occ_cur.get("ok") and not occ_cur.get("hit_is_login_or_captcha"):
+        if occ_cur.get("in_header"):
+            comp = cdpmod.compensate_header_occlusion(cdp, nonce=btn_nonce)
+            if not comp.get("adjusted"):
+                cdp.eval_js(f"""(() => {{
+                    const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+                    if (el) el.scrollIntoView({{block: 'end', inline: 'nearest'}});
+                    return Boolean(el);
+                }})()""")
+                time.sleep(0.30)
+            scrolled = True
+            m = _measure_and_occ()
+        elif not scrolled:
+            # Target may sit inside a sub-viewport scrollable container (e.g. /note/ right-sidebar comment list)
+            # clipped behind the bottom composer bar even though rect is inside the outer viewport.
             cdp.eval_js(f"""(() => {{
                 const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
-                if (el) el.scrollIntoView({{block: 'end', inline: 'nearest'}});
+                if (el) el.scrollIntoView({{block: 'center', inline: 'nearest'}});
                 return Boolean(el);
             }})()""")
             time.sleep(0.30)
-        scrolled = True
-        m = _measure_and_occ()
+            scrolled = True
+            m = _measure_and_occ()
+
+    if m.get("missing"):
+        cdpmod.clear_element_tag(cdp, btn_nonce)
+        return {"found": False, "reason": "reply_button_disappeared_after_scroll"}
 
     r_after = m["rect"]
     return {
@@ -2728,44 +2941,69 @@ def click_reply_and_wait_composer(
     reply_btn_loc: Dict[str, Any],
     target_author: str = "",
     timeout_sec: float = 2.5,
+    page_type: str = "video",
 ) -> Dict[str, Any]:
     """
-    Click the comment's '回复' button and wait for the inline reply composer
-    (.comment-input-inner-container.comment-input-container-focus inside the tagged comment-item,
-    with .public-DraftEditorPlaceholder-inner containing '回复' and Draft.js 3 signals ready).
+    Click the comment's '回复' button and wait for the reply composer to become ready:
+      - Priority 1 ('inline', /video/ & /article/): .comment-input-inner-container mounted inside the tagged comment-item
+      - Priority 2 ('shared'): visible .comment-input-inner-container whose placeholder contains '回复'
+      - Priority 3 ('note_main', /note/ right sidebar): visible bottom main .comment-input-inner-container focused with Draft.js 3 signals ready
     """
     t0 = time.time()
     cdp.bring_to_front()
+    # Blur any pre-existing focus so post-click activeElement strictly proves the '回复' click focused the composer
+    try:
+        cdp.eval_js("if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); true;")
+    except Exception:
+        pass
     time.sleep(0.08)
     pt = reply_btn_loc["click_point"]
     cdp.human_click(pt["x"], pt["y"])
 
+    allow_note_main_js = "true" if page_type == "note" else "false"
     dl = time.time() + timeout_sec
     last_probe: Dict[str, Any] = {}
     while time.time() < dl:
         time.sleep(0.12)
         raw = cdp.eval_js(f"""(() => {{
+            const allowNoteMain = {allow_note_main_js};
             const item = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
             const allInputs = [...document.querySelectorAll('.comment-input-inner-container')];
-            // Priority 1: inline reply composer mounted directly inside the tagged comment-item (live verified)
+            const isVisBox = (el) => {{
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                return r.width >= {INPUT_MIN_WIDTH} && r.height >= {INPUT_MIN_HEIGHT} && r.height <= {INPUT_MAX_HEIGHT} && cs.display !== 'none' && cs.visibility !== 'hidden';
+            }};
+            const inspectBox = (el) => {{
+                const container = el.closest('.comment-input-container') || el;
+                const focusClass = Boolean(
+                    container.classList.contains('comment-input-container-focus')
+                    || el.classList.contains('comment-input-container-focus')
+                    || el.closest('.comment-input-container-focus')
+                );
+                const editor = container.querySelector('.public-DraftEditor-content[contenteditable="true"]')
+                    || el.querySelector('.public-DraftEditor-content[contenteditable="true"]');
+                const draftMounted = Boolean(editor);
+                const ae = document.activeElement;
+                const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
+                const phEl = container.querySelector('.public-DraftEditorPlaceholder-inner') || el.querySelector('.public-DraftEditorPlaceholder-inner');
+                const placeholder = String((phEl ? phEl.innerText : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+                return {{focusClass, draftMounted, activeFocused, placeholder}};
+            }};
+            // Priority 1: inline reply composer mounted directly inside the tagged comment-item (/video/, /article/)
             let box = null;
             let mode = '';
             if (item) {{
-                const inlines = [...item.querySelectorAll('.comment-input-inner-container')].filter(el => {{
-                    const r = el.getBoundingClientRect();
-                    const cs = getComputedStyle(el);
-                    return r.width >= {INPUT_MIN_WIDTH} && r.height >= {INPUT_MIN_HEIGHT} && r.height <= {INPUT_MAX_HEIGHT} && cs.display !== 'none' && cs.visibility !== 'hidden';
-                }});
+                const inlines = [...item.querySelectorAll('.comment-input-inner-container')].filter(isVisBox);
                 if (inlines.length) {{
                     box = inlines[0];
                     mode = 'inline';
                 }}
             }}
-            // Priority 2: fallback focused composer whose placeholder contains '回复'
+            // Priority 2: fallback visible composer whose placeholder contains '回复'
             if (!box) {{
                 for (const cand of allInputs) {{
-                    const r = cand.getBoundingClientRect();
-                    if (r.width < {INPUT_MIN_WIDTH} || r.height < {INPUT_MIN_HEIGHT} || r.height > {INPUT_MAX_HEIGHT}) continue;
+                    if (!isVisBox(cand)) continue;
                     const ph = cand.querySelector('.public-DraftEditorPlaceholder-inner');
                     const phTxt = String((ph ? ph.innerText : cand.innerText) || '').trim();
                     if (/回复/.test(phTxt)) {{
@@ -2775,22 +3013,22 @@ def click_reply_and_wait_composer(
                     }}
                 }}
             }}
+            // Priority 3 (/note/): clicking '回复' focuses the visible bottom-right main composer
+            if (!box && allowNoteMain) {{
+                const visCands = allInputs.filter(isVisBox);
+                for (const cand of visCands) {{
+                    const st = inspectBox(cand);
+                    if (st.focusClass && st.draftMounted && st.activeFocused) {{
+                        box = cand;
+                        mode = 'note_main';
+                        break;
+                    }}
+                }}
+            }}
             if (!box) return {{mounted: false, ready: false, focus_class: false, draft_mounted: false, active_focused: false, mode: '', placeholder: ''}};
             const idx = allInputs.indexOf(box);
-            const container = box.closest('.comment-input-container') || box;
-            const focusClass = Boolean(
-                container.classList.contains('comment-input-container-focus')
-                || box.classList.contains('comment-input-container-focus')
-                || box.closest('.comment-input-container-focus')
-            );
-            const editor = container.querySelector('.public-DraftEditor-content[contenteditable="true"]')
-                || box.querySelector('.public-DraftEditor-content[contenteditable="true"]');
-            const draftMounted = Boolean(editor);
-            const ae = document.activeElement;
-            const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
-            const phEl = container.querySelector('.public-DraftEditorPlaceholder-inner') || box.querySelector('.public-DraftEditorPlaceholder-inner');
-            const placeholder = String((phEl ? phEl.innerText : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-            const replyModeOk = (mode === 'inline') || /回复/.test(placeholder);
+            const st = inspectBox(box);
+            const replyModeOk = (mode === 'inline') || /回复/.test(st.placeholder) || (mode === 'note_main' && st.focusClass && st.draftMounted && st.activeFocused);
             const r = box.getBoundingClientRect();
             const rightCt = box.querySelector('.commentInput-right-ct');
             const rr = rightCt ? rightCt.getBoundingClientRect() : null;
@@ -2798,12 +3036,12 @@ def click_reply_and_wait_composer(
                 mounted: true,
                 idx,
                 mode,
-                placeholder,
+                placeholder: st.placeholder,
                 reply_mode_ok: replyModeOk,
-                focus_class: focusClass,
-                draft_mounted: draftMounted,
-                active_focused: activeFocused,
-                ready: Boolean(replyModeOk && focusClass && draftMounted && activeFocused),
+                focus_class: st.focusClass,
+                draft_mounted: st.draftMounted,
+                active_focused: st.activeFocused,
+                ready: Boolean(replyModeOk && st.focusClass && st.draftMounted && st.activeFocused),
                 rect: {{x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right}},
                 right_ct_rect: rr ? {{x: rr.x, y: rr.y, width: rr.width, height: rr.height, left: rr.left, right: rr.right}} : null,
             }};
@@ -2811,16 +3049,19 @@ def click_reply_and_wait_composer(
         if isinstance(raw, dict):
             last_probe = raw
             if raw.get("mounted") and not raw.get("active_focused") and raw.get("rect") and (time.time() - t0) > 0.6:
-                # Gently click left text zone once if inline box mounted but didn't auto-focus
+                # Gently click left text zone once if inline/shared box mounted but didn't auto-focus
                 pt_in = compute_safe_click_point(raw["rect"], raw.get("right_ct_rect"))
                 cdp.human_click(pt_in["x"], pt_in["y"])
             if raw.get("ready"):
                 idx = int(raw["idx"])
-                in_nonce = cdpmod.tag_element_by_js(
-                    cdp,
-                    f"(() => {{ const it = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{item_nonce}\"]');"
-                    f" return (it && it.querySelector('.comment-input-inner-container')) || [...document.querySelectorAll('.comment-input-inner-container')][{idx}] || null; }})()",
-                )
+                if raw.get("mode") == "inline":
+                    tag_in_js = (
+                        f"(() => {{ const it = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{item_nonce}\"]');"
+                        f" return (it && it.querySelector('.comment-input-inner-container')) || [...document.querySelectorAll('.comment-input-inner-container')][{idx}] || null; }})()"
+                    )
+                else:
+                    tag_in_js = f"[...document.querySelectorAll('.comment-input-inner-container')][{idx}] || null"
+                in_nonce = cdpmod.tag_element_by_js(cdp, tag_in_js)
                 return {
                     **raw,
                     "target_nonce": in_nonce,
@@ -2843,13 +3084,14 @@ def close_reply_composer_cleanly(
     input_nonce: Optional[str] = None,
     item_nonce: Optional[str] = None,
     reply_btn_nonce: Optional[str] = None,
+    reply_mode: str = "",
 ) -> Dict[str, Any]:
     """
-    Dry-run cleanup for inline reply composer:
+    Dry-run cleanup for reply composer:
       1. Clear Draft.js draft text and blur
       2. Press Escape
-      3. If inline reply box is still mounted inside the tagged comment-item,
-         re-click the '回复' button to toggle it closed cleanly (live DOM verified).
+      3. ONLY when an inline reply box is still mounted inside the tagged comment-item (not /note/ note_main),
+         re-click the '回复' button to toggle it closed cleanly.
     """
     cleared = clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
     try:
@@ -2858,7 +3100,7 @@ def close_reply_composer_cleanly(
     except Exception:
         pass
     closed = True
-    if item_nonce:
+    if item_nonce and reply_mode != "note_main":
         still_open = bool(cdp.eval_js(f"""(() => {{
             const it = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{item_nonce}"]');
             if (!it) return false;
@@ -2897,12 +3139,12 @@ def count_matching_all_dom_comments(
     """
     Count visible [data-e2e="comment-item"] entries (including nested sub-replies, strictly
     excluding composer input boxes) whose text matches `target_text`.
-    When `item_nonce` is provided, counts inside that parent comment-item (falling back to whole list).
+    When `item_nonce` is provided, counts inside that parent comment-item (falling back to visible comment list).
     """
     scope_js = (
-        f"document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{item_nonce}\"]') || document.querySelector('[data-e2e=\"comment-list\"]')"
+        f"document.querySelector('[{cdpmod.TARGET_TAG_ATTR}=\"{item_nonce}\"]') || ({_VISIBLE_COMMENT_LIST_JS})"
         if item_nonce
-        else "document.querySelector('[data-e2e=\"comment-list\"]')"
+        else f"({_VISIBLE_COMMENT_LIST_JS})"
     )
     raw = cdp.eval_js(f"""(() => {{
         const root = {scope_js};
@@ -3067,6 +3309,10 @@ def run_comment(
 
     cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = CommentNetworkCapture()
+    budget = ActionBudget(
+        timeout_s=float(getattr(args, "timeout", DEFAULT_COMMENT_TIMEOUT)),
+        heartbeat_s=float(getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)),
+    )
     park_info: Dict[str, Any] = {"parked": False, "skipped": bool(args.no_park)}
     claimed_row = False
     enter_dispatched = False
@@ -3114,7 +3360,8 @@ def run_comment(
         # Wait for page hydration (strictly require visible hydrated nodes, not 0x0 SSR stubs;
         # tolerate transient navigation errors from /video/->/note/ or v.douyin.com redirects)
         hydrate_dl = time.time() + 15.0
-        while time.time() < hydrate_dl:
+        while time.time() < hydrate_dl and not budget.expired():
+            budget.beat("comment_hydrate", f"target={aweme_id or raw_target}")
             cdp.pump_events(0.25)
             net.drain(cdp)
             try:
@@ -3288,8 +3535,9 @@ def run_comment(
         playback = read_and_stop_playback(cdp)
 
         # 7. Detect rendered page type and expand comment section
-        page_type = detect_page_type(cdp)
-        panel_info = expand_comment_section(cdp, net, page_type)
+        budget.beat("comment_panel", f"aweme={aweme_id}")
+        page_type = detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
+        panel_info = expand_comment_section(cdp, net, page_type, budget=budget)
 
         # 7B. Pre-submit comment restriction precheck (aweme/detail + visible comment panel DOM)
         restriction = check_comment_restriction(cdp, net, aweme_id=aweme_id)
@@ -3341,18 +3589,26 @@ def run_comment(
 
         if is_reply:
             # 8-REPLY: Locate & tag target comment item (scrolling comment list if needed)
-            find_res = scroll_and_find_comment_item(cdp, net, aweme_id=aweme_id, query=reply_to)
+            find_res = scroll_and_find_comment_item(
+                cdp, net, aweme_id=aweme_id, query=reply_to, budget=budget, page_type=page_type
+            )
             if not find_res.get("found"):
+                is_to = bool(find_res.get("timed_out"))
                 _set_result({
                     "ok": False,
                     "dry_run": not real_send,
                     "sent": False,
-                    "error": "reply_target_not_found",
+                    "timed_out": is_to,
+                    "error": "timeout_exceeded" if is_to else "reply_target_not_found",
                     "reason": find_res.get("reason", "comment_item_not_found"),
                     "error_code": None,
-                    "error_category": "target_missing",
-                    "human_message": f"未在评论区找到匹配 --reply-to={reply_to!r} 的目标评论",
-                    "retryable": False,
+                    "error_category": "timeout" if is_to else "target_missing",
+                    "human_message": (
+                        f"在超时预算内未找到匹配 --reply-to={reply_to!r} 的目标评论"
+                        if is_to
+                        else f"未在评论区找到匹配 --reply-to={reply_to!r} 的目标评论"
+                    ),
+                    "retryable": is_to,
                     "toast_text": "",
                     "aweme_id": aweme_id,
                     "task_id": task_id,
@@ -3541,6 +3797,7 @@ def run_comment(
                 item_nonce=item_nonce or "",
                 reply_btn_loc=loc,
                 target_author=str((reply_target_info or {}).get("author") or ""),
+                page_type=page_type,
             )
             reply_mode_info = {
                 "mode": signals.get("mode"),
@@ -3700,7 +3957,10 @@ def run_comment(
         draft_check = verify_draft_text(after_type_state.get("draft_text") or "", text)
         if not draft_check["matched"]:
             if is_reply:
-                close_reply_composer_cleanly(cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce)
+                close_reply_composer_cleanly(
+                    cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
+                    reply_mode=str((reply_mode_info or {}).get("mode") or ""),
+                )
             else:
                 clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
             _set_result({
@@ -3732,7 +3992,8 @@ def run_comment(
             if not getattr(args, "keep_draft", False):
                 if is_reply:
                     cleanup = close_reply_composer_cleanly(
-                        cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce
+                        cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
+                        reply_mode=str((reply_mode_info or {}).get("mode") or ""),
                     )
                     draft_cleared = bool(cleanup.get("cleared"))
                     reply_closed = bool(cleanup.get("closed"))
@@ -3819,7 +4080,10 @@ def run_comment(
         )
         if not claim_res.get("can_send"):
             if is_reply:
-                close_reply_composer_cleanly(cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce)
+                close_reply_composer_cleanly(
+                    cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
+                    reply_mode=str((reply_mode_info or {}).get("mode") or ""),
+                )
             else:
                 clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
             _set_result({
@@ -4107,7 +4371,7 @@ def add_comment_arguments(parser: argparse.ArgumentParser) -> None:
         default="",
         help="楼中楼回复指定评论（支持 cid、'作者:片段'、作者昵称或评论文本片段）",
     )
-    parser.add_argument("--type", choices=["auto", "note", "video"], default="auto", help="作品页类型提示（默认 auto）")
+    parser.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto", help="作品页类型提示（默认 auto）")
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--send", action="store_true", default=False, help="显式真发（须同时满足 send.env 总闸放行）")
@@ -4135,6 +4399,8 @@ def add_comment_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep-draft", action="store_true", default=False, help="dry-run 验真后保留输入框文本不清空")
     parser.add_argument("--no-park", action="store_true", default=False, help="结束后不停泊 work Tab（批量连跑时使用）")
     parser.add_argument("--reuse-if-loaded", action="store_true", default=False, help="若 work Tab 已在目标作品页上则跳过重新导航")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_COMMENT_TIMEOUT, help=f"总超时秒数（默认 {int(DEFAULT_COMMENT_TIMEOUT)}，0=不限）")
+    parser.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_INTERVAL, help=f"stderr 心跳间隔秒数（默认 {int(DEFAULT_HEARTBEAT_INTERVAL)}，0=关闭）")
     parser.add_argument("--lock-wait", type=float, default=60.0, help="自动套锁等待秒数（默认 60）")
     parser.add_argument("--lock-timeout", type=float, default=180.0, help="自动套锁超时秒数（默认 180）")
     parser.add_argument("--no-lock", action="store_true", default=False, help="跳过自动经 run-with-lock.sh 套锁")

@@ -1291,6 +1291,379 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
         self.assertIn("来自 DOM 的补充正文。", res["article_text"])
 
 
+class TestQAMatrixBugFixes(unittest.TestCase):
+    """Targeted regression tests for Bugs 2, 6, and 9 from the 50-case QA matrix."""
+
+    def test_parse_cn_count_text(self):
+        self.assertEqual(dread.parse_cn_count_text("评论(2)"), 2)
+        self.assertEqual(dread.parse_cn_count_text("评论(60022)"), 60022)
+        self.assertEqual(dread.parse_cn_count_text("评论(1.2万)"), 12000)
+        self.assertEqual(dread.parse_cn_count_text("3.5w"), 35000)
+        self.assertIsNone(dread.parse_cn_count_text("评论"))
+
+    def test_bug2_comments_never_false_ok_when_empty_with_comment_count_or_tab_not_found(self):
+        aid = "7000000000000000021"
+        note_url = f"https://www.douyin.com/note/{aid}"
+        budget = dread.ReadBudget(timeout_s=20.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        net.details.append({
+            "aweme_detail": {
+                "aweme_id": aid,
+                "aweme_type": 68,
+                "desc": "图文测试作品",
+                "author": {"nickname": "示例作者", "sec_uid": "sec_author"},
+                "statistics": {"comment_count": 2},
+                "status": {"allow_comment": True},
+            }
+        })
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasArticleDom" in expr:
+                return {"url": note_url, "ready_state": "complete", "has_note_detail": True}
+            if "hasCaptchaText" in expr:
+                return {"url": note_url, "title": "图文测试 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return note_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": False, "total_dom_items": 0, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return False
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        args = argparse.Namespace(target=aid, limit=20, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(dread, "_open_note_comments_tab", return_value={"clicked": False, "reason": "tab_not_found"}), \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            res, code = dread._read_comments_on_page(fake_cdp, net, args, note_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 4)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "comment_tab_not_found")
+        self.assertIn("comment_tab_not_found", res["missing"])
+        self.assertEqual(res["comment_count"], 2)
+        self.assertEqual(res["returned_top_level"], 0)
+
+    def test_bug2_open_note_comments_tab_retries_transient_nav_and_parses_count(self):
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        budget = dread.ReadBudget(timeout_s=15.0, heartbeat_s=0.0)
+
+        calls = {"n": 0}
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("CDP error Runtime.evaluate: Inspected target navigated or closed")
+            if "tabRe" in expr:
+                return {"clicked": True, "label": "评论(60022)", "x": 1046.0, "y": 258.5}
+            return 10
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        with mock.patch.object(dread.time, "sleep", return_value=None):
+            info = dread._open_note_comments_tab(fake_cdp, net, budget=budget)
+
+        self.assertTrue(info["clicked"])
+        self.assertEqual(info["ui_comment_count"], 60022)
+        self.assertEqual(info["visible_comment_count"], 10)
+
+    def test_bug2_scroll_visible_comment_list_targets_right_sidebar_not_hidden_copy0(self):
+        fake_cdp = mock.MagicMock()
+        # Probe returns Copy 1 right-sidebar visible scrollable comment-list coordinates
+        fake_cdp.eval_js.side_effect = [
+            {"found": True, "is_self_list": True, "px": 1077.0, "py": 466.0, "top": 0, "max_top": 900, "container": "comment-mainContent"},
+            {"found": True, "is_self_list": True, "px": 1077.0, "py": 466.0, "top": 620, "max_top": 1400, "container": "comment-mainContent"},
+        ]
+        with mock.patch.object(dread.cdpmod, "human_scroll", return_value={"ok": True, "moved": True}) as mock_scroll:
+            sres = dread._scroll_visible_comment_list(fake_cdp, delta_y=620)
+
+        mock_scroll.assert_called_once_with(fake_cdp, 620, x=1077.0, y=466.0)
+        self.assertTrue(sres["moved"])
+        self.assertEqual(sres["scroll_delta"], 620)
+        self.assertFalse(sres["reached_edge"])
+
+    def test_bug2_sort_time_never_queries_document_and_preserves_comment_count(self):
+        fake_cdp = mock.MagicMock()
+        captured_exprs = []
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            captured_exprs.append(expr)
+            return {"applied": False, "reason": "sort_control_not_found"}
+        fake_cdp.eval_js.side_effect = fake_eval
+
+        info = dread._try_switch_comment_sort(fake_cdp, "time")
+        self.assertEqual(info["requested"], "time")
+        self.assertFalse(info["applied"])
+        self.assertEqual(info["reason"], "sort_control_not_found")
+        # Strictly scoped — must NOT fall back to the bare `document` root!
+        self.assertNotIn("|| document;", captured_exprs[0])
+        self.assertIn("comment_panel_not_found", captured_exprs[0])
+
+    def test_bug2_reconciles_late_note_redirect_and_subcommands_never_dump_traceback(self):
+        aid = "7000000000000000022"
+        video_url = f"https://www.douyin.com/video/{aid}"
+        note_url = f"https://www.douyin.com/note/{aid}"
+        budget = dread.ReadBudget(timeout_s=20.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        net.comment_lists.append({
+            "status_code": 0,
+            "total": 1,
+            "cursor": 1,
+            "has_more": 0,
+            "comments": [{"cid": "7000000000000006001", "aweme_id": aid, "text": "重定向后的评论", "user": {"nickname": "测试用户A"}}],
+        })
+        net.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasCaptchaText" in expr:
+                return {"url": video_url, "title": "测试 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                # Late SPA redirect landed on /note/<id>!
+                return note_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 1, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        args = argparse.Namespace(target=aid, limit=10, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(dread, "_detect_work_on_page", return_value={"detected_type": "video", "reason": "fallback_video", "url": video_url, "aweme_id": aid, "detail_obj": None, "early_safety": None}), \
+             mock.patch.object(dread, "_open_note_comments_tab", return_value={"clicked": True, "label": "评论(1)", "ui_comment_count": 1}) as mock_open_tab:
+            res, code = dread._read_comments_on_page(fake_cdp, net, args, video_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["type"], "note")
+        self.assertEqual(mock_open_tab.call_count, 1)
+
+        # Unhandled CDP runtime error in cmd_comments_subcommand & cmd_read_subcommand -> pure JSON, exit 1
+        for fn, patch_target, ns in (
+            (dread.cmd_comments_subcommand, "run_comments", argparse.Namespace(target=aid, no_lock=True)),
+            (dread.cmd_read_subcommand, "run_read_auto", argparse.Namespace(target=aid, kind="auto", no_lock=True)),
+        ):
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf), \
+                 mock.patch.object(dread, patch_target, side_effect=RuntimeError("Inspected target navigated or closed")):
+                with self.assertRaises(SystemExit) as ctx:
+                    fn(ns)
+            self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertIn("Inspected target navigated or closed", payload["error"])
+            self.assertEqual(payload["missing"], ["runtime_error"])
+
+    def test_bug9_has_more_xhr_total_and_reply_threads_attached_consistency(self):
+        aid = "7000000000000000023"
+        # Duplicate page-0: stale preview has has_more=0, aligned primary has has_more=1 & inline reply
+        stale_p0 = {
+            "status_code": 0, "total": 45, "cursor": 7, "has_more": 0,
+            "comments": [{"cid": "7000000000000007001", "aweme_id": aid, "text": "旧预览", "user": {"nickname": "用户X"}}],
+        }
+        primary_p0 = {
+            "status_code": 0, "total": 45, "cursor": 7, "has_more": 1,
+            "comments": [
+                {
+                    "cid": "7000000000000007001", "aweme_id": aid, "text": "热门主评1",
+                    "reply_comment_total": 2,
+                    "user": {"nickname": "测试用户A"},
+                    "reply_comment": [{"cid": "7000000000000007101", "reply_id": "7000000000000007001", "text": "内联回复", "user": {"nickname": "示例作者"}}],
+                },
+                {
+                    "cid": "7000000000000007002", "aweme_id": aid, "text": "热门主评2",
+                    "reply_comment_total": 0,
+                    "user": {"nickname": "测试用户B"},
+                },
+            ],
+        }
+        comments, meta = dread.merge_comments_and_replies(
+            [stale_p0, primary_p0],
+            [],
+            aweme_id=aid,
+            limit=20,
+            dom_first_text="测试用户A 热门主评1",
+            comment_list_meta=[{"aweme_id": aid, "cursor": "0"}, {"aweme_id": aid, "cursor": "0"}],
+        )
+        # Primary aligned payload's has_more=True must NOT be overwritten by stale_p0's has_more=0!
+        self.assertTrue(meta["has_more"])
+        self.assertTrue(meta["xhr_has_more"])
+        self.assertEqual(meta["xhr_total"], 45)
+        self.assertEqual(meta["returned_top_level"], 2)
+        # Inline reply thread accurately counted in reply_threads_attached!
+        self.assertEqual(meta["reply_threads_attached"], 1)
+        self.assertEqual(meta["replies_attached"], 1)
+        self.assertEqual(len(comments), 2)
+
+    def test_bug6_check_safety_delegates_to_cdpmod_with_transient_nav_retry(self):
+        fake_cdp = mock.MagicMock()
+        good_res = {
+            "has_login_cookie": True,
+            "captcha_detected": False,
+            "login_expired": False,
+            "visible_login_modal": False,
+            "unavailable": False,
+            "url": "https://www.douyin.com/note/7000000000000000024",
+            "title": "测试",
+        }
+        with mock.patch.object(
+            dread.cdpmod,
+            "check_safety",
+            side_effect=[RuntimeError("Execution context was destroyed"), good_res],
+        ) as mock_cs, mock.patch.object(dread.time, "sleep", return_value=None):
+            res = dread.check_safety(fake_cdp)
+
+        self.assertEqual(mock_cs.call_count, 2)
+        self.assertFalse(res["login_expired"])
+        self.assertTrue(res["has_login_cookie"])
+
+    def test_bug2a_note_tab_cold_load_retry_and_fast_cdp_click_fallback(self):
+        # 1. Verify _open_note_comments_tab waits up to 9s (capped by budget) and fires cdp.click_point fallback at >=0.4s
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        budget = dread.ReadBudget(timeout_s=25.0, heartbeat_s=0.0)
+
+        t_state = {"now": 100.0}
+        def fake_time():
+            return t_state["now"]
+
+        vis_checks = {"n": 0}
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "tabRe" in expr:
+                return {"clicked": True, "label": "评论(2)", "x": 1046.0, "y": 258.5}
+            vis_checks["n"] += 1
+            if vis_checks["n"] == 1:
+                t_state["now"] += 0.45  # Exceeds 0.4s threshold -> should trigger cdp_click_fallback!
+                return -1
+            return 2
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        with mock.patch.object(dread.time, "time", side_effect=fake_time), \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            info = dread._open_note_comments_tab(fake_cdp, net, budget=budget)
+
+        self.assertTrue(info["clicked"])
+        self.assertTrue(info.get("cdp_click_fallback"))
+        fake_cdp.click_point.assert_called_once_with(1046.0, 258.5)
+        self.assertEqual(info["visible_comment_count"], 2)
+
+        # 2. Verify _read_comments_on_page retries _open_note_comments_tab once after initial tab_not_found
+        aid = "7000000000000000025"
+        note_url = f"https://www.douyin.com/note/{aid}"
+        budget2 = dread.ReadBudget(timeout_s=20.0, heartbeat_s=0.0)
+        fake_cdp2 = mock.MagicMock()
+        fake_cdp2.events = []
+        net2 = dread.NetworkCapture()
+        net2.comment_lists.append({
+            "status_code": 0, "total": 2, "cursor": 2, "has_more": 0,
+            "comments": [
+                {"cid": "7000000000000008001", "aweme_id": aid, "text": "冷启动评论1", "user": {"nickname": "测试用户A"}},
+            ],
+        })
+        net2.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        def fake_eval2(expr, await_promise=False, timeout=15.0):
+            if "hasArticleDom" in expr:
+                return {"url": note_url, "ready_state": "complete", "has_note_detail": True}
+            if "hasCaptchaText" in expr:
+                return {"url": note_url, "title": "冷启动测试 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return note_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 1, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp2.eval_js.side_effect = fake_eval2
+        fake_cdp2.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        args = argparse.Namespace(target=aid, limit=10, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(
+            dread,
+            "_open_note_comments_tab",
+            side_effect=[{"clicked": False, "reason": "tab_not_found"}, {"clicked": True, "label": "评论(2)", "ui_comment_count": 2}],
+        ) as mock_open, mock.patch.object(dread.time, "sleep", return_value=None):
+            res2, code2 = dread._read_comments_on_page(fake_cdp2, net2, args, note_url, aid, budget2, t0=1000.0)
+
+        self.assertEqual(code2, 0)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(mock_open.call_count, 2)
+        self.assertTrue(res2["meta"]["comments_tab"].get("retried"))
+
+    def test_bug2e_with_replies_resets_comment_scroll_top_after_pagination(self):
+        aid = "7000000000000000026"
+        note_url = f"https://www.douyin.com/note/{aid}"
+        budget = dread.ReadBudget(timeout_s=25.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        # Initial page has 1 comment (< limit=2) and has_more=1, so 1 scroll round runs!
+        net.comment_lists.append({
+            "status_code": 0, "total": 20, "cursor": 1, "has_more": 1,
+            "comments": [
+                {"cid": "7000000000000009001", "aweme_id": aid, "text": "热门1", "reply_comment_total": 3, "user": {"nickname": "测试用户A"}},
+            ],
+        })
+        net.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        call_order = []
+
+        def fake_scroll(cdp, delta_y=620):
+            call_order.append("scroll_down")
+            net.comment_lists.append({
+                "status_code": 0, "total": 20, "cursor": 2, "has_more": 0,
+                "comments": [
+                    {"cid": "7000000000000009002", "aweme_id": aid, "text": "热门2", "reply_comment_total": 0, "user": {"nickname": "测试用户B"}},
+                ],
+            })
+            net.comment_list_meta.append({"aweme_id": aid, "cursor": "1"})
+            return {"ok": True, "moved": True, "reached_edge": False}
+
+        def fake_reset(cdp):
+            call_order.append("reset_scroll_top")
+            return {"reset": True, "method": "sidebar_scrollTop_0", "top_before": 620, "top_after": 0}
+
+        def fake_expand(cdp, net_arg, budget, target_comments, max_threads=5, replies_of=""):
+            call_order.append("expand_replies")
+            return {"clicked": 1, "matched_cids": ["7000000000000009001"]}
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasArticleDom" in expr:
+                return {"url": note_url, "ready_state": "complete", "has_note_detail": True}
+            if "hasCaptchaText" in expr:
+                return {"url": note_url, "title": "分页重置测试 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return note_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 2, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        args = argparse.Namespace(target=aid, limit=2, with_replies=True, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(dread, "_open_note_comments_tab", return_value={"clicked": True, "label": "评论(20)"}), \
+             mock.patch.object(dread, "_scroll_visible_comment_list", side_effect=fake_scroll), \
+             mock.patch.object(dread, "_reset_visible_comment_list_scroll_top", side_effect=fake_reset), \
+             mock.patch.object(dread, "_find_and_click_expand_reply_buttons", side_effect=fake_expand), \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            res, code = dread._read_comments_on_page(fake_cdp, net, args, note_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(call_order, ["scroll_down", "reset_scroll_top", "expand_replies"])
+        self.assertEqual(res["meta"]["reply_expand"]["scroll_reset"]["method"], "sidebar_scrollTop_0")
+
+
 class TestCliSubparsersAndHelpers(unittest.TestCase):
     def test_register_read_subparsers_and_alias(self):
         p = argparse.ArgumentParser()

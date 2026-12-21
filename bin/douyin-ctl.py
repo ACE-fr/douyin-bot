@@ -372,22 +372,21 @@ def out_json(data: Dict[str, Any], exit_code: int = 0):
 
 
 def check_page_health(cdp: CDPClient) -> Dict[str, Any]:
-    cookies_res = cdp.call("Network.getCookies", {"urls": ["https://www.douyin.com"]})
-    names = {c.get("name", "") for c in cookies_res.get("cookies", [])}
-    has_login = any(k in names for k in ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"))
-    info = cdp.eval_js("""(() => {
+    has_login = bool(cdpmod.check_login_cookies(cdp, retry_delay=0.4, fail_open=False))
+    info = cdp.eval_js(f"""(() => {{
         const body = document.body ? document.body.innerText.slice(0, 4000) : "";
         const hasCaptchaText = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证/.test(body);
         const visibleCaptchaBoxes = [...document.querySelectorAll("[class*=captcha],[id*=captcha],[class*=verify]")]
-            .filter(e => {
+            .filter(e => {{
                 const r = e.getBoundingClientRect();
                 const cs = getComputedStyle(e);
                 return r.width > 120 && r.height > 120 && cs.visibility !== "hidden" && cs.display !== "none" && parseFloat(cs.opacity || "1") > 0;
-            }).length;
-        const loginModal = /登录后免费畅享|扫码登录|验证码登录/.test(body) && !document.querySelector("[data-e2e=user-info]");
+            }}).length;
+        // Bug 6: delegate to shared visible-modal detector (verified via elementFromPoint, never background text).
+        const loginModal = Boolean({cdpmod.VISIBLE_LOGIN_MODAL_JS});
         const videos = [...document.querySelectorAll("video")];
         const playingVideos = videos.filter(v => !v.paused && v.readyState >= 2).length;
-        return {
+        return {{
             url: location.href,
             title: document.title,
             hasCaptchaText,
@@ -395,20 +394,22 @@ def check_page_health(cdp: CDPClient) -> Dict[str, Any]:
             loginModal,
             videoCount: videos.length,
             playingVideos
-        };
-    })()""")
-    captcha_hit = bool(info["hasCaptchaText"] or info["visibleCaptchaBoxes"] > 0)
-    db_set("login_ok", "1" if has_login else "0")
+        }};
+    }})()""") or {}
+    captcha_hit = bool(info.get("hasCaptchaText") or (info.get("visibleCaptchaBoxes") or 0) > 0)
+    effective_logged_in = bool(has_login and not info.get("loginModal"))
+    db_set("login_ok", "1" if effective_logged_in else "0")
     if captcha_hit:
         db_set("fsm_state", "PAUSED_FOR_HUMAN")
         db_set("last_error", "captcha_detected")
-        log_event("WARN", "captcha", f"url={info['url']}")
-    elif not has_login:
+        log_event("WARN", "captcha", f"url={info.get('url', '')}")
+    elif not effective_logged_in:
         db_set("fsm_state", "PAUSED_FOR_HUMAN")
         db_set("last_error", "login_expired")
-        log_event("WARN", "login_expired", f"url={info['url']}")
+        log_event("WARN", "login_expired", f"url={info.get('url', '')}")
     return {
-        "logged_in": has_login,
+        "logged_in": effective_logged_in,
+        "has_login_cookie": has_login,
         "captcha_detected": captcha_hit,
         **info,
     }

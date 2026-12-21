@@ -85,12 +85,7 @@ def main() -> None:
                 target_id=tab.get("id", ""),
             )
             try:
-                try:
-                    cookies_res = cdp.call("Network.getCookies", {"urls": ["https://www.douyin.com"]}, timeout=5.0)
-                    cookie_names = {c.get("name", "") for c in cookies_res.get("cookies", [])}
-                    result["logged_in"] = any(k in cookie_names for k in ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"))
-                except Exception:
-                    result["logged_in"] = None
+                result["logged_in"] = cdpmod.check_login_cookies(cdp, retry_delay=0.4, fail_open=None)
 
                 try:
                     info = cdp.eval_js("""(() => ({

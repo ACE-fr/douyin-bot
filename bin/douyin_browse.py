@@ -40,6 +40,8 @@ FAVORITE_LIST_URL_RE = re.compile(r"/aweme/v1/web/aweme/favorite/")
 COLLECTION_LIST_URL_RE = re.compile(
     r"/aweme/v1/web/aweme/listcollection/|/aweme/v1/web/collects/"
 )
+USER_PROFILE_SELF_URL_RE = re.compile(r"/aweme/v1/web/user/profile/self/")
+USER_PROFILE_OTHER_URL_RE = re.compile(r"/aweme/v1/web/user/profile/other/")
 USER_PROFILE_URL_RE = re.compile(r"/aweme/v1/web/user/profile/(?:other|self)/")
 SEARCH_URL_RE = re.compile(
     r"/aweme/v1/web/(?:general/search/(?:single|stream)|search/item)/"
@@ -360,26 +362,44 @@ def extract_works_from_search_payloads(payloads: List[Dict[str, Any]], limit: in
     return out
 
 
-def extract_raw_profile_user(payloads: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Find the most recent valid user object from profile detail XHR payloads."""
+def extract_raw_profile_user(
+    payloads: List[Dict[str, Any]],
+    expected_sec_uid: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Find the most recent valid user object from profile detail XHR payloads.
+    When expected_sec_uid is given (viewing another user), strictly prefer an exact sec_uid match
+    and NEVER return a different user's sec_uid (prevents self-profile pollution).
+    """
+    exp = (expected_sec_uid or "").strip()
+    fallback_without_uid: Optional[Dict[str, Any]] = None
     for pl in reversed(payloads or []):
         if not isinstance(pl, dict):
             continue
         u = pl.get("user") or pl.get("user_info")
-        if isinstance(u, dict) and (u.get("nickname") or u.get("sec_uid") or u.get("uid")):
+        if not (isinstance(u, dict) and (u.get("nickname") or u.get("sec_uid") or u.get("uid"))):
+            continue
+        if exp:
+            u_sec = str(u.get("sec_uid") or "").strip()
+            if u_sec == exp:
+                return u
+            if not u_sec and fallback_without_uid is None:
+                fallback_without_uid = u
+        else:
             return u
-    return None
+    return fallback_without_uid
 
 
 def parse_profile_detail(
     profile_payloads: List[Dict[str, Any]],
     dom_profile: Optional[Dict[str, Any]] = None,
     is_self: bool = False,
+    expected_sec_uid: str = "",
 ) -> Dict[str, Any]:
     """
     Combine profile detail XHR with DOM fallback into a rich profile dict.
     """
-    u = extract_raw_profile_user(profile_payloads) or {}
+    u = extract_raw_profile_user(profile_payloads, expected_sec_uid=expected_sec_uid) or {}
     dom = dom_profile or {}
 
     nickname = str(u.get("nickname") or dom.get("nickname") or "").strip()[:60]
@@ -1523,20 +1543,34 @@ def run_feed(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
 
 def _read_profile_dom_info(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
-    return cdp.eval_js("""(() => {
+    raw = cdp.eval_js("""(() => {
         const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
-        const info = document.querySelector('[data-e2e="user-info"]') || document.body;
-        const nameEl = (info && info.querySelector('h1')) || document.querySelector('h1');
+        // Strictly scope to profile header ([data-e2e="user-info"]) and exclude global header/sidebar
+        const info = document.querySelector('[data-e2e="user-info"]');
+        const pickHeading = () => {
+            if (info) {
+                const h = info.querySelector('h1');
+                if (h) return h;
+            }
+            const h1s = [...document.querySelectorAll('h1')].filter(
+                el => !el.closest('#douyin-header, header, nav, [data-e2e="douyin-navigation"]')
+            );
+            return h1s[0] || null;
+        };
+        const nameEl = pickHeading();
         const infoText = safe((info ? info.innerText : '') || '', 1200);
         const uidMatch = infoText.match(/抖音号[：:]\\s*([A-Za-z0-9._-]+)/);
         const ipMatch = infoText.match(/IP属地[：:]\\s*([^\\s\\n]+)/);
-        const sigEl = document.querySelector('[data-e2e="user-info"] [data-e2e="user-signature"], [class*="signature"]');
+        const sigEl = info
+            ? info.querySelector('[data-e2e="user-signature"], [class*="signature"]')
+            : null;
         const followBtn = document.querySelector('[data-e2e="user-info-follow-btn"]');
         const followText = followBtn ? safe((followBtn.innerText || '').trim(), 20) : '';
         const secM = (location.pathname || '').match(/\\/user\\/([^/?#]+)/);
         const secUid = (secM && secM[1] !== 'self') ? decodeURIComponent(secM[1]) : '';
+        const titleClean = safe((document.title || '').replace(/的抖音.*$/, '').trim(), 60);
         return {
-            nickname: nameEl ? safe((nameEl.innerText || '').trim(), 60) : safe(document.title || '', 60),
+            nickname: nameEl ? safe((nameEl.innerText || '').trim(), 60) : titleClean,
             sec_uid: secUid,
             unique_id: uidMatch ? uidMatch[1] : '',
             ip_location: ipMatch ? ipMatch[1] : '',
@@ -1544,7 +1578,8 @@ def _read_profile_dom_info(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             follow_btn_text: followText,
             url: location.href,
         };
-    })()""") or {"nickname": "", "url": ""}
+    })()""")
+    return raw if isinstance(raw, dict) else {"nickname": "", "url": ""}
 
 
 def _click_profile_tab(cdp: cdpmod.CDPClient, tab: str) -> Dict[str, Any]:
@@ -1655,11 +1690,14 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     limit = max(1, min(30, int(getattr(args, "limit", 10) or 10)))
     no_park = bool(getattr(args, "no_park", False))
     is_self = raw_target.strip().lower() == "self" or profile_url.rstrip("/").endswith("/user/self")
+    expected_sec_uid = "" if is_self else (extract_sec_uid_from_url(profile_url) or "")
+    target_profile_key = "profile_self" if is_self else "profile_other"
 
     work_tab = cdpmod.get_work_tab()
     cdp = cdpmod.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = MultiNetworkCapture({
-        "profile": USER_PROFILE_URL_RE,
+        "profile_self": USER_PROFILE_SELF_URL_RE,
+        "profile_other": USER_PROFILE_OTHER_URL_RE,
         "posts": POST_LIST_URL_RE,
         "likes": FAVORITE_LIST_URL_RE,
         "favorites": COLLECTION_LIST_URL_RE,
@@ -1672,31 +1710,75 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         cdp.events.clear()
         cdp.call("Page.navigate", {"url": profile_url}, timeout=20.0)
 
-        # Wait for profile hydration
+        # Wait for profile hydration (strictly require target_profile_key; for tab=="posts",
+        # do NOT break on user-info/profile XHR alone while posts XHR & post-list DOM are still loading!)
         dl = time.time() + 14.0
         while time.time() < dl:
             cdp.pump_events(0.30)
             net.collect(cdp)
-            if net.get("posts") and (net.get("profile") or is_self):
+            has_profile_xhr = bool(net.get(target_profile_key))
+            has_posts_xhr = bool(net.get("posts"))
+            if has_posts_xhr and has_profile_xhr:
                 time.sleep(0.35)
                 net.collect(cdp)
                 break
             try:
-                has_dom = cdp.eval_js("""(() => {
+                raw_dom = cdp.eval_js("""(() => {
                     const info = document.querySelector('[data-e2e="user-info"]');
-                    const list = document.querySelector('[data-e2e="user-post-list"]');
-                    if (list && list.querySelectorAll('a[href*="/video/"], a[href*="/note/"]').length > 0) return true;
-                    return Boolean(info && (info.innerText || '').trim().length > 10);
+                    const list = document.querySelector('[data-e2e="user-post-list"], [data-e2e="user-work-tab"]');
+                    const listText = list ? String(list.innerText || '').slice(0, 300) : '';
+                    return {
+                        has_info_dom: Boolean(info && (info.innerText || '').trim().length > 10),
+                        has_posts_dom: Boolean(list && list.querySelectorAll('a[href*="/video/"], a[href*="/note/"], a[href*="/article/"]').length > 0),
+                        has_empty_or_private_dom: /暂无作品|还没有发布作品|私密账号|该账号已设为私密|不可见/.test(listText),
+                    };
                 })()""")
-                if has_dom:
-                    time.sleep(0.50)
-                    net.collect(cdp)
-                    if net.get("profile") or net.get("posts") or (time.time() > dl - 8.0):
+                dom_flags = raw_dom if isinstance(raw_dom, dict) else {}
+                has_info_dom = bool(dom_flags.get("has_info_dom"))
+                has_posts_dom = bool(dom_flags.get("has_posts_dom"))
+                has_empty_dom = bool(dom_flags.get("has_empty_or_private_dom"))
+
+                if tab != "posts":
+                    # Switching to likes/favorites only needs profile header + profile XHR ready
+                    if (has_profile_xhr and has_info_dom) or (has_info_dom and time.time() > dl - 6.0):
+                        time.sleep(0.35)
+                        net.collect(cdp)
+                        break
+                else:
+                    if has_posts_xhr and has_info_dom:
+                        time.sleep(0.35)
+                        net.collect(cdp)
+                        break
+                    if has_posts_dom:
+                        # Post cards rendered in DOM; give /aweme/v1/web/aweme/post/ a brief window to finish
+                        for _ in range(2):
+                            cdp.pump_events(0.25)
+                            net.collect(cdp)
+                            if net.get("posts"):
+                                break
+                        break
+                    if has_profile_xhr:
+                        cur_u = extract_raw_profile_user(net.get(target_profile_key), expected_sec_uid=expected_sec_uid)
+                        known_empty = bool(
+                            isinstance(cur_u, dict)
+                            and (cur_u.get("aweme_count") == 0 or cur_u.get("secret") == 1)
+                        )
+                        if known_empty or has_empty_dom:
+                            time.sleep(0.35)
+                            net.collect(cdp)
+                            break
+                    if has_info_dom and time.time() > dl - 2.0:
+                        net.collect(cdp)
                         break
             except Exception:
                 pass
 
         safety = cdpmod.check_safety(cdp)
+        if safety["login_expired"] and not safety["captcha_detected"]:
+            # Retry once after brief settle in case navigation was mid-hydration
+            cdp.pump_events(0.80)
+            net.collect(cdp)
+            safety = cdpmod.check_safety(cdp)
         if safety["captcha_detected"] or safety["login_expired"]:
             reason = "captcha_detected" if safety["captcha_detected"] else "login_expired"
             cdpmod.log_safety_pause(f"profile_{reason}", f"url={safety['url']}")
@@ -1708,10 +1790,21 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             }, cdpmod.EXIT_CAPTCHA_OR_AUTH
 
         dom_profile = _read_profile_dom_info(cdp)
-        if not is_self and any("/user/profile/self/" in (r.get("url") or "") for r in net.get_records("profile")):
-            is_self = True
-        raw_user = extract_raw_profile_user(net.get("profile"))
-        profile = parse_profile_detail(net.get("profile"), dom_profile=dom_profile, is_self=is_self)
+        # Only infer is_self when caller passed their own sec_uid explicitly AND it literally matches self_user.sec_uid
+        if not is_self and expected_sec_uid and not net.get("profile_other"):
+            self_user = extract_raw_profile_user(net.get("profile_self"))
+            if isinstance(self_user, dict) and str(self_user.get("sec_uid") or "").strip() == expected_sec_uid:
+                is_self = True
+                target_profile_key = "profile_self"
+
+        target_profile_payloads = net.get(target_profile_key)
+        raw_user = extract_raw_profile_user(target_profile_payloads, expected_sec_uid=expected_sec_uid)
+        profile = parse_profile_detail(
+            target_profile_payloads,
+            dom_profile=dom_profile,
+            is_self=is_self,
+            expected_sec_uid=expected_sec_uid,
+        )
 
         # Switch tab if likes or favorites requested
         tab_private = False
@@ -1819,6 +1912,8 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         for idx, w in enumerate(works, 1):
             w["index"] = idx
 
+        has_more_val = _payloads_have_more(net.get(tab))
+        aweme_count_total = profile.get("aweme_count")
         return {
             "ok": True,
             "profile_name": profile.get("nickname") or dom_profile.get("nickname") or "",
@@ -1829,6 +1924,8 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "url": dom_snap.get("url") or dom_profile.get("url") or profile_url,
             "source": source_used,
             "count": len(works),
+            "aweme_count": aweme_count_total,
+            "has_more": bool(has_more_val) if has_more_val is not None else False,
             "works": works,
             "ms": round((time.time() - t0) * 1000, 1),
         }, cdpmod.EXIT_OK
@@ -1983,6 +2080,11 @@ def run_search(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                     pass
 
         safety = cdpmod.check_safety(cdp)
+        if safety["login_expired"] and not safety["captcha_detected"]:
+            # Wait briefly & re-verify once so transient unhydrated search loads never poison fsm_state
+            cdp.pump_events(0.90)
+            net.collect(cdp)
+            safety = cdpmod.check_safety(cdp)
         if safety["captcha_detected"] or safety["login_expired"]:
             reason = "captcha_detected" if safety["captcha_detected"] else "login_expired"
             cdpmod.log_safety_pause(f"search_{reason}", f"keyword={keyword} url={safety['url']}")
@@ -2124,44 +2226,46 @@ def _trigger_notifications_panel(
     Hover #douyin-header [data-e2e="something-button"] ("通知") to open the notifications popover
     containing [data-e2e="cur-filter"]. Polls up to ~2.5s after hover before falling back to click.
     """
-    raw_pt = cdp.eval_js("""(() => {
-        const hdr = document.querySelector('#douyin-header, header') || document;
-        const matchNotice = (el) => {
-            const r = el.getBoundingClientRect();
-            if (r.width < 16 || r.height < 16 || r.width > 140 || r.height > 80 || r.bottom > 110) return false;
-            const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-            return txt === '通知' || /^通知\\d*\\+?$/.test(txt);
-        };
-        // Verified live selector: #douyin-header [data-e2e="something-button"] with text "通知"
-        let target = [...hdr.querySelectorAll('[data-e2e="something-button"]')].find(matchNotice) || null;
-        if (!target) {
-            for (const sel of ['[data-e2e="douyin-header-notice"]', '[data-e2e="header-notice"]', '[aria-label*="通知"]']) {
-                const cands = [...hdr.querySelectorAll(sel)].filter(el => {
-                    const r = el.getBoundingClientRect();
-                    return r.width >= 16 && r.height >= 16 && r.top >= 0 && r.bottom <= 110;
-                });
-                if (cands.length) { target = cands[0]; break; }
+    def _probe_notice_btn() -> Dict[str, Any]:
+        raw_pt = cdp.eval_js("""(() => {
+            const hdr = document.querySelector('#douyin-header, header') || document;
+            const matchNotice = (el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 16 || r.height < 16 || r.width > 140 || r.height > 80 || r.bottom > 110) return false;
+                const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
+                return txt === '通知' || /^通知\\d*\\+?$/.test(txt);
+            };
+            // Verified live selector: #douyin-header [data-e2e="something-button"] with text "通知"
+            let target = [...hdr.querySelectorAll('[data-e2e="something-button"]')].find(matchNotice) || null;
+            if (!target) {
+                for (const sel of ['[data-e2e="douyin-header-notice"]', '[data-e2e="header-notice"]', '[aria-label*="通知"]']) {
+                    const cands = [...hdr.querySelectorAll(sel)].filter(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 16 && r.height >= 16 && r.top >= 0 && r.bottom <= 110;
+                    });
+                    if (cands.length) { target = cands[0]; break; }
+                }
             }
-        }
-        if (!target) {
-            const cands = [...hdr.querySelectorAll('div, span, button, a')].filter(matchNotice);
-            cands.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
-            target = cands[0] || null;
-        }
-        if (!target) return {found: false};
-        const r = target.getBoundingClientRect();
-        return {
-            found: true,
-            e2e: target.getAttribute('data-e2e') || '',
-            x: +(r.x + r.width / 2).toFixed(1),
-            y: +(r.y + r.height / 2).toFixed(1),
-            text: (target.innerText || '').trim().slice(0, 30),
-        };
-    })()""")
-    pt = raw_pt if isinstance(raw_pt, dict) else {"found": False}
+            if (!target) {
+                const cands = [...hdr.querySelectorAll('div, span, button, a')].filter(matchNotice);
+                cands.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+                target = cands[0] || null;
+            }
+            if (!target) return {found: false};
+            const r = target.getBoundingClientRect();
+            return {
+                found: true,
+                e2e: target.getAttribute('data-e2e') || '',
+                x: +(r.x + r.width / 2).toFixed(1),
+                y: +(r.y + r.height / 2).toFixed(1),
+                text: (target.innerText || '').trim().slice(0, 30),
+            };
+        })()""")
+        return raw_pt if isinstance(raw_pt, dict) else {"found": False}
 
+    pt = _probe_notice_btn()
     if not pt.get("found"):
-        return pt
+        return {"found": False, "panel_opened": False}
 
     def _is_panel_open() -> bool:
         try:
@@ -2174,24 +2278,37 @@ def _trigger_notifications_panel(
         except Exception:
             return False
 
-    # Move from below header -> hover target center so pointerenter/mouseenter triggers cleanly
-    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": max(0.0, pt["x"] - 20.0), "y": pt["y"] + 90.0})
-    time.sleep(0.08)
-    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["x"], "y": pt["y"]})
-
     opened = False
-    hover_dl = time.time() + 2.5
-    while time.time() < hover_dl:
-        cdp.pump_events(0.25)
-        if net is not None:
-            net.collect(cdp)
-        opened = _is_panel_open()
+    attempts = 0
+    for attempt in range(3):
+        attempts = attempt + 1
+        if attempt > 0:
+            # Cold wake-up retry: park cursor in body, wait for React header re-hydration, re-measure coords
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 120.0, "y": 320.0})
+            time.sleep(0.55)
+            re_pt = _probe_notice_btn()
+            if re_pt.get("found"):
+                pt = re_pt
+
+        # Move from below header -> hover target center so pointerenter/mouseenter triggers cleanly
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": max(0.0, pt["x"] - 20.0), "y": pt["y"] + 90.0})
+        time.sleep(0.08)
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["x"], "y": pt["y"]})
+
+        hover_dl = time.time() + 2.5
+        while time.time() < hover_dl:
+            cdp.pump_events(0.25)
+            if net is not None:
+                net.collect(cdp)
+            opened = _is_panel_open()
+            if opened or (net is not None and _has_notice_list_payload(net.get("notice"))):
+                break
+
         if opened or (net is not None and _has_notice_list_payload(net.get("notice"))):
             break
 
-    if not opened and not (net is not None and _has_notice_list_payload(net.get("notice"))):
         cdp.human_click(pt["x"], pt["y"])
-        click_dl = time.time() + 1.8
+        click_dl = time.time() + 1.6
         while time.time() < click_dl:
             cdp.pump_events(0.25)
             if net is not None:
@@ -2200,7 +2317,11 @@ def _trigger_notifications_panel(
             if opened or (net is not None and _has_notice_list_payload(net.get("notice"))):
                 break
 
+        if opened or (net is not None and _has_notice_list_payload(net.get("notice"))):
+            break
+
     pt["panel_opened"] = opened
+    pt["attempts"] = attempts
     return pt
 
 
@@ -2383,31 +2504,43 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         # Use lightweight /user/self page on work Tab (zero autoplay video, has header notification trigger)
         cdp.call("Page.navigate", {"url": "https://www.douyin.com/user/self"}, timeout=20.0)
 
-        # Wait for full header hydration (document complete + visible "通知" button)
+        # Wait for stable React header hydration (per live Pi probe: [data-e2e="user-info"] can flicker
+        # at ~3s during re-hydration and [data-e2e="something-button"] "通知" stabilizes by ~4.5s).
         hdr_dl = time.time() + 12.0
+        stable_ticks = 0
         while time.time() < hdr_dl:
-            cdp.pump_events(0.25)
+            cdp.pump_events(0.30)
             net.collect(cdp)
             try:
                 ready = cdp.eval_js("""(() => {
                     if (document.readyState !== 'complete') return false;
                     const hdr = document.querySelector('#douyin-header, header');
                     if (!hdr) return false;
-                    const btns = [...hdr.querySelectorAll('[data-e2e="something-button"], div, span, button, a')];
-                    return btns.some(el => {
+                    const matchNotice = (el) => {
                         const r = el.getBoundingClientRect();
                         if (r.width < 16 || r.height < 16 || r.width > 140 || r.bottom > 110) return false;
                         const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
                         return txt === '通知' || /^通知\\d*\\+?$/.test(txt);
-                    });
+                    };
+                    const hasE2eBell = [...hdr.querySelectorAll('[data-e2e="something-button"]')].some(matchNotice);
+                    const hasProfile = Boolean(document.querySelector('[data-e2e="user-info"]'));
+                    return hasE2eBell && hasProfile;
                 })()""")
                 if ready:
-                    time.sleep(0.80)
-                    break
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        time.sleep(0.60)
+                        break
+                else:
+                    stable_ticks = 0
             except Exception:
-                pass
+                stable_ticks = 0
 
         safety = cdpmod.check_safety(cdp)
+        if safety["login_expired"] and not safety["captcha_detected"]:
+            cdp.pump_events(0.80)
+            net.collect(cdp)
+            safety = cdpmod.check_safety(cdp)
         if safety["captcha_detected"] or safety["login_expired"]:
             reason = "captcha_detected" if safety["captcha_detected"] else "login_expired"
             cdpmod.log_safety_pause(f"notifications_{reason}", f"url={safety['url']}")
@@ -2442,6 +2575,10 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 if isinstance(p, dict) and any(k in p for k in ("notice_list_v2", "notice_list", "notices"))
             )
             filter_info = _select_notifications_filter(cdp, category)
+            if not filter_info.get("switched") and filter_info.get("reason") == "cur_filter_not_found":
+                # Re-trigger panel once in case hover popover closed or hydrated late
+                trigger = _trigger_notifications_panel(cdp, net=net)
+                filter_info = _select_notifications_filter(cdp, category)
             if filter_info.get("switched"):
                 f_dl = time.time() + 5.0
                 while time.time() < f_dl:
@@ -2469,6 +2606,20 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             )
             source_used = "xhr"
         else:
+            if not trigger.get("panel_opened"):
+                return {
+                    "ok": False,
+                    "error": "notifications_panel_not_opened",
+                    "unread_count": 0,
+                    "category": category,
+                    "unread_only": unread_only,
+                    "source": "none",
+                    "trigger": trigger,
+                    "filter": filter_info,
+                    "count": 0,
+                    "items": [],
+                    "ms": round((time.time() - t0) * 1000, 1),
+                }, cdpmod.EXIT_FAILED_DEFINITE
             extracted = _read_notifications_dom_fallback(
                 cdp,
                 category=category,
@@ -2779,7 +2930,7 @@ def run_follow(
 
     cdp = cdpmod.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = MultiNetworkCapture(
-        {"profile": USER_PROFILE_URL_RE, "submit": FOLLOW_COMMIT_URL_RE},
+        {"profile_other": USER_PROFILE_OTHER_URL_RE, "submit": FOLLOW_COMMIT_URL_RE},
         submit_keys={"submit"},
     )
     no_park = bool(getattr(args, "no_park", False))
@@ -2893,7 +3044,7 @@ def run_follow(
             return result_payload, result_code
 
         # 4. State-first check BEFORE clicking (never blindly toggle!)
-        raw_user = extract_raw_profile_user(net.get("profile"))
+        raw_user = extract_raw_profile_user(net.get("profile_other"), expected_sec_uid=sec_uid)
         dom_btn = _locate_follow_button_dom(cdp)
         state_before = evaluate_follow_state(
             dom_btn=dom_btn,
@@ -3421,10 +3572,15 @@ def run_engage(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 
     all_ok = (aborted_reason is None) and all(v.get("ok") for v in results.values())
     primary_err = errors[0] if errors else None
+    detected_page_type = next(
+        (str(v.get("page_type")) for v in results.values() if v.get("page_type")),
+        (getattr(args, "type", "auto") if getattr(args, "type", "auto") != "auto" else None),
+    )
     payload: Dict[str, Any] = {
         "ok": all_ok,
         "dry_run": not want_send,
         "target": args.target,
+        "page_type": detected_page_type,
         "task_id": task_id,
         "steps_executed": list(results.keys()),
         "aborted_reason": aborted_reason,
@@ -3564,7 +3720,7 @@ def register_browse_subparsers(subparsers: Any) -> None:
     p_eng.add_argument("--favorite", action="store_true", default=False, help="执行收藏")
     p_eng.add_argument("--comment", default="", help="发表评论文本")
     p_eng.add_argument("--task-id", default="", help="幂等账本 task_id（--send 必填）")
-    p_eng.add_argument("--type", choices=["auto", "note", "video"], default="auto")
+    p_eng.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto")
     p_eng.add_argument("--dedupe", choices=["any", "same-text", "off"], default="any")
     p_eng.add_argument("--author", default=cdpmod.get_default_self_author(), help="查重匹配的己方昵称子串（默认读取 DOUYIN_SELF_NICKNAME）")
     p_eng.add_argument("--audit-retry", action="store_true", default=False)

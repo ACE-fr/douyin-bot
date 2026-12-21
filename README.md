@@ -96,11 +96,11 @@ chmod 600 /var/lib/seestars/send.env
 | **主页详情与多 Tab（作品 / 喜欢 / 收藏）** | `./bin/douyin-ctl.py profile self --limit 10`<br>`./bin/douyin-ctl.py profile <sec_uid> --tab posts\|likes\|favorites --limit 10` |
 | **关注 / 取消关注博主（幂等防误切，默认 dry-run）** | `./bin/douyin-ctl.py follow <sec_uid或URL> --task-id f1 [--unfollow] [--send]` |
 | **刷信息流（推荐/关注/朋友，自动跳过直播）** | `./bin/douyin-ctl.py feed --source recommend`<br>`./bin/douyin-ctl.py feed --next 1 --skip-live` |
-| **全量只读看作品（单次加载自动判图文/视频/长文 `/article/`）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]` |
-| **极速评论巡检与楼中楼子回复（零翻图/零抽帧）** | `./bin/douyin-ctl.py comments <aweme_id或URL> --limit 20 [--with-replies] [--replies-of <cid>]` |
-| **作品评论 / 楼中楼回复（含限评预检与错误码翻译）** | `./bin/douyin-ctl.py comment <ID> "文案" --task-id t1 [--reply-to <cid\|作者\|片段>] [--send]` |
-| **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--send]`<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--send]` |
-| **同作品一次加载串行赞/藏/评（透出可读错误原因）** | `./bin/douyin-ctl.py engage <ID> --like --favorite --comment "文案" --task-id t1 [--reuse-if-loaded] [--send]` |
+| **全量只读看作品（单次加载自动判图文/视频/长文 `/article/`）** | `./bin/douyin-ctl.py read <aweme_id或URL> [--type auto\|note\|video\|article] [--comments-only] [--timeout 45] [--heartbeat 5] [--keep-page]` |
+| **极速评论巡检与楼中楼子回复（零翻图/零抽帧）** | `./bin/douyin-ctl.py comments <aweme_id或URL> --limit 20 [--with-replies] [--replies-of <cid>]`<br>明确区分返回 `comment_count` / `xhr_total` / `returned_top_level` / `has_more` / `reply_threads_attached` |
+| **作品评论 / 楼中楼回复（含限评预检与错误码翻译）** | `./bin/douyin-ctl.py comment <ID> "文案" --task-id t1 [--type auto\|note\|video\|article] [--reply-to <cid\|作者\|片段>] [--timeout 45] [--heartbeat 5] [--send]` |
+| **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]` |
+| **同作品一次加载串行赞/藏/评（透出可读错误原因）** | `./bin/douyin-ctl.py engage <ID> --like --favorite --comment "文案" --task-id t1 [--type auto\|note\|video\|article] [--reuse-if-loaded] [--send]` |
 | **拟人分段惯性滚动** | `./bin/douyin-ctl.py scroll down 420 [--target CSS/@eN] [--at x,y]` |
 | **停泊 work Tab 释放资源** | `./bin/douyin-ctl.py park-work` |
 

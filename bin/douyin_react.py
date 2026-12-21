@@ -78,6 +78,8 @@ EXIT_UNKNOWN_AUDIT = dc.EXIT_UNKNOWN_AUDIT
 
 HEADER_SAFE_TOP = dc.HEADER_SAFE_TOP
 BUTTON_MIN_SIZE = 16.0
+DEFAULT_REACT_TIMEOUT = 35.0
+DEFAULT_HEARTBEAT_INTERVAL = dc.DEFAULT_HEARTBEAT_INTERVAL
 
 DIGG_SUBMIT_URL_RE = re.compile(r"/aweme/v1/web/commit/item/digg/?(?:\?|$)")
 COLLECT_SUBMIT_URL_RE = re.compile(r"/aweme/v1/web/aweme/collect/?(?:\?|$)")
@@ -799,24 +801,27 @@ def select_click_target(
                 svg_rect = item.get("svg_rect")
                 vb = str(item.get("svg_viewbox") or "").strip()
                 vb_ok = (vb == expected_vb)
-                target_rect = svg_rect if _rect_is_visible(svg_rect) else item["rect"]
-                pt = _rect_center(target_rect)
-                return {
-                    "found": True,
-                    "source": "detail-video-info-share-anchor",
-                    "e2e_attr": "detail-video-info",
-                    "tier_label": f"detail-bar[share{offset:+d}]",
-                    "candidate_idx": None,
-                    "detail_item_idx": int(item.get("idx", target_idx)),
-                    "rect": item["rect"],
-                    "svg_rect": svg_rect,
-                    "svg_viewbox": vb,
-                    "viewbox_matched": vb_ok,
-                    "item_text": item.get("text", ""),
-                    "click_point": pt,
-                    "needs_scroll": dc.needs_scroll_into_view(target_rect, vp),
-                    "rejected": rejected,
-                }
+                if vb and not vb_ok:
+                    rejected.append({"detail_item_idx": target_idx, "reason": f"detail_bar_viewbox_mismatch:{vb}!={expected_vb}"})
+                else:
+                    target_rect = svg_rect if _rect_is_visible(svg_rect) else item["rect"]
+                    pt = _rect_center(target_rect)
+                    return {
+                        "found": True,
+                        "source": "detail-video-info-share-anchor",
+                        "e2e_attr": "detail-video-info",
+                        "tier_label": f"detail-bar[share{offset:+d}]",
+                        "candidate_idx": None,
+                        "detail_item_idx": int(item.get("idx", target_idx)),
+                        "rect": item["rect"],
+                        "svg_rect": svg_rect,
+                        "svg_viewbox": vb,
+                        "viewbox_matched": vb_ok,
+                        "item_text": item.get("text", ""),
+                        "click_point": pt,
+                        "needs_scroll": dc.needs_scroll_into_view(target_rect, vp),
+                        "rejected": rejected,
+                    }
             else:
                 rejected.append({"detail_item_idx": target_idx, "reason": "detail_bar_item_not_visible"})
 
@@ -1392,22 +1397,34 @@ def read_react_state(
     aweme_id: str,
     check_xhr: bool = True,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    net.collect(cdp)
-    dom_snap = collect_react_dom_snapshot(cdp, action_type)
-    anchor, anchor_rejected, anchor_err = select_state_anchor(
-        dom_snap.get("state_candidates") or [], expected_aweme_id=aweme_id
-    )
-    detail_xhr = net.get_detail_for_aweme(aweme_id) if check_xhr else None
-    state_eval = evaluate_action_state(
-        action_type=action_type,
-        anchor=anchor,
-        detail_xhr=detail_xhr,
-        check_xhr=check_xhr,
-        anchor_error=anchor_err,
-    )
-    state_eval["anchor_tier"] = anchor.get("tier_label") if anchor else None
-    state_eval["anchor_visible"] = bool(anchor.get("visible")) if anchor else False
-    state_eval["anchor_rejected"] = anchor_rejected
+    def _read_once() -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+        net.collect(cdp)
+        snap = collect_react_dom_snapshot(cdp, action_type)
+        anc, anc_rej, anc_err = select_state_anchor(
+            snap.get("state_candidates") or [], expected_aweme_id=aweme_id
+        )
+        dxhr = net.get_detail_for_aweme(aweme_id) if check_xhr else None
+        ev = evaluate_action_state(
+            action_type=action_type,
+            anchor=anc,
+            detail_xhr=dxhr,
+            check_xhr=check_xhr,
+            anchor_error=anc_err,
+        )
+        ev["anchor_tier"] = anc.get("tier_label") if anc else None
+        ev["anchor_visible"] = bool(anc.get("visible")) if anc else False
+        ev["anchor_rejected"] = anc_rej
+        return ev, snap, anc
+
+    state_eval, dom_snap, anchor = _read_once()
+    # Single settle retry on initial read when state anchor hasn't finished hydrating yet (e.g. /article/ like)
+    if check_xhr and state_eval.get("state") == "unclear" and anchor is None:
+        try:
+            cdp.pump_events(0.35)
+        except Exception:
+            pass
+        time.sleep(0.15)
+        state_eval, dom_snap, _ = _read_once()
     return state_eval, dom_snap
 
 
@@ -1443,7 +1460,10 @@ def locate_and_prepare_button(
                 const nodes = [...document.querySelectorAll('[data-e2e="{e2e_attr}"]')];
                 return nodes[{int(cand_idx)}] || null;
             }})()"""
-        if source == "detail-video-info-share-anchor":
+        if detail_idx is not None and (
+            source == "detail-video-info-share-anchor"
+            or bool((dom_snap.get("detail_bar") or {}).get("has_share_anchor"))
+        ):
             return f"""(() => {{
                 const di = document.querySelector('[data-e2e="detail-video-info"]');
                 const sh = di ? di.querySelector('[data-e2e="video-share-icon-container"]') : null;
@@ -1455,7 +1475,7 @@ def locate_and_prepare_button(
             if (!di) return null;
             const svg = di.querySelector('svg[viewBox="{spec["detail_svg_viewbox"]}"]');
             if (!svg) return null;
-            return (svg.closest('div') && svg.closest('div').parentElement) || svg.parentElement || svg;
+            return svg.closest('div') || svg.parentElement || svg;
         }})()"""
 
     raw_el_expr = _resolve_js_element_expr()
@@ -1708,17 +1728,33 @@ def prepare_comment_like_button(
     if m.get("missing"):
         return {"found": False, "reason": "comment_like_button_disappeared_after_scroll"}
 
-    if allow_scroll and not (m.get("occlusion") or {}).get("ok") and (m.get("occlusion") or {}).get("in_header"):
-        comp = cdpmod.compensate_header_occlusion(cdp, nonce=btn_nonce)
-        if not comp.get("adjusted"):
+    occ_cur = m.get("occlusion") or {}
+    if allow_scroll and not occ_cur.get("ok") and not occ_cur.get("hit_is_login_or_captcha"):
+        if occ_cur.get("in_header"):
+            comp = cdpmod.compensate_header_occlusion(cdp, nonce=btn_nonce)
+            if not comp.get("adjusted"):
+                cdp.eval_js(f"""(() => {{
+                    const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
+                    if (el) el.scrollIntoView({{block: 'end', inline: 'nearest'}});
+                    return Boolean(el);
+                }})()""")
+                time.sleep(0.30)
+            scrolled = True
+            m = _measure_and_occ()
+        elif not scrolled:
+            # Target may sit inside a sub-viewport scrollable container (e.g. /note/ right-sidebar comment list)
+            # clipped behind the bottom composer bar even though rect is inside the outer viewport.
             cdp.eval_js(f"""(() => {{
                 const el = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
-                if (el) el.scrollIntoView({{block: 'end', inline: 'nearest'}});
+                if (el) el.scrollIntoView({{block: 'center', inline: 'nearest'}});
                 return Boolean(el);
             }})()""")
             time.sleep(0.30)
-        scrolled = True
-        m = _measure_and_occ()
+            scrolled = True
+            m = _measure_and_occ()
+
+    if m.get("missing"):
+        return {"found": False, "reason": "comment_like_button_disappeared_after_scroll"}
 
     r_after = m["rect"]
     return {
@@ -1877,6 +1913,10 @@ def run_comment_like(
 
     cdp = dc.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = ReactNetworkCapture(action_type)
+    budget = dc.ActionBudget(
+        timeout_s=float(getattr(args, "timeout", DEFAULT_REACT_TIMEOUT)),
+        heartbeat_s=float(getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)),
+    )
     park_info: Dict[str, Any] = {"parked": False, "skipped": bool(args.no_park)}
     claimed_row = False
     click_dispatched = False
@@ -1921,14 +1961,24 @@ def run_comment_like(
 
         # Wait for page hydration
         hydrate_dl = time.time() + 15.0
-        while time.time() < hydrate_dl:
+        while time.time() < hydrate_dl and not budget.expired():
+            budget.beat("comment_like_hydrate", f"target={aweme_id or raw_target}")
             cdp.pump_events(0.25)
             net.drain(cdp)
             try:
                 ready = cdp.eval_js("""(() => {
                     const p = location.pathname || '';
-                    if (p.startsWith('/note/') || p.startsWith('/slides/') || document.querySelector('[data-e2e="note-detail"]')) {
-                        return Boolean(document.querySelector('[data-e2e="note-detail"]'));
+                    const isNotePath = p.startsWith('/note/') || p.startsWith('/slides/');
+                    const noteDetail = document.querySelector('[data-e2e="note-detail"]');
+                    if (isNotePath || noteDetail) {
+                        if (!noteDetail) return false;
+                        const pc = document.querySelector('[data-e2e="player-container"]');
+                        const hasCtrl = Boolean(pc && (pc.querySelector('xg-icon.xgplayer-play') || [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100)));
+                        const hasVisList = [...document.querySelectorAll('[data-e2e="comment-list"]')].some(el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 50 && r.height > 30;
+                        });
+                        return hasCtrl || hasVisList;
                     }
                     const vi = document.querySelector('[data-e2e="detail-video-info"]');
                     const hasList = Boolean(document.querySelector('[data-e2e="comment-list"]'));
@@ -2043,24 +2093,33 @@ def run_comment_like(
 
         # 6. Stop playback & expand comment section
         playback = dc.read_and_stop_playback(cdp)
-        page_type = dc.detect_page_type(cdp)
-        panel_info = dc.expand_comment_section(cdp, net, page_type)
+        budget.beat("comment_like_panel", f"aweme={aweme_id}")
+        page_type = dc.detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
+        panel_info = dc.expand_comment_section(cdp, net, page_type, budget=budget)
 
         # 7. Find & tag target comment item (scrolling comment list if needed)
         query = cid_opt or match_opt
-        find_res = dc.scroll_and_find_comment_item(cdp, net, aweme_id=aweme_id, query=query)
+        find_res = dc.scroll_and_find_comment_item(
+            cdp, net, aweme_id=aweme_id, query=query, budget=budget, page_type=page_type
+        )
         if not find_res.get("found"):
+            is_to = bool(find_res.get("timed_out"))
             _set_result({
                 "ok": False,
                 "dry_run": not real_send,
                 "clicked": False,
                 "sent": False,
-                "error": "comment_not_found",
+                "timed_out": is_to,
+                "error": "timeout_exceeded" if is_to else "comment_not_found",
                 "reason": find_res.get("reason", "comment_item_not_found"),
                 "error_code": None,
-                "error_category": "target_missing",
-                "human_message": f"未在评论区找到目标评论（{query}）",
-                "retryable": False,
+                "error_category": "timeout" if is_to else "target_missing",
+                "human_message": (
+                    f"在超时预算内未找到目标评论（{query}）"
+                    if is_to
+                    else f"未在评论区找到目标评论（{query}）"
+                ),
+                "retryable": is_to,
                 "toast_text": "",
                 "aweme_id": aweme_id,
                 "cid": target_cid or None,
@@ -2776,6 +2835,10 @@ def run_react(
 
     cdp = dc.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = ReactNetworkCapture(action_type)
+    budget = dc.ActionBudget(
+        timeout_s=float(getattr(args, "timeout", DEFAULT_REACT_TIMEOUT)),
+        heartbeat_s=float(getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)),
+    )
     park_info: Dict[str, Any] = {"parked": False, "skipped": bool(args.no_park)}
     claimed_row = False
     click_dispatched = False
@@ -2815,14 +2878,22 @@ def run_react(
         if not reuse_loaded:
             cdp.call("Page.navigate", {"url": target_url}, timeout=20.0)
 
-        # Wait for hydration: require target state anchor with data-e2e-state AND visible click surface
+        # Wait for hydration: require target state anchor with data-e2e-state AND visible click surface.
+        # On /article/, ONLY favorite lacks a visible collect button (and may lack state anchor), so gate
+        # the detail-video-info early-exit strictly to action_type == "favorite" (like MUST wait for video-player-digg!).
         e2e_attr = spec["e2e_attr"]
+        allow_article_early_js = "true" if action_type == "favorite" else "false"
         hydrate_dl = time.time() + 15.0
-        while time.time() < hydrate_dl:
+        while time.time() < hydrate_dl and not budget.expired():
+            budget.beat("react_hydrate", f"action={action_type} target={aweme_id or raw_target}")
             cdp.pump_events(0.25)
             net.drain(cdp)
             try:
                 ready = cdp.eval_js(f"""(() => {{
+                    const p = location.pathname || '';
+                    const di = document.querySelector('[data-e2e="detail-video-info"]');
+                    const hasDetailBar = Boolean(di && di.getBoundingClientRect().height > 0 && di.querySelector('svg'));
+                    if ({allow_article_early_js} && p.startsWith('/article/') && hasDetailBar) return true;
                     const anchors = [...document.querySelectorAll('[data-e2e="{e2e_attr}"]')];
                     const hasState = anchors.some(el => Boolean(el.getAttribute('data-e2e-state')));
                     if (!hasState) return false;
@@ -2831,8 +2902,7 @@ def run_react(
                         return r.width >= {BUTTON_MIN_SIZE} && r.height >= {BUTTON_MIN_SIZE};
                     }});
                     if (anyVisAnchor) return true;
-                    const di = document.querySelector('[data-e2e="detail-video-info"]');
-                    return Boolean(di && di.getBoundingClientRect().height > 0 && di.querySelector('svg'));
+                    return hasDetailBar;
                 }})()""")
             except RuntimeError as exc:
                 if dc._is_transient_nav_error(exc):
@@ -2976,10 +3046,58 @@ def run_react(
 
         # 6. Read-first playback stop & disable autoplay
         playback = dc.read_and_stop_playback(cdp)
-        page_type = dc.detect_page_type(cdp)
+        page_type = dc.detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
 
         # 7. Read current remote state (3-signal cross-check)
         state_before, dom_snap = read_react_state(cdp, net, action_type, aweme_id=aweme_id, check_xhr=True)
+
+        # 7-ARTICLE: Douyin Web /article/ pages render a 3-item action bar (like/comment/share) with NO visible
+        # favorite/collect button; abort cleanly before state_unclear or click rather than mis-clicking comment/share.
+        if action_type == "favorite" and page_type == "article" and state_before["state"] != "active":
+            probe_loc = select_click_target(
+                action_type=action_type,
+                state_candidates=dom_snap.get("state_candidates") or [],
+                detail_bar=dom_snap.get("detail_bar"),
+                expected_aweme_id=aweme_id,
+                viewport=dom_snap.get("viewport"),
+            )
+            if not probe_loc.get("found"):
+                if real_send and task_id:
+                    da.init_schema(db_path)
+                    da.mark(
+                        task_id,
+                        aweme_id,
+                        action_type,
+                        da.STATUS_FAILED_DEFINITE,
+                        detail="favorite_unsupported_on_article",
+                        upsert=True,
+                        db_path=db_path,
+                    )
+                _set_result({
+                    "ok": False,
+                    "dry_run": not real_send,
+                    "status": "unsupported",
+                    "already": False,
+                    "clicked": False,
+                    "sent": False,
+                    "error": "favorite_unsupported_on_article",
+                    "reason": probe_loc.get("reason", "favorite_button_not_rendered_on_article"),
+                    "error_code": None,
+                    "error_category": "unsupported_on_article",
+                    "human_message": "抖音网页版长文(/article/)页面暂未提供可见收藏按钮",
+                    "retryable": False,
+                    "toast_text": "",
+                    "aweme_id": aweme_id,
+                    "task_id": task_id,
+                    "page_type": page_type,
+                    "url": cur_url,
+                    "playback": playback,
+                    "state_before": state_before,
+                    "button_locate": probe_loc,
+                    "ledger_precheck": ledger_precheck,
+                    "ledger_status": da.STATUS_FAILED_DEFINITE if (real_send and task_id) else None,
+                }, EXIT_FAILED_DEFINITE)
+                return result_payload, result_code
 
         # 7A. State UNCLEAR -> ABORT, ZERO CLICKS!
         if state_before["state"] != "active" and state_before["state"] != "inactive":
@@ -3448,7 +3566,7 @@ def add_react_arguments(parser: argparse.ArgumentParser, action_type: str) -> No
         parser.add_argument("--cid", default="", help="目标评论 cid（15-22 位数字，与 --match 二选一）")
         parser.add_argument("--match", default="", help="按 '作者:片段'、作者昵称或评论文本片段匹配目标评论（与 --cid 二选一）")
     parser.add_argument("--task-id", default="", help=f"幂等账本 task_id（action_type={action_type}；--send 时必填，dry-run 仅只读预检）")
-    parser.add_argument("--type", choices=["auto", "note", "video"], default="auto", help="作品页类型提示（默认 auto）")
+    parser.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto", help="作品页类型提示（默认 auto）")
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--send", action="store_true", default=False, help="显式真执行（须同时满足 send.env 总闸放行；已生效时仍零点击返回 already）")
@@ -3468,6 +3586,8 @@ def add_react_arguments(parser: argparse.ArgumentParser, action_type: str) -> No
     )
     parser.add_argument("--no-park", action="store_true", default=False, help="结束后不停泊 work Tab（批量连跑时使用）")
     parser.add_argument("--reuse-if-loaded", action="store_true", default=False, help="若 work Tab 已在目标作品页上则跳过重新导航")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_REACT_TIMEOUT, help=f"总超时秒数（默认 {int(DEFAULT_REACT_TIMEOUT)}，0=不限）")
+    parser.add_argument("--heartbeat", type=float, default=DEFAULT_HEARTBEAT_INTERVAL, help=f"stderr 心跳间隔秒数（默认 {int(DEFAULT_HEARTBEAT_INTERVAL)}，0=关闭）")
     parser.add_argument("--lock-wait", type=float, default=60.0, help="自动套锁等待秒数（默认 60）")
     parser.add_argument("--lock-timeout", type=float, default=180.0, help="自动套锁超时秒数（默认 180）")
     parser.add_argument("--no-lock", action="store_true", default=False, help="跳过自动经 run-with-lock.sh 套锁")

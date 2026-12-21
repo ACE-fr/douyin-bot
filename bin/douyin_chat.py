@@ -827,13 +827,237 @@ def scroll_chat_history_up(
     return collected
 
 
+def format_chat_timestamp(raw_ts: Any) -> str:
+    """
+    Format a chat message timestamp from React Fiber (epoch s/ms, numeric string, or ISO string)
+    into local 'YYYY-MM-DD HH:MM:SS'. Returns '' if missing or unparseable.
+    """
+    if raw_ts is None or raw_ts == "" or isinstance(raw_ts, bool):
+        return ""
+    epoch_sec: Optional[float] = None
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if val > 1e12:
+            val /= 1000.0
+        if 1_000_000_000 <= val <= 4_102_444_800:  # 2001..2100
+            epoch_sec = val
+    elif isinstance(raw_ts, str):
+        s = raw_ts.strip()
+        if not s:
+            return ""
+        if re.fullmatch(r"\d{10,13}(?:\.\d+)?", s):
+            val = float(s)
+            if val > 1e12:
+                val /= 1000.0
+            if 1_000_000_000 <= val <= 4_102_444_800:
+                epoch_sec = val
+        else:
+            # Handle ISO-8601 strings such as '2026-12-21T10:15:30.000Z' or '2026-12-21 18:15:30'
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$", s)
+            if m:
+                if not m.group(3):
+                    return f"{m.group(1)} {m.group(2)}"
+                try:
+                    import datetime as _dt
+                    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+                    dt_obj = _dt.datetime.fromisoformat(iso)
+                    epoch_sec = dt_obj.timestamp()
+                except Exception:
+                    return f"{m.group(1)} {m.group(2)}"
+    if epoch_sec is None:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch_sec))
+    except Exception:
+        return ""
+
+
+def _clean_sender_candidate(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if s.lower() in ("avatar", "user", "头像", "用户头像"):
+        return ""
+    return s
+
+
+def resolve_chat_messages(
+    raw_items: List[Dict[str, Any]],
+    chat_name: str,
+    is_group: bool,
+    limit: int = 15,
+    member_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Pure post-processor turning raw newest-first DOM/Fiber message dicts into chronological
+    messages with accurate group-chat sender attribution and per-message timestamps.
+
+    Key guarantees (Bug 8):
+      - Builds sender_id -> nickname table across ALL visible boxes + Fiber member_map.
+      - NEVER falls back to chat_name (group name!) for sender when is_group is True.
+      - Formats Fiber create_time/created_at into readable 'YYYY-MM-DD HH:MM:SS', keeping
+        DOM separator timestamp (.MessageBoxTimetimeLayout) as fallback.
+    """
+    all_items = list(raw_items or [])
+
+    # 1. Build sender_id -> nickname lookup from member_map and ALL visible boxes
+    sender_map: Dict[str, str] = {}
+    for sid, nick in (member_map or {}).items():
+        s_k = str(sid or "").strip()
+        n_v = _clean_sender_candidate(nick)
+        if s_k and n_v:
+            sender_map[s_k] = n_v
+
+    distinct_other_sids = set()
+    distinct_other_dom_names = set()
+    for it in all_items:
+        sid = str(it.get("sender_id") or "").strip()
+        is_me = bool(it.get("is_from_me"))
+        cand = (
+            _clean_sender_candidate(it.get("sender_dom"))
+            or _clean_sender_candidate(it.get("sender_fiber"))
+            or _clean_sender_candidate(it.get("sender"))
+            or _clean_sender_candidate(it.get("avatar_alt"))
+        )
+        if cand and cand != "我":
+            if sid and sid not in sender_map:
+                sender_map[sid] = cand
+            if not is_me:
+                distinct_other_dom_names.add(cand)
+        if sid and not is_me:
+            distinct_other_sids.add(sid)
+
+    # Infer group chat even if group sidebar tab isn't mounted (2+ distinct non-self senders/names)
+    effective_is_group = bool(
+        is_group
+        or len(distinct_other_sids) >= 2
+        or len(distinct_other_dom_names) >= 2
+    )
+
+    # 2. Slice latest `limit` items (newest-first) and reverse to chronological oldest -> newest
+    sliced = all_items[: max(1, int(limit))]
+    sliced.reverse()
+
+    messages: List[Dict[str, Any]] = []
+    shared_works: List[Dict[str, Any]] = []
+    seen_aweme = set()
+
+    for it in sliced:
+        is_me = bool(it.get("is_from_me"))
+        sid = str(it.get("sender_id") or "").strip()
+        explicit_sender = (
+            _clean_sender_candidate(it.get("sender_dom"))
+            or _clean_sender_candidate(it.get("sender_fiber"))
+            or _clean_sender_candidate(it.get("sender"))
+        )
+        if explicit_sender == "我" and not is_me:
+            explicit_sender = ""
+
+        if is_me:
+            sender = explicit_sender or "我"
+        else:
+            sender = (
+                explicit_sender
+                or sender_map.get(sid, "")
+                or _clean_sender_candidate(it.get("avatar_alt"))
+            )
+            if not sender:
+                if effective_is_group:
+                    # NEVER misattribute a group message's sender as the group chat's name!
+                    sender = f"user:{sid}" if sid else "unknown"
+                else:
+                    sender = chat_name
+
+        # Timestamp: prefer Fiber createTime/createdAt, fallback to DOM separator label
+        raw_ts = (
+            it.get("created_at")
+            if it.get("created_at") not in (None, "")
+            else it.get("create_time")
+        )
+        time_formatted = format_chat_timestamp(raw_ts)
+        time_dom = str(it.get("time_dom") or it.get("time") or "").strip()
+        final_time = time_formatted or time_dom
+
+        share = build_share_work_info(it.get("parsed_content"))
+        text_urls = extract_urls_from_text(it.get("text") or "")
+
+        entry: Dict[str, Any] = {
+            "box_idx": it["box_idx"],
+            "msg_id": it.get("msg_id") or "",
+            "sender": sender,
+            "is_from_me": is_me,
+            "time": final_time,
+            "kind": it.get("kind") or "text",
+            "text": it.get("text") or "",
+        }
+        if sid:
+            entry["sender_id"] = sid
+        if time_dom and time_formatted and time_dom != time_formatted:
+            entry["time_label"] = time_dom
+        if it.get("quoted"):
+            entry["quoted"] = it["quoted"]
+        if share:
+            entry["share"] = share
+            if share["aweme_id"] not in seen_aweme:
+                seen_aweme.add(share["aweme_id"])
+                shared_works.append(share)
+        if text_urls:
+            entry["links"] = text_urls
+            for u in text_urls:
+                key = u.get("aweme_id") or u.get("url")
+                if key and key not in seen_aweme:
+                    seen_aweme.add(key)
+                    shared_works.append(u)
+        messages.append(entry)
+
+    return {
+        "is_group": effective_is_group,
+        "shared_works": shared_works,
+        "messages": messages,
+    }
+
+
 def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str, Any]:
-    """Read structured messages from the currently open conversation (chronological: oldest -> newest)."""
+    """
+    Read structured messages from the currently open conversation (chronological: oldest -> newest).
+    Note (Bug 8): Live Douyin Web sets React Fiber `m.isMyMessage=true` even on other members'
+    messages, so we strictly read `m.isFromMe` (plus DOM `isFromMe` class) and NEVER `isMyMessage`.
+    """
     raw = cdp.eval_js(f"""(() => {{
         const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
         const list = document.querySelector('.messageMessageListlist');
         if (!list) return {{ok: false, error: 'message_list_not_found'}};
-        const isGroup = Boolean(document.querySelector('#semiTabannouncement, #semiTabPanelannouncement, .MessageBoxMessageTitleroleTag, [class*="groupTabPane"]'));
+        let isGroup = Boolean(document.querySelector('#semiTabannouncement, #semiTabPanelannouncement, .MessageBoxMessageTitleroleTag, [class*="groupTabPane"], [class*="groupMember"], [class*="GroupMember"]'));
+        const memberMap = {{}};
+        const putMember = (uid, nick) => {{
+            const k = String(uid || '').trim();
+            const v = safe(String(nick || '').trim(), 60);
+            if (k && v && !memberMap[k]) memberMap[k] = v;
+        }};
+        const pickNick = (obj) => {{
+            if (!obj || typeof obj !== 'object') return '';
+            return safe(String(obj.nickname || obj.nickName || obj.remarkName || obj.alias || obj.name || obj.displayName || '').trim(), 60);
+        }};
+        const pickTs = (m) => {{
+            if (!m || typeof m !== 'object') return null;
+            for (const k of ['createdAt', 'createTime', 'create_time', 'created_at', 'timestamp', 'serverTime', 'sendTime']) {{
+                const v = m[k];
+                if (v === undefined || v === null || v === '') continue;
+                if (typeof v === 'object' && typeof v.getTime === 'function') {{
+                    const ms = v.getTime();
+                    if (!Number.isNaN(ms) && ms > 0) return ms;
+                }}
+                if (typeof v === 'number' && v > 0) return v;
+                if (typeof v === 'string' && v.trim()) return v.trim();
+            }}
+            if (m.ext && typeof m.ext === 'object') {{
+                for (const ek of ['s:server_message_create_time', 's:client_message_create_time', 'create_time']) {{
+                    const ev = m.ext[ek];
+                    if (ev !== undefined && ev !== null && String(ev).trim()) return String(ev).trim();
+                }}
+            }}
+            return null;
+        }};
         const boxes = [...list.querySelectorAll('.messageMessageBoxmessageBox')];
         // Note: .messageMessageListlist uses flex-direction: column-reverse, so boxes[0] is newest!
         const items = [];
@@ -847,25 +1071,59 @@ def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str
             const refEl = box.querySelector('.MessageBoxRefContainerrefContainer');
             const timeEl = box.querySelector('.MessageBoxTimetimeLayout');
             const nameEl = box.querySelector('.MessageBoxMessageTitleavatarName');
+            const avatarImg = box.querySelector('img[class*="avatar"], img[class*="Avatar"], .semi-avatar img');
 
             let fiberMsg = null;
             const probeTarget = shareEl || activeArea || box;
             try {{
                 const fk = Object.keys(probeTarget).find(k => k.startsWith('__reactFiber'));
                 let f = fk ? probeTarget[fk] : null;
-                for (let d = 0; d < 18 && f; d++, f = f.return) {{
+                for (let d = 0; d < 22 && f; d++, f = f.return) {{
                     const p = f.memoizedProps || {{}};
+                    const convObj = p.conversation || (p.messageConfig && p.messageConfig.conversation) || null;
+                    if (p.isGroup === true || p.conversationType === 2 || (convObj && (convObj.type === 2 || convObj.conversationType === 2 || convObj.isGroup === true))) {{
+                        isGroup = true;
+                    }}
+                    const convMembers = p.members || p.memberMap || p.participants || (convObj && (convObj.members || convObj.memberMap || convObj.participants));
+                    if (convMembers && typeof convMembers === 'object') {{
+                        if (Array.isArray(convMembers)) {{
+                            for (const mem of convMembers.slice(0, 200)) {{
+                                if (mem && typeof mem === 'object') {{
+                                    putMember(mem.userId || mem.uid || mem.id || mem.secUid, pickNick(mem));
+                                }}
+                            }}
+                        }} else {{
+                            for (const [mk, mv] of Object.entries(convMembers).slice(0, 200)) {{
+                                if (typeof mv === 'string') putMember(mk, mv);
+                                else if (mv && typeof mv === 'object') putMember(mv.userId || mv.uid || mk, pickNick(mv));
+                            }}
+                        }}
+                    }}
                     const m = p.message || p.msg;
-                    if (m && typeof m === 'object' && (m.serverId || m.server_id || m.type !== undefined || m.content !== undefined)) {{
+                    if (!fiberMsg && m && typeof m === 'object' && (m.serverId || m.server_id || m.type !== undefined || m.content !== undefined)) {{
                         let parsed = m.parsedContent || null;
                         if (!parsed && typeof m.content === 'string') {{
                             try {{ parsed = JSON.parse(m.content); }} catch(_) {{}}
                         }}
+                        const senderId = String(m.sender || m.senderId || m.fromUserId || m.fromUid || m.secSender || '');
+                        const senderFiber = (
+                            pickNick(m.senderInfo)
+                            || pickNick(m.senderUser)
+                            || pickNick(m.userInfo)
+                            || pickNick(p.senderInfo)
+                            || pickNick(p.userInfo)
+                            || pickNick(p.user)
+                            || safe(String(m.senderName || m.senderNickname || p.senderName || p.nickname || '').trim(), 60)
+                        );
+                        if (senderId && senderFiber) putMember(senderId, senderFiber);
+                        if (m.conversationType === 2 || m.convType === 2) isGroup = true;
                         fiberMsg = {{
                             serverId: String(m.serverId || m.server_id || m.msgId || ''),
                             type: m.type !== undefined ? m.type : null,
-                            senderId: String(m.sender || ''),
-                            isFromMe: typeof m.isFromMe === 'boolean' ? m.isFromMe : (typeof m.isMyMessage === 'boolean' ? m.isMyMessage : null),
+                            senderId,
+                            senderFiber,
+                            createdAt: pickTs(m),
+                            isFromMe: typeof m.isFromMe === 'boolean' ? m.isFromMe : null,
                             parsedContent: parsed && typeof parsed === 'object' ? {{
                                 text: parsed.text ? safe(parsed.text, 500) : null,
                                 itemId: parsed.itemId || parsed.aweme_id || null,
@@ -875,7 +1133,6 @@ def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str
                                 image_count: parsed.image_count || null,
                             }} : null,
                         }};
-                        break;
                     }}
                 }}
             }} catch (_) {{}}
@@ -886,6 +1143,8 @@ def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str
             );
             const isFromMe = (fiberMsg && fiberMsg.isFromMe !== null) ? fiberMsg.isFromMe : isFromMeClass;
             const senderDom = nameEl ? safe((nameEl.innerText || '').trim(), 60) : '';
+            const avatarAlt = avatarImg ? safe((avatarImg.getAttribute('alt') || avatarImg.getAttribute('title') || '').trim(), 60) : '';
+            if (fiberMsg && fiberMsg.senderId && senderDom) putMember(fiberMsg.senderId, senderDom);
             const textDom = bubbleEl ? safe((bubbleEl.innerText || '').trim(), 500) : '';
             const textFiber = (fiberMsg && fiberMsg.parsedContent && fiberMsg.parsedContent.text) ? fiberMsg.parsedContent.text : '';
             const quotedDom = refEl ? (() => {{
@@ -904,9 +1163,14 @@ def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str
                 y: Math.round(r.y),
                 msg_id: (fiberMsg && fiberMsg.serverId) || '',
                 msg_type: fiberMsg ? fiberMsg.type : null,
-                sender: senderDom || (isFromMe ? '我' : ''),
+                sender_dom: senderDom,
+                sender_fiber: (fiberMsg && fiberMsg.senderFiber) || '',
+                avatar_alt: avatarAlt,
+                sender: senderDom || (fiberMsg && fiberMsg.senderFiber) || (isFromMe ? '我' : ''),
                 sender_id: (fiberMsg && fiberMsg.senderId) || '',
                 is_from_me: isFromMe,
+                created_at: fiberMsg ? fiberMsg.createdAt : null,
+                time_dom: timeDom,
                 time: timeDom,
                 kind,
                 text: textDom || textFiber || (kind === 'other' ? safe((activeArea ? activeArea.innerText : '').trim(), 160) : ''),
@@ -918,6 +1182,7 @@ def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str
             ok: true,
             title: safe((document.title || '').trim(), 80),
             is_group: isGroup,
+            member_map: memberMap,
             total_dom_boxes: boxes.length,
             items,
         }};
@@ -926,53 +1191,23 @@ def collect_chat_messages(cdp: Any, chat_name: str, limit: int = 15) -> Dict[str
     if not raw or not raw.get("ok"):
         return raw or {"ok": False, "error": "collect_messages_failed"}
 
-    # boxes[0] is newest; slice latest `limit` then reverse to chronological oldest -> newest
-    raw_items = list(raw.get("items") or [])[: max(1, int(limit))]
-    raw_items.reverse()
-
-    messages: List[Dict[str, Any]] = []
-    shared_works: List[Dict[str, Any]] = []
-    seen_aweme = set()
-
-    for it in raw_items:
-        sender = it.get("sender") or (chat_name if not it.get("is_from_me") else "我")
-        share = build_share_work_info(it.get("parsed_content"))
-        text_urls = extract_urls_from_text(it.get("text") or "")
-
-        entry: Dict[str, Any] = {
-            "box_idx": it["box_idx"],
-            "msg_id": it.get("msg_id") or "",
-            "sender": sender,
-            "is_from_me": bool(it.get("is_from_me")),
-            "time": it.get("time") or "",
-            "kind": it.get("kind") or "text",
-            "text": it.get("text") or "",
-        }
-        if it.get("quoted"):
-            entry["quoted"] = it["quoted"]
-        if share:
-            entry["share"] = share
-            if share["aweme_id"] not in seen_aweme:
-                seen_aweme.add(share["aweme_id"])
-                shared_works.append(share)
-        if text_urls:
-            entry["links"] = text_urls
-            for u in text_urls:
-                key = u.get("aweme_id") or u.get("url")
-                if key and key not in seen_aweme:
-                    seen_aweme.add(key)
-                    shared_works.append(u)
-        messages.append(entry)
+    resolved = resolve_chat_messages(
+        raw_items=list(raw.get("items") or []),
+        chat_name=chat_name,
+        is_group=bool(raw.get("is_group")),
+        limit=limit,
+        member_map=raw.get("member_map") if isinstance(raw.get("member_map"), dict) else None,
+    )
 
     return {
         "ok": True,
         "chat": chat_name,
         "title": raw.get("title") or chat_name,
-        "is_group": bool(raw.get("is_group")),
-        "total_dom_boxes": int(raw.get("total_dom_boxes") or len(messages)),
-        "count": len(messages),
-        "shared_works": shared_works,
-        "messages": messages,
+        "is_group": bool(resolved["is_group"]),
+        "total_dom_boxes": int(raw.get("total_dom_boxes") or len(resolved["messages"])),
+        "count": len(resolved["messages"]),
+        "shared_works": resolved["shared_works"],
+        "messages": resolved["messages"],
     }
 
 

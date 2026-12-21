@@ -88,6 +88,10 @@ class TestDouyinCdpPure(unittest.TestCase):
         ]
         self.assertEqual(len(wheel_calls), len(res["steps"]))
         self.assertEqual(sum(c.args[1]["deltaY"] for c in wheel_calls), 420)
+        # Ensure human_scroll skips 0x0 hidden DOM copies (e.g. duplicate [data-e2e="comment-list"] on /note/)
+        probe_js = fake.eval_js.call_args_list[0].args[0]
+        self.assertIn("document.querySelectorAll(", probe_js)
+        self.assertIn("r.width > 20 && r.height > 20", probe_js)
 
 
 class TestDouyinErrorTranslator(unittest.TestCase):
@@ -345,6 +349,94 @@ class TestEnsureChatTab(unittest.TestCase):
         self.assertIn("let layoutReady = Boolean(hasMsgList || hasComposer || hasConvContainer);", probe_js)
         self.assertIn("if (!layoutReady)", probe_js)
         self.assertLess(probe_js.index("if (!layoutReady)"), probe_js.index("querySelectorAll('div,li')"))
+
+
+class TestCheckSafetyBug6(unittest.TestCase):
+    def test_cookie_transient_empty_retries_once_and_succeeds(self):
+        fake = MagicMock()
+        fake.call.side_effect = [
+            {"cookies": []},
+            {"cookies": [{"name": "sessionid"}]},
+        ]
+        fake.eval_js.return_value = {
+            "url": "https://www.douyin.com/search/python?type=user",
+            "title": "python - 抖音搜索",
+            "hasCaptchaText": False,
+            "visibleCaptchaBoxes": 0,
+            "visibleLoginModal": False,
+            "loginBlocking": False,
+            "unavailable": False,
+        }
+        with patch.object(cdpmod.time, "sleep") as mock_sleep:
+            res = cdpmod.check_safety(fake, cookie_retry_delay=0.4)
+
+        self.assertEqual(fake.call.call_count, 2)
+        mock_sleep.assert_called_once_with(0.4)
+        self.assertTrue(res["has_login_cookie"])
+        self.assertFalse(res["login_expired"])
+        self.assertFalse(res["visible_login_modal"])
+
+    def test_cookie_persistently_empty_flags_login_expired_after_retry(self):
+        fake = MagicMock()
+        fake.call.side_effect = [
+            {"cookies": []},
+            {"cookies": [{"name": "ttwid"}]},
+        ]
+        fake.eval_js.return_value = {
+            "url": "https://www.douyin.com/search/python?type=user",
+            "title": "抖音",
+            "hasCaptchaText": False,
+            "visibleCaptchaBoxes": 0,
+            "visibleLoginModal": False,
+            "loginBlocking": False,
+            "unavailable": False,
+        }
+        with patch.object(cdpmod.time, "sleep") as mock_sleep:
+            res = cdpmod.check_safety(fake, cookie_retry_delay=0.4)
+
+        self.assertEqual(fake.call.call_count, 2)
+        mock_sleep.assert_called_once_with(0.4)
+        self.assertFalse(res["has_login_cookie"])
+        self.assertTrue(res["login_expired"])
+
+    def test_background_text_without_visible_modal_does_not_expire_when_cookie_present(self):
+        fake = MagicMock()
+        fake.call.return_value = {"cookies": [{"name": "sessionid_ss"}]}
+        fake.eval_js.return_value = {
+            "url": "https://www.douyin.com/search/python?type=user",
+            "title": "python - 抖音搜索",
+            "hasCaptchaText": False,
+            "visibleCaptchaBoxes": 0,
+            "visibleLoginModal": False,
+            "loginBlocking": True,  # stale/non-modal flag must not override visibleLoginModal=False
+            "unavailable": False,
+        }
+        res = cdpmod.check_safety(fake, cookie_retry_delay=0.0)
+        self.assertTrue(res["has_login_cookie"])
+        self.assertFalse(res["login_expired"])
+        self.assertFalse(res["visible_login_modal"])
+        # Confirm JS probe checks visible modal/dialog overlay rather than raw body text
+        js_expr = fake.eval_js.call_args.args[0]
+        self.assertIn('[role="dialog"]', js_expr)
+        self.assertIn("elementFromPoint", js_expr)
+        self.assertNotIn("(/扫码登录|验证码登录|登录后免费畅享/.test(body))", js_expr)
+
+    def test_visible_blocking_login_modal_triggers_login_expired(self):
+        fake = MagicMock()
+        fake.call.return_value = {"cookies": [{"name": "sessionid"}]}
+        fake.eval_js.return_value = {
+            "url": "https://www.douyin.com/search/python?type=user",
+            "title": "抖音",
+            "hasCaptchaText": False,
+            "visibleCaptchaBoxes": 0,
+            "visibleLoginModal": True,
+            "loginBlocking": True,
+            "unavailable": False,
+        }
+        res = cdpmod.check_safety(fake, cookie_retry_delay=0.0)
+        self.assertTrue(res["has_login_cookie"])
+        self.assertTrue(res["visible_login_modal"])
+        self.assertTrue(res["login_expired"])
 
 
 class TestDouyinActionsCleanClose(unittest.TestCase):

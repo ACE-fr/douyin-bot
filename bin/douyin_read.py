@@ -772,52 +772,66 @@ def log_safety_event(action: str, detail: str) -> None:
         pass
 
 
-def check_safety(cdp: CDPClient) -> Dict[str, Any]:
+def _eval_js_retry(
+    cdp: Any,
+    expr: str,
+    await_promise: bool = False,
+    timeout: float = 15.0,
+    retries: int = 3,
+    delay: float = 0.30,
+) -> Any:
+    """Evaluate JS with retry on transient CDP navigation/context-destroyed errors."""
+    last_exc: Optional[Exception] = None
+    attempts = max(1, int(retries))
+    for i in range(attempts):
+        try:
+            return cdp.eval_js(expr, await_promise=await_promise, timeout=timeout)
+        except Exception as e:
+            last_exc = e
+            if i + 1 < attempts and cdpmod.is_transient_nav_error(e):
+                time.sleep(delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
+def parse_cn_count_text(text: str) -> Optional[int]:
+    """Parse UI count strings like '60022', '评论(2)', '1.2万', '3.5w' into an integer."""
+    if not text:
+        return None
+    s = str(text).strip().replace(",", "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([万wW])?", s)
+    if not m:
+        return None
     try:
-        cookies_res = cdp.call("Network.getCookies", {"urls": ["https://www.douyin.com"]}, timeout=5.0)
-        names = {c.get("name", "") for c in cookies_res.get("cookies", [])}
-        has_login = any(k in names for k in ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"))
-    except Exception:
-        has_login = True
+        val = float(m.group(1))
+        if m.group(2):
+            val *= 10000.0
+        return int(round(val))
+    except (TypeError, ValueError):
+        return None
 
-    info = cdp.eval_js("""(() => {
-        const body = document.body ? document.body.innerText.slice(0, 4000) : "";
-        const hasCaptchaText = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证|验证后继续访问/.test(body);
-        const visibleCaptchaBoxes = [...document.querySelectorAll("[class*=captcha],[id*=captcha],[class*=verify],[id*=secsdk]")]
-            .filter(e => {
-                const r = e.getBoundingClientRect();
-                const cs = getComputedStyle(e);
-                return r.width > 120 && r.height > 120 && cs.visibility !== "hidden" && cs.display !== "none" && parseFloat(cs.opacity || "1") > 0;
-            }).length;
-        const hasArticleContent = Boolean(
-            document.querySelector("article, [data-e2e*='article']")
-            || (location.pathname.startsWith("/article/") && body.trim().length > 160)
-        );
-        const loginBlocking = (/扫码登录|验证码登录|登录后免费畅享/.test(body)) &&
-            !document.querySelector("[data-e2e=user-info]") &&
-            !document.querySelector("[data-e2e=player-container]") &&
-            !document.querySelector("video") &&
-            !hasArticleContent;
-        const unavailable = /你要观看的视频不存在|该作品已被删除|作品已删除|当前视频暂无法观看|私密账号|设为私密|该内容已被删除|文章不存在/.test(body);
-        return {
-            url: location.href,
-            title: document.title,
-            hasCaptchaText,
-            visibleCaptchaBoxes,
-            loginBlocking,
-            unavailable,
-        };
-    })()""") or {}
 
-    captcha = bool(info.get("hasCaptchaText") or (info.get("visibleCaptchaBoxes") or 0) > 0)
-    login_expired = (not has_login) or bool(info.get("loginBlocking"))
+def check_safety(cdp: CDPClient) -> Dict[str, Any]:
+    """Delegate safety/captcha/login check to shared douyin_cdp.check_safety with nav-retry."""
+    for i in range(3):
+        try:
+            return cdpmod.check_safety(cdp)
+        except Exception as e:
+            if i < 2 and cdpmod.is_transient_nav_error(e):
+                time.sleep(0.30)
+                continue
+            raise
     return {
-        "has_login_cookie": has_login,
-        "captcha_detected": captcha,
-        "login_expired": login_expired,
-        "unavailable": bool(info.get("unavailable")),
-        "url": info.get("url") or "",
-        "title": info.get("title") or "",
+        "has_login_cookie": True,
+        "captcha_detected": False,
+        "login_expired": False,
+        "visible_login_modal": False,
+        "unavailable": False,
+        "url": "",
+        "title": "",
     }
 
 
@@ -1256,17 +1270,24 @@ def merge_comments_and_replies(
         return score
 
     ordered_payloads: List[Dict[str, Any]] = []
+    primary_page_payloads: List[Dict[str, Any]] = []
     for page_key in sorted(by_page.keys()):
         group = by_page[page_key]
         if len(group) > 1:
             # Highest DOM align score first, tie-break by latest arrival index
             group_sorted = sorted(group, key=lambda pair: (_align_score(pair[1]), pair[0]), reverse=True)
+            primary_page_payloads.append(group_sorted[0][1])
             ordered_payloads.extend(pl for _, pl in group_sorted)
         else:
+            primary_page_payloads.append(group[0][1])
             ordered_payloads.append(group[0][1])
 
     xhr_total: Optional[int] = None
-    has_more: Optional[bool] = None
+    xhr_has_more: Optional[bool] = None
+    for pl in primary_page_payloads:
+        if "has_more" in pl:
+            xhr_has_more = bool(pl.get("has_more"))
+
     all_comments: List[Dict[str, Any]] = []
     by_cid: Dict[str, Dict[str, Any]] = {}
     seen_cids = set()
@@ -1274,8 +1295,6 @@ def merge_comments_and_replies(
     for pl in ordered_payloads:
         if isinstance(pl.get("total"), int):
             xhr_total = pl["total"] if xhr_total is None else max(xhr_total, pl["total"])
-        if "has_more" in pl:
-            has_more = bool(pl.get("has_more"))
         for c in (pl.get("comments") or []):
             if not isinstance(c, dict):
                 continue
@@ -1330,8 +1349,6 @@ def merge_comments_and_replies(
             replies_by_parent.setdefault(pcid, []).append(parsed_r)
 
     # Attach captured sub-replies to matching parent comments (deduping against inline preview replies)
-    attached_threads = 0
-    attached_replies = 0
     for pcid, rlist in replies_by_parent.items():
         parent = by_cid.get(pcid)
         if parent is not None:
@@ -1347,8 +1364,6 @@ def merge_comments_and_replies(
             parent["replies"] = merged_r
             if len(merged_r) > parent.get("reply_count", 0):
                 parent["reply_count"] = len(merged_r)
-            attached_threads += 1
-            attached_replies += len(merged_r)
 
     result_comments = all_comments[: max(0, int(limit))]
 
@@ -1365,10 +1380,23 @@ def merge_comments_and_replies(
         else:
             target_replies = []
 
+    returned_top_level = len(result_comments)
+    attached_threads = sum(1 for c in result_comments if c.get("replies"))
+    attached_replies = sum(len(c.get("replies") or []) for c in result_comments)
+    more_buffered = len(all_comments) > returned_top_level
+    if xhr_has_more is True or more_buffered:
+        effective_has_more: Optional[bool] = True
+    elif xhr_has_more is False:
+        effective_has_more = False
+    else:
+        effective_has_more = None
+
     return result_comments, {
         "xhr_total": xhr_total,
         "xhr_captured_count": len(all_comments),
-        "has_more": has_more,
+        "returned_top_level": returned_top_level,
+        "xhr_has_more": xhr_has_more,
+        "has_more": effective_has_more,
         "reply_payloads_matched": reply_payload_count,
         "reply_threads_attached": attached_threads,
         "replies_attached": attached_replies,
@@ -1377,9 +1405,15 @@ def merge_comments_and_replies(
 
 
 def _read_dom_comments_snapshot(cdp: CDPClient, limit: int = 20) -> Dict[str, Any]:
-    return cdp.eval_js(f"""(() => {{
+    return _eval_js_retry(cdp, f"""(() => {{
         const limit = {int(limit)};
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {{
+        const allLists = [...document.querySelectorAll('[data-e2e="comment-list"]')];
+        const visibleLists = allLists.filter(el => {{
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        }});
+        const lists = visibleLists.length ? visibleLists : allLists.filter(el => {{
             const r = el.getBoundingClientRect();
             const cs = getComputedStyle(el);
             return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
@@ -1504,6 +1538,8 @@ def extract_hot_comments(
             "source": "xhr",
             "xhr_total": merge_meta["xhr_total"],
             "xhr_captured_count": merge_meta["xhr_captured_count"],
+            "returned_top_level": merge_meta["returned_top_level"],
+            "xhr_has_more": merge_meta["xhr_has_more"],
             "has_more": merge_meta["has_more"],
             "reply_threads_attached": merge_meta["reply_threads_attached"],
             "replies_attached": merge_meta["replies_attached"],
@@ -1530,13 +1566,17 @@ def extract_hot_comments(
         for it in (dom_res.get("items") or [])[:limit]
     ]
     xhr_total = merge_meta["xhr_total"]
+    dom_threads = sum(1 for it in dom_items if it.get("replies"))
+    dom_replies = sum(len(it.get("replies") or []) for it in dom_items)
     return dom_items, {
         "source": "dom" if dom_items else ("empty" if dom_res.get("empty_hint") or xhr_total == 0 else "none"),
         "xhr_total": xhr_total,
         "xhr_captured_count": 0,
+        "returned_top_level": len(dom_items),
+        "xhr_has_more": merge_meta["xhr_has_more"],
         "has_more": merge_meta["has_more"],
-        "reply_threads_attached": 0,
-        "replies_attached": 0,
+        "reply_threads_attached": dom_threads,
+        "replies_attached": dom_replies,
         "target_replies": merge_meta["target_replies"],
         "dom_visible_list": bool(dom_res.get("found_visible_list")),
         "dom_item_count": int(dom_res.get("total_dom_items") or 0),
@@ -1995,6 +2035,13 @@ def _detect_work_on_page(
 
         budget.maybe_heartbeat("detect", f"kind={detected_kind or 'pending'} reason={reason}")
 
+        # Avoid prematurely locking 'video' solely from a <video> element while page is still
+        # redirecting (e.g. /video/<id> -> /note/<id> or /article/<id> with BGM/live-photo <video>).
+        if detected_kind == "video" and reason == "dom_video" and detail_obj is None and dom_probe.get("ready_state") != "complete" and ticks < 5:
+            detected_kind = None
+            reason = "pending_redirect_settle"
+            continue
+
         if detected_kind is not None:
             break
 
@@ -2281,43 +2328,124 @@ def _open_note_comments_tab(
     net: NetworkCapture,
     budget: Optional[ReadBudget] = None,
 ) -> Dict[str, Any]:
-    res = cdp.eval_js("""(() => {
-        const root = document.querySelector('[data-e2e="note-detail"]') || document;
-        const cands = [...root.querySelectorAll('div,span,button')].filter(el => {
-            if (el.children.length > 0) return false;
-            const t = (el.textContent || '').trim();
-            if (!/^评论(\\s*\\(\\d+\\)|\\s*\\d+)?$/.test(t)) return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-        });
-        if (!cands.length) return {clicked: false, reason: 'tab_not_found'};
-        let pick = cands.find(el => {
-            const p = el.parentElement;
-            return p && (p.innerText || '').includes('相关推荐');
-        }) || cands[0];
-        pick.click();
-        return {clicked: true, label: (pick.textContent || '').trim()};
-    })()""") or {}
+    """
+    Open the right-sidebar '评论(N)' tab on /note/ pages.
+    Live DOM: right panel defaults to '相关推荐', comment tab is a plain <div> (no role/data-e2e)
+    matching /^评论(?:\\(?\\d+(?:\\.\\d+)?[万wW]?\\)?)?$/, and /note/ has TWO [data-e2e="comment-list"]
+    copies (Copy 0 = hidden 0x0, Copy 1 = visible right-sidebar scrollable list).
+    """
+    find_wait = budget.cap_timeout(9.0, floor_s=0.4) if budget else 9.0
+    find_dl = time.time() + find_wait
+    res: Dict[str, Any] = {"clicked": False, "reason": "tab_not_found"}
+
+    while time.time() < find_dl and not (budget and budget.expired()):
+        cdp.pump_events(0.20)
+        net.collect(cdp)
+        if budget:
+            budget.maybe_heartbeat("note_comment_tab", "waiting_for_tab")
+        try:
+            res = _eval_js_retry(cdp, """(() => {
+                // First check if a visible right-sidebar comment-list (>100x100) is ALREADY open
+                const visLists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                });
+                const root = document.querySelector('[data-e2e="note-detail"]') || document;
+                const tabRe = /^评论(?:[（(]?\\d+(?:\\.\\d+)?[万wW]?[)）]?)?$/;
+                const allNodes = [...root.querySelectorAll('div,span,button')];
+                const rawCands = allNodes.filter(el => {
+                    const t = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, '');
+                    if (!t || !tabRe.test(t)) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0 || r.width > 240 || r.height > 80) return false;
+                    const hasMatchingChild = [...el.children].some(ch => {
+                        const ct = (ch.innerText || ch.textContent || '').trim().replace(/\\s+/g, '');
+                        return ct && tabRe.test(ct);
+                    });
+                    return !hasMatchingChild;
+                });
+
+                const scoreCand = (el) => {
+                    const r = el.getBoundingClientRect();
+                    let s = 0;
+                    const p = el.parentElement;
+                    const gp = p ? p.parentElement : null;
+                    if (p && (p.innerText || '').includes('相关推荐')) s += 10;
+                    if (gp && (gp.innerText || '').includes('相关推荐')) s += 6;
+                    if (r.left > 500) s += 5;
+                    if (r.top > 80 && r.top < 420) s += 3;
+                    if (/\\d/.test(el.textContent || '')) s += 2;
+                    return s;
+                };
+                rawCands.sort((a, b) => scoreCand(b) - scoreCand(a));
+                const pick = rawCands[0] || null;
+                const label = pick ? (pick.innerText || pick.textContent || '').trim().replace(/\\s+/g, '') : '';
+
+                if (visLists.length) {
+                    const visItems = visLists[0].querySelectorAll('[data-e2e="comment-item"]').length;
+                    const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(visLists[0].innerText || '');
+                    if (visItems > 0 || emptyHint) {
+                        return {clicked: false, already_open: true, label, visible_comment_count: visItems};
+                    }
+                }
+                if (!pick) return {clicked: false, reason: 'tab_not_found'};
+                const pr = pick.getBoundingClientRect();
+                pick.click();
+                return {
+                    clicked: true,
+                    label,
+                    x: Math.round((pr.left + pr.width / 2) * 10) / 10,
+                    y: Math.round((pr.top + pr.height / 2) * 10) / 10,
+                };
+            })()""") or {"clicked": False, "reason": "tab_not_found"}
+        except Exception as e:
+            if cdpmod.is_transient_nav_error(e):
+                time.sleep(0.25)
+                continue
+            res = {"clicked": False, "reason": f"eval_error:{str(e)[:80]}"}
+            break
+
+        if res.get("label"):
+            ui_cnt = parse_cn_count_text(res["label"])
+            if ui_cnt is not None:
+                res["ui_comment_count"] = ui_cnt
+
+        if res.get("clicked") or res.get("already_open"):
+            break
 
     if res.get("clicked"):
         wait_s = budget.cap_timeout(3.5) if budget else 3.5
         deadline = time.time() + wait_s
+        retried_cdp_click = False
+        t_clicked = time.time()
         while time.time() < deadline and not (budget and budget.expired()):
             cdp.pump_events(0.25)
             net.collect(cdp)
-            vis_count = cdp.eval_js("""(() => {
-                const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                });
-                if (!lists.length) return -1;
-                const items = lists[0].querySelectorAll('[data-e2e="comment-item"]').length;
-                const empty = /暂时没有更多评论|暂无评论|抢首评/.test(lists[0].innerText || '');
-                return items > 0 ? items : (empty ? 0 : -1);
-            })()""")
+            try:
+                vis_count = _eval_js_retry(cdp, """(() => {
+                    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
+                        const r = el.getBoundingClientRect();
+                        const cs = getComputedStyle(el);
+                        return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                    });
+                    if (!lists.length) return -1;
+                    const items = lists[0].querySelectorAll('[data-e2e="comment-item"]').length;
+                    const empty = /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/.test(lists[0].innerText || '');
+                    return items > 0 ? items : (empty ? 0 : -1);
+                })()""")
+            except Exception:
+                vis_count = -1
             if isinstance(vis_count, int) and vis_count >= 0:
                 res["visible_comment_count"] = vis_count
                 break
+            if not retried_cdp_click and (time.time() - t_clicked) >= 0.4 and res.get("x") and res.get("y"):
+                retried_cdp_click = True
+                try:
+                    cdp.click_point(float(res["x"]), float(res["y"]))
+                    res["cdp_click_fallback"] = True
+                except Exception:
+                    pass
     return res
 
 
@@ -3918,17 +4046,25 @@ def run_read_article(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
 # ---------------------------------------------------------------------------
 
 def _try_switch_comment_sort(cdp: CDPClient, sort_mode: str) -> Dict[str, Any]:
-    """Optionally click Douyin's comment sort control ('hot' | 'time') if rendered."""
+    """Optionally click Douyin's comment sort control ('hot' | 'time') strictly inside the comment panel."""
     if sort_mode not in ("hot", "time"):
         return {"requested": sort_mode, "applied": False, "reason": "unsupported_sort"}
     if sort_mode == "hot":
         return {"requested": "hot", "applied": True, "reason": "default_hot"}
 
-    # Try locating a visible sort button/tab for '最新' / '按时间' inside the comment header
-    res = cdp.eval_js("""(() => {
-        const root = document.querySelector('#merge-all-comment-container, [data-e2e="comment-list"]')?.parentElement || document;
+    # Strictly scope to visible comment container (NEVER document, to avoid clicking unrelated page UI!)
+    res = _eval_js_retry(cdp, """(() => {
+        const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        });
+        const root = (visList && visList.parentElement)
+            || document.querySelector('#merge-all-comment-container');
+        if (!root) return {applied: false, reason: 'comment_panel_not_found'};
         const cands = [...root.querySelectorAll('span, div, button')].filter(el => {
             if (el.children.length > 0) return false;
+            if (el.closest('[data-e2e="comment-item"]')) return false;
             const t = (el.textContent || '').trim();
             if (!/^(最新|按时间|时间)$/.test(t)) return false;
             const r = el.getBoundingClientRect();
@@ -3939,6 +4075,153 @@ def _try_switch_comment_sort(cdp: CDPClient, sort_mode: str) -> Dict[str, Any]:
         return {applied: true, label: (cands[0].textContent || '').trim()};
     })()""") or {"applied": False, "reason": "eval_none"}
     return {"requested": sort_mode, **res}
+
+
+def _scroll_visible_comment_list(cdp: CDPClient, delta_y: int = 620) -> Dict[str, Any]:
+    """
+    Scroll the TRUE visible comment list container.
+    On /note/, Copy 0 of [data-e2e="comment-list"] is hidden 0x0 while Copy 1 (right sidebar)
+    IS ITSELF the scrollable container (overflow-y: auto/scroll). On /video/ and /article/,
+    walks up from visible [data-e2e="comment-list"] to .route-scroll-container.
+    """
+    probe_js = """(() => {
+        const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+        const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        });
+        let sc = null;
+        if (visList) {
+            let cur = visList;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const cs = getComputedStyle(cur);
+                if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
+                    sc = cur;
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+            if (!sc) sc = visList;
+        }
+        if (!sc) {
+            const routeSc = document.querySelector('.parent-route-container.route-scroll-container');
+            if (routeSc && routeSc.scrollHeight > routeSc.clientHeight + 4) sc = routeSc;
+        }
+        if (!sc) {
+            return {found: false, px: vw / 2, py: vh / 2, top: window.scrollY || 0, max_top: Math.max(0, (document.documentElement.scrollHeight || 0) - vh), container: 'window'};
+        }
+        const r = sc.getBoundingClientRect();
+        const visL = Math.max(0, r.left), visR = Math.min(vw, r.right);
+        const visT = Math.max(72, r.top), visB = Math.min(vh, r.bottom);
+        const px = (visR > visL + 20) ? (visL + visR) / 2 : vw / 2;
+        const py = (visB > visT + 20) ? (visT + visB) / 2 : vh / 2;
+        return {
+            found: true,
+            is_self_list: Boolean(visList && sc === visList),
+            px: Math.round(px * 10) / 10,
+            py: Math.round(py * 10) / 10,
+            top: Math.round(sc.scrollTop || 0),
+            max_top: Math.round(Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0))),
+            container: (typeof sc.className === 'string' && sc.className) ? sc.className.slice(0, 60) : sc.tagName,
+        };
+    })()"""
+
+    raw_before = _eval_js_retry(cdp, probe_js)
+    before = raw_before if isinstance(raw_before, dict) else {"found": False, "px": 640.0, "py": 360.0, "top": 0, "max_top": 0}
+    px = float(before.get("px") or 640.0)
+    py = float(before.get("py") or 360.0)
+
+    sres = cdpmod.human_scroll(cdp, int(delta_y), x=px, y=py)
+    raw_after = _eval_js_retry(cdp, probe_js)
+    after = raw_after if isinstance(raw_after, dict) else before
+    top_before = int(before.get("top") or 0)
+    top_after = int(after.get("top") or 0)
+    max_top = int(after.get("max_top") or 0)
+    moved = (top_after != top_before) or bool(sres.get("moved"))
+
+    if not moved and before.get("found") and max_top > top_before + 4:
+        step_res = _eval_js_retry(cdp, f"""(() => {{
+            const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {{
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+            }});
+            let sc = null;
+            if (visList) {{
+                let cur = visList;
+                while (cur && cur !== document.body && cur !== document.documentElement) {{
+                    const cs = getComputedStyle(cur);
+                    if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {{
+                        sc = cur;
+                        break;
+                    }}
+                    cur = cur.parentElement;
+                }}
+            }}
+            if (!sc) sc = document.querySelector('.parent-route-container.route-scroll-container');
+            if (!sc) return {{moved: false, top: 0, max_top: 0}};
+            const before = sc.scrollTop;
+            const maxT = Math.max(0, sc.scrollHeight - sc.clientHeight);
+            sc.scrollTop = Math.min(maxT, before + {int(delta_y)});
+            sc.dispatchEvent(new Event('scroll', {{bubbles: true}}));
+            return {{moved: sc.scrollTop !== before, top: Math.round(sc.scrollTop), max_top: Math.round(maxT)}};
+        }})()""") or {}
+        if step_res.get("moved"):
+            moved = True
+            top_after = int(step_res.get("top") or top_after)
+            max_top = int(step_res.get("max_top") or max_top)
+
+    reached_edge = bool(max_top > 0 and top_after >= max_top - 4)
+    return {
+        "ok": True,
+        "moved": moved,
+        "scroll_top_before": top_before,
+        "scroll_top_after": top_after,
+        "scroll_delta": top_after - top_before,
+        "max_top": max_top,
+        "reached_edge": reached_edge,
+        "container": after.get("container") or before.get("container") or "",
+        "point": {"x": px, "y": py},
+    }
+
+
+def _reset_visible_comment_list_scroll_top(cdp: CDPClient) -> Dict[str, Any]:
+    """
+    Scroll the visible comment list back to top comment #1 after pagination so
+    --with-replies can find and click expand buttons on top-N comments that were
+    scrolled/virtualized out of view.
+    """
+    try:
+        res = _eval_js_retry(cdp, """(() => {
+            const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+            });
+            if (!visList) return {reset: false, reason: 'no_visible_comment_list'};
+            let sc = null;
+            let cur = visList;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const cs = getComputedStyle(cur);
+                if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
+                    sc = cur;
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+            if (sc === visList) {
+                const before = Math.round(sc.scrollTop || 0);
+                sc.scrollTop = 0;
+                sc.dispatchEvent(new Event('scroll', {bubbles: true}));
+                return {reset: true, method: 'sidebar_scrollTop_0', top_before: before, top_after: Math.round(sc.scrollTop || 0)};
+            }
+            visList.scrollIntoView({block: 'start', inline: 'nearest', behavior: 'instant'});
+            return {reset: true, method: 'comment_list_scrollIntoView'};
+        })()""")
+        return res if isinstance(res, dict) else {"reset": False}
+    except Exception as e:
+        return {"reset": False, "error": str(e)[:120]}
 
 
 def _locate_expand_reply_button(
@@ -3953,13 +4236,17 @@ def _locate_expand_reply_button(
     Matches by React Fiber commentInfo.cid first, then author+text fallback.
     Returns inner <span> center point (NOT the 748px full-width button midpoint!).
     """
-    return cdp.eval_js(f"""(() => {{
+    return _eval_js_retry(cdp, f"""(() => {{
         const wantCid = {json.dumps(str(want_cid or ""))};
         const wantAuthor = {json.dumps(str(want_author or ""))};
         const wantText = {json.dumps(str(want_text or ""))};
         const allowMoreOnly = {json.dumps(bool(allow_more_only))};
 
-        const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
+        const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {{
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        }}) || [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
         if (!list) return {{found: false, reason: 'no_visible_comment_list'}};
 
         const topItems = [...list.querySelectorAll('[data-e2e="comment-item"]')].filter(it => {{
@@ -4143,6 +4430,7 @@ def _extract_work_summary(cdp: CDPClient, detail_obj: Optional[Dict[str, Any]], 
     title = ""
     author = ""
     comment_count: Optional[int] = None
+    ui_comment_count: Optional[int] = None
 
     if isinstance(detail_obj, dict):
         title = str(detail_obj.get("item_title") or detail_obj.get("desc") or "").strip()
@@ -4151,30 +4439,40 @@ def _extract_work_summary(cdp: CDPClient, detail_obj: Optional[Dict[str, Any]], 
         if stats.get("comment_count") is not None:
             comment_count = _safe_int(stats.get("comment_count"), 0)
 
-    if not title or not author:
-        dom_info = cdp.eval_js("""(() => {
-            const h1 = document.querySelector('[data-e2e="article-title"], [data-e2e="detail-video-info"] h1, h1');
-            let author = '';
-            const ui = document.querySelector('[data-e2e="user-info"], [data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
-            if (ui) {
-                const a = ui.querySelector('a[href*="/user/"]');
-                author = (a && (a.innerText || '').trim()) || ((ui.innerText || '').split(/\\n+/)[0] || '').trim();
-            }
-            return {
-                title: h1 ? (h1.innerText || '').trim().slice(0, 300) : '',
-                page_title: document.title || '',
-                author,
-            };
-        })()""") or {}
+    if not title or not author or comment_count is None:
+        try:
+            raw_dom = _eval_js_retry(cdp, """(() => {
+                const h1 = document.querySelector('[data-e2e="article-title"], [data-e2e="detail-video-info"] h1, h1');
+                let author = '';
+                const ui = document.querySelector('[data-e2e="user-info"], [data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
+                if (ui) {
+                    const a = ui.querySelector('a[href*="/user/"]');
+                    author = (a && (a.innerText || '').trim()) || ((ui.innerText || '').split(/\\n+/)[0] || '').trim();
+                }
+                const cIcon = document.querySelector('[data-e2e="feed-comment-icon"], [data-e2e="comment-count"]');
+                const cText = cIcon ? (cIcon.innerText || cIcon.textContent || '').trim() : '';
+                return {
+                    title: h1 ? (h1.innerText || '').trim().slice(0, 300) : '',
+                    page_title: document.title || '',
+                    author,
+                    ui_comment_text: cText.slice(0, 40),
+                };
+            })()""")
+            dom_info = raw_dom if isinstance(raw_dom, dict) else {}
+        except Exception:
+            dom_info = {}
         if not title:
             title = (dom_info.get("title") or re.sub(r"\s*-\s*抖音\s*$", "", dom_info.get("page_title") or "")).strip()
         if not author:
             author = (dom_info.get("author") or "").strip()
+        if dom_info.get("ui_comment_text"):
+            ui_comment_count = parse_cn_count_text(dom_info["ui_comment_text"])
 
     return {
         "title": cdpmod.sanitize_surrogates(title),
         "author": cdpmod.sanitize_surrogates(author),
         "comment_count": comment_count,
+        "ui_comment_count": ui_comment_count,
     }
 
 
@@ -4269,27 +4567,57 @@ def _read_comments_on_page(
             "parked": not keep_page,
         }, 4
 
+    # Reconcile work type in case /video/<id> -> /note/<id> or /article/<id> redirect settled after detect
+    net.collect(cdp)
+    if detail_obj is None:
+        detail_obj = net.find_detail(actual_id)
+    recheck_type, _ = classify_work_type(actual_url, detail_obj, {})
+    if recheck_type in ("note", "article") and recheck_type != detected_type:
+        detected_type = recheck_type
+
     # Pause any media immediately so nothing plays in background
-    playback_info = read_and_stop_playback(cdp)
+    try:
+        playback_info = read_and_stop_playback(cdp)
+    except Exception as e:
+        if cdpmod.is_transient_nav_error(e):
+            time.sleep(0.35)
+            net.collect(cdp)
+            playback_info = read_and_stop_playback(cdp)
+        else:
+            playback_info = {"error": str(e)[:120]}
+
+    # Re-check URL once more after pause in case late SPA redirect settled
+    try:
+        live_url = str(_eval_js_retry(cdp, "location.href") or "")
+        if live_url:
+            actual_url = live_url
+            actual_id = extract_aweme_id(actual_url) or actual_id
+            late_type, _ = classify_work_type(actual_url, detail_obj or net.find_detail(actual_id), {})
+            if late_type in ("note", "article"):
+                detected_type = late_type
+    except Exception:
+        pass
 
     # Reveal comment section based on detected page type
     tab_info: Dict[str, Any] = {}
     if not budget.expired():
         if detected_type == "note" or "/note/" in actual_url or "/slides/" in actual_url:
             tab_info = _open_note_comments_tab(cdp, net, budget=budget)
+            if (
+                not tab_info.get("clicked")
+                and not tab_info.get("already_open")
+                and tab_info.get("reason") == "tab_not_found"
+                and not budget.expired()
+            ):
+                time.sleep(0.5)
+                cdp.pump_events(0.25)
+                net.collect(cdp)
+                tab_info = _open_note_comments_tab(cdp, net, budget=budget)
+                tab_info["retried"] = True
         else:
             cdpmod.scroll_to_comment_section(cdp)
 
-    # Optional sort switch
-    sort_info: Dict[str, Any] = {"requested": sort_mode, "applied": sort_mode == "hot"}
-    if sort_mode != "hot" and not budget.expired():
-        sort_info = _try_switch_comment_sort(cdp, sort_mode)
-        if sort_info.get("applied"):
-            time.sleep(0.4)
-            cdp.pump_events(0.35)
-            net.collect(cdp)
-
-    # Wait for initial comment XHR or DOM comment list
+    # Wait for initial comment XHR or visible DOM comment list BEFORE attempting any sort switch
     wait_init = budget.cap_timeout(4.0)
     deadline_init = time.time() + wait_init
     while time.time() < deadline_init and not budget.expired():
@@ -4299,15 +4627,31 @@ def _read_comments_on_page(
             detail_obj = net.find_detail(actual_id)
         if net.comment_lists:
             break
-        c_ready = cdp.eval_js("""(() => {
-            const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
-            if (!list) return false;
-            if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
-            return /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/.test(list.innerText || '');
-        })()""")
+        try:
+            c_ready = _eval_js_retry(cdp, """(() => {
+                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                });
+                if (!list) return false;
+                if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
+                return /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/.test(list.innerText || '');
+            })()""")
+        except Exception:
+            c_ready = False
         if c_ready:
             break
         budget.maybe_heartbeat("comments_hydrate", f"xhr={len(net.comment_lists)}")
+
+    # Optional sort switch (strictly scoped inside hydrated comment panel; safe no-op if unsupported)
+    sort_info: Dict[str, Any] = {"requested": sort_mode, "applied": sort_mode == "hot"}
+    if sort_mode != "hot" and not budget.expired():
+        sort_info = _try_switch_comment_sort(cdp, sort_mode)
+        if sort_info.get("applied"):
+            time.sleep(0.4)
+            cdp.pump_events(0.35)
+            net.collect(cdp)
 
     # Check initial batch & restriction before scrolling
     comments, cmeta = extract_hot_comments(
@@ -4315,7 +4659,7 @@ def _read_comments_on_page(
     )
     restricted = bool(cmeta.get("comments_restricted"))
 
-    # Scroll to load additional pages if needed (for --limit or to find --replies-of <cid>)
+    # Scroll the TRUE visible comment list container to load additional pages (fixes 7/45 /note/ stop!)
     scroll_rounds = 0
     stagnant_rounds = 0
     max_scroll_rounds = min(20, max(4, math.ceil(limit / 10) + 2))
@@ -4324,7 +4668,7 @@ def _read_comments_on_page(
         need_target_cid = bool(replies_of) and all(str(c.get("cid") or "") != replies_of for c in comments)
         if not need_more_count and not need_target_cid:
             break
-        if cmeta.get("has_more") is False:
+        if cmeta.get("xhr_has_more") is False:
             break
         if cmeta.get("source") == "empty":
             break
@@ -4332,7 +4676,7 @@ def _read_comments_on_page(
         prev_n = max(len(comments), int(cmeta.get("xhr_captured_count") or 0))
         scroll_rounds += 1
         try:
-            sres = cdpmod.human_scroll(cdp, 620, target_selector='[data-e2e="comment-list"]')
+            sres = _scroll_visible_comment_list(cdp, delta_y=620)
         except Exception:
             sres = {"moved": False}
         cdp.pump_events(0.45)
@@ -4353,6 +4697,11 @@ def _read_comments_on_page(
     # Expand sub-replies when --with-replies or --replies-of requested
     reply_expand_info: Dict[str, Any] = {}
     if (with_replies or replies_of) and not budget.expired() and not restricted:
+        scroll_reset_info: Optional[Dict[str, Any]] = None
+        if with_replies and not replies_of and scroll_rounds > 0:
+            scroll_reset_info = _reset_visible_comment_list_scroll_top(cdp)
+            time.sleep(0.25)
+            cdp.pump_events(0.15)
         reply_expand_info = _find_and_click_expand_reply_buttons(
             cdp,
             net,
@@ -4361,6 +4710,8 @@ def _read_comments_on_page(
             max_threads=max_reply_threads,
             replies_of=replies_of,
         )
+        if scroll_reset_info is not None:
+            reply_expand_info["scroll_reset"] = scroll_reset_info
         if reply_expand_info.get("clicked", 0) > 0:
             cdp.pump_events(0.35)
             net.collect(cdp)
@@ -4369,24 +4720,71 @@ def _read_comments_on_page(
             )
 
     summary = _extract_work_summary(cdp, detail_obj, actual_url)
+    xhr_total = cmeta.get("xhr_total")
+    returned_top_level = len(comments)
     comment_count = summary["comment_count"]
     if comment_count is None:
-        if isinstance(cmeta.get("xhr_total"), int):
-            comment_count = cmeta["xhr_total"]
+        if isinstance(xhr_total, int):
+            comment_count = xhr_total
+        elif isinstance(tab_info.get("ui_comment_count"), int):
+            comment_count = tab_info["ui_comment_count"]
+        elif isinstance(summary.get("ui_comment_count"), int):
+            comment_count = summary["ui_comment_count"]
         else:
-            comment_count = len(comments)
+            comment_count = returned_top_level
 
     post_safety = check_safety(cdp)
     if post_safety["captcha_detected"]:
         log_safety_event("captcha_detected", f"comments-post url={actual_url}")
 
     missing: List[str] = []
+    error_tag = ""
     if post_safety["captcha_detected"]:
         missing.append("captcha_detected")
+        error_tag = "captcha_detected"
     if budget.timed_out:
         missing.append("timeout_exceeded")
+        if not error_tag:
+            error_tag = "timeout_exceeded"
 
-    ok = (not post_safety["captcha_detected"]) and (not drifted) and (not budget.timed_out)
+    # NEVER report ok=True with empty comments when work has comments or /note/ tab failed to open!
+    if not restricted and returned_top_level == 0:
+        tab_failed = (tab_info.get("reason") == "tab_not_found" and not cmeta.get("dom_visible_list"))
+        if int(comment_count or 0) > 0 or (detected_type == "note" and tab_failed and cmeta.get("source") == "none"):
+            if tab_failed:
+                fail_reason = "comment_tab_not_found"
+            elif cmeta.get("source") == "none":
+                fail_reason = "comments_not_loaded"
+            else:
+                fail_reason = "comments_empty_despite_count"
+            if fail_reason not in missing:
+                missing.append(fail_reason)
+            if not error_tag:
+                error_tag = fail_reason
+
+    # Accurate has_more: True whenever XHR says has_more==1, buffered > returned, or pagination stopped early while short of expected count
+    stopped_early = bool(
+        budget.timed_out
+        or (scroll_rounds > 0 and (stagnant_rounds >= 2 or scroll_rounds >= max_scroll_rounds))
+    )
+    xhr_says_more = bool(cmeta.get("has_more") is True or cmeta.get("xhr_has_more") is True)
+    expected_cap = min(limit, xhr_total) if isinstance(xhr_total, int) else min(limit, int(comment_count or 0))
+    short_of_expected = expected_cap > 0 and returned_top_level < expected_cap
+    has_more = bool(
+        xhr_says_more
+        or (stopped_early and short_of_expected)
+        or (int(cmeta.get("xhr_captured_count") or 0) > returned_top_level)
+        or (cmeta.get("xhr_has_more") is None and short_of_expected and not restricted and cmeta.get("source") != "empty")
+    )
+    cmeta["has_more"] = has_more
+    cmeta["returned_top_level"] = returned_top_level
+
+    ok = (
+        not post_safety["captcha_detected"]
+        and not drifted
+        and not budget.timed_out
+        and len(missing) == 0
+    )
     result: Dict[str, Any] = {
         "ok": ok,
         "aweme_id": actual_id,
@@ -4395,6 +4793,9 @@ def _read_comments_on_page(
         "title": summary["title"],
         "author": summary["author"],
         "comment_count": int(comment_count),
+        "xhr_total": xhr_total,
+        "returned_top_level": returned_top_level,
+        "has_more": has_more,
         "comments_restricted": bool(cmeta.get("comments_restricted")),
         "comments_restricted_reason": str(cmeta.get("comments_restricted_reason") or ""),
         "comments": comments,
@@ -4418,6 +4819,8 @@ def _read_comments_on_page(
             "heartbeats_emitted": budget.heartbeat_count,
         },
     }
+    if error_tag:
+        result["error"] = error_tag
     if replies_of:
         result["replies_of"] = replies_of
         result["target_replies"] = cmeta.get("target_replies") or []
@@ -4558,7 +4961,18 @@ def cmd_read_subcommand(args: argparse.Namespace) -> None:
             lock_wait=float(getattr(args, "lock_wait", 60.0)),
             lock_timeout=float(getattr(args, "lock_timeout", 240.0)),
         )
-    res, code = run_read_auto(args)
+    try:
+        res, code = run_read_auto(args)
+    except Exception as e:
+        res = {
+            "ok": False,
+            "type": getattr(args, "kind", "auto"),
+            "error": str(e)[:300],
+            "read_complete": False,
+            "timed_out": False,
+            "missing": ["runtime_error"],
+        }
+        code = 1
     print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
     sys.exit(code)
 
@@ -4569,6 +4983,7 @@ def cmd_comments_subcommand(args: argparse.Namespace) -> None:
     except ValueError as e:
         print(json.dumps({
             "ok": False, "error": str(e), "comments": [], "comment_count": 0,
+            "xhr_total": None, "returned_top_level": 0, "has_more": False,
             "comments_restricted": False, "comments_restricted_reason": "",
             "timed_out": False, "missing": ["invalid_target"],
         }, ensure_ascii=False))
@@ -4580,7 +4995,23 @@ def cmd_comments_subcommand(args: argparse.Namespace) -> None:
             lock_wait=float(getattr(args, "lock_wait", 60.0)),
             lock_timeout=float(getattr(args, "lock_timeout", 180.0)),
         )
-    res, code = run_comments(args)
+    try:
+        res, code = run_comments(args)
+    except Exception as e:
+        res = {
+            "ok": False,
+            "error": str(e)[:300],
+            "comments": [],
+            "comment_count": 0,
+            "xhr_total": None,
+            "returned_top_level": 0,
+            "has_more": False,
+            "comments_restricted": False,
+            "comments_restricted_reason": "",
+            "timed_out": False,
+            "missing": ["runtime_error"],
+        }
+        code = 1
     print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
     sys.exit(code)
 
