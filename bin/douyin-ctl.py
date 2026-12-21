@@ -39,6 +39,7 @@ import douyin_react
 import douyin_read
 import douyin_chat
 import douyin_browse
+import douyin_share
 
 CDP_HTTP = cdpmod.CDP_HTTP
 CHAT_URL = cdpmod.CHAT_URL
@@ -2150,6 +2151,7 @@ def build_parser() -> argparse.ArgumentParser:
     douyin_comment.register_comment_subparser(sub)
     douyin_react.register_react_subparsers(sub)
     douyin_browse.register_browse_subparsers(sub)
+    douyin_share.register_share_subparser(sub)
 
     p_acct = sub.add_parser("account", help="账号指纹锁管理（status / bind / reset；仅保存 SHA-256 哈希与脱敏预览）")
     p_acct.add_argument("action", choices=["status", "bind", "reset"])
