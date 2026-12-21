@@ -315,6 +315,37 @@ class TestEnsureChatTab(unittest.TestCase):
         self.assertFalse(res["hydrated"])
         self.assertEqual(res["target_id"], "chat-tab-3")
 
+    def test_network_enable_params_and_probe_short_circuit(self):
+        self.assertEqual(
+            cdpmod.NETWORK_ENABLE_PARAMS,
+            {
+                "maxTotalBufferSize": 8 * 1024 * 1024,
+                "maxResourceBufferSize": 2 * 1024 * 1024,
+            },
+        )
+        existing = {
+            "id": "chat-tab-sc",
+            "url": "https://www.douyin.com/chat",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/chat-tab-sc",
+        }
+        fake_cdp = MagicMock()
+        fake_cdp.eval_js.return_value = {
+            "ready_state": "complete",
+            "url": "https://www.douyin.com/chat",
+            "is_chat_path": True,
+            "layout_ready": True,
+            "safety_hit": False,
+        }
+        with patch.object(cdpmod, "list_page_tabs", return_value=[existing]), \
+             patch.object(cdpmod, "CDPClient", return_value=fake_cdp):
+            res = cdpmod.ensure_chat_tab(wait_hydrated=True, timeout=1.0, poll_interval=0.01)
+
+        self.assertTrue(res["hydrated"])
+        probe_js = fake_cdp.eval_js.call_args.args[0]
+        self.assertIn("let layoutReady = Boolean(hasMsgList || hasComposer || hasConvContainer);", probe_js)
+        self.assertIn("if (!layoutReady)", probe_js)
+        self.assertLess(probe_js.index("if (!layoutReady)"), probe_js.index("querySelectorAll('div,li')"))
+
 
 class TestDouyinActionsCleanClose(unittest.TestCase):
     def test_actions_selftest_emits_zero_resource_warnings(self):

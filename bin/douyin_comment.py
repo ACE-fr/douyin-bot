@@ -1408,8 +1408,8 @@ class CommentNetworkCapture:
         self.publish_failures.clear()
 
     def drain(self, cdp: CDPClient) -> None:
-        while cdp.events:
-            ev = cdp.events.pop(0)
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Network.requestWillBeSent":
@@ -3090,7 +3090,7 @@ def run_comment(
         result_code = code
 
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         try:
             cdp.eval_js(

@@ -488,6 +488,7 @@ class TestNetworkCapture(unittest.TestCase):
 
             fake_cdp.call.side_effect = _call
             net.collect(fake_cdp)
+            self.assertEqual(fake_cdp.events, [])
             det = net.get_detail_for_aweme("7000000000000000003")
             self.assertEqual(det["user_digged"], 1)
             self.assertEqual(det["collect_stat"], 0)
@@ -522,7 +523,7 @@ class TestMockedRunReactEndToEnd(unittest.TestCase):
         page_type: str = "video",
         detail_xhr: dict | None = None,
     ):
-        state_box = {"clicked": 0, "active": initial_active, "parked": False}
+        state_box = {"clicked": 0, "active": initial_active, "parked": False, "network_enable_params": None}
 
         class FakeCDP:
             def __init__(self, ws_url, role="work", target_id="T_WORK", **kw):
@@ -531,6 +532,8 @@ class TestMockedRunReactEndToEnd(unittest.TestCase):
                 self.role = role
 
             def call(self, method, params=None, timeout=15.0):
+                if method == "Network.enable":
+                    state_box["network_enable_params"] = params
                 return {}
 
             def bring_to_front(self):
@@ -680,6 +683,7 @@ class TestMockedRunReactEndToEnd(unittest.TestCase):
         self.assertFalse(res["clicked"])
         self.assertEqual(sb["clicked"], 0)
         self.assertTrue(sb["parked"])
+        self.assertEqual(sb["network_enable_params"], dr.cdpmod.NETWORK_ENABLE_PARAMS)
         self.assertIsNone(da.get_action("t-dry", aweme_id, "favorite", db_path=self.db_path))
 
     def test_unclear_state_aborts_without_clicking(self):
@@ -1011,7 +1015,7 @@ class TestErrorTranslationAndCommentLike(unittest.TestCase):
         initial_unclear: bool = False,
         toast_text: str = "",
     ):
-        state_box = {"clicked": 0, "active": initial_active, "parked": False}
+        state_box = {"clicked": 0, "active": initial_active, "parked": False, "network_enable_params": None}
 
         class FakeCDP:
             def __init__(self, ws_url, role="work", target_id="T_WORK", **kw):
@@ -1020,6 +1024,8 @@ class TestErrorTranslationAndCommentLike(unittest.TestCase):
                 self.role = role
 
             def call(self, method, params=None, timeout=15.0):
+                if method == "Network.enable":
+                    state_box["network_enable_params"] = params
                 return {}
 
             def bring_to_front(self):
@@ -1167,6 +1173,7 @@ class TestErrorTranslationAndCommentLike(unittest.TestCase):
         self.assertEqual(code3, dr.EXIT_OK)
         self.assertTrue(res3["dry_run"] and res3["would_click"])
         self.assertEqual(sb3["clicked"], 0)
+        self.assertEqual(sb3["network_enable_params"], dr.cdpmod.NETWORK_ENABLE_PARAMS)
         self.assertIsNone(da.get_action("t-cl-dry", f"{aweme_id}:{cid}", "comment_like", db_path=self.db_path))
 
         # 4. Real --send -> single click, dual verified, ledger scoped to aweme_id:cid, second run short-circuits

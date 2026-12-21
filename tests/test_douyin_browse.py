@@ -490,6 +490,46 @@ class TestDouyinBrowsePure(unittest.TestCase):
         self.assertFalse(dbrowse._has_notice_list_payload([{"status_code": 0, "count": 5}]))
         self.assertTrue(dbrowse._has_notice_list_payload([{"status_code": 0, "notice_list_v2": []}]))
 
+    def test_network_capture_batch_drain_leaves_events_empty(self):
+        fake = _FakeCDPClient("https://www.douyin.com/")
+        fake.events = [
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "r1",
+                    "response": {"url": "https://www.douyin.com/aweme/v1/web/aweme/post/?sec_user_id=x", "status": 200},
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r1"}},
+        ]
+        lc = dbrowse.ListNetworkCapture(dbrowse.POST_LIST_URL_RE)
+        lc.drain(fake)
+        self.assertEqual(fake.events, [])
+        self.assertIn("r1", lc.finished)
+
+        fake.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": "r2",
+                    "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/commit/follow/user/?a=1"},
+                },
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "r2",
+                    "response": {"url": "https://www.douyin.com/aweme/v1/web/commit/follow/user/?a=1", "status": 200},
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r2"}},
+        ]
+        mc = dbrowse.MultiNetworkCapture({"submit": dbrowse.FOLLOW_COMMIT_URL_RE}, submit_keys={"submit"})
+        mc.drain(fake)
+        self.assertEqual(fake.events, [])
+        self.assertEqual(len(mc.submit_requests), 1)
+        self.assertIn("r2", mc.finished)
+
 
 class _FakeCDPClient:
     def __init__(self, url: str, target_id: str = "T_WORK"):
@@ -497,9 +537,11 @@ class _FakeCDPClient:
         self.target_id = target_id
         self.events = []
         self.clicks = []
+        self.calls = []
         self.closed = False
 
     def call(self, method, params=None, timeout=15.0):
+        self.calls.append((method, params))
         if method == "Page.navigate" and params and params.get("url"):
             self.url = params["url"]
         return {}
@@ -584,6 +626,7 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertEqual(res["users"][0]["index"], 1)
         self.assertTrue(res["users"][0]["exact_match"])
         self.assertEqual(res["users"][0]["exact_match_field"], "unique_id")
+        self.assertIn(("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS), fake_cdp.calls)
         mock_park.assert_called_once()
 
         # 2. General search returns enriched works AND matched_users

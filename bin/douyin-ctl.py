@@ -1112,7 +1112,7 @@ def cmd_check_inbox(args):
         if not health["logged_in"] or health["captcha_detected"]:
             out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 2)
 
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         if not is_chat_url(health["url"]):
             cdp.call("Page.navigate", {"url": CHAT_URL})
             _ensure_chat_tab(wait_hydrated=True, timeout=12.0)
@@ -1125,7 +1125,8 @@ def cmd_check_inbox(args):
 
         # Passively harvest XHR response bodies related to IM / notice / conversation
         im_urls = []
-        for ev in cdp.events:
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             if ev.get("method") == "Network.responseReceived":
                 resp = ev["params"].get("response", {})
                 u = resp.get("url", "")
@@ -1443,7 +1444,7 @@ def cmd_reply(args):
                 db_set("fsm_state", "IDLE")
                 out_json({"ok": False, "tab_role": "chat", "error": "chat_input_lost_focus_before_send", "image_send": image_send_info}, 1)
 
-            cdp.call("Network.enable")
+            cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
             cdp.events.clear()
             cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "windowsVirtualKeyCode": 13})
             time.sleep(0.05)
@@ -1452,7 +1453,8 @@ def cmd_reply(args):
 
             focus_post = focus_chat_input(cdp, click=True, move_caret_end=True)
 
-            for ev in cdp.events:
+            batch, cdp.events = cdp.events, []
+            for ev in batch:
                 if ev.get("method") == "Network.responseReceived":
                     resp = ev["params"].get("response", {})
                     u = resp.get("url", "")

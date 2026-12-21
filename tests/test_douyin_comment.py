@@ -528,6 +528,8 @@ class TestMockedRunCommentEndToEnd(unittest.TestCase):
         self.assertTrue(res["comments_after"]["unchanged"])
         self.assertTrue(res["park"]["parked"])
         m_clear.assert_called_once()
+        # Network.enable passed Pi buffer cap params
+        fake_cdp.call.assert_any_call("Network.enable", dc.cdpmod.NETWORK_ENABLE_PARAMS)
         # Enter was NEVER dispatched
         fake_cdp.dispatch_key.assert_not_called()
         # Zero rows written into douyin_actions
@@ -718,6 +720,7 @@ class TestLockAndNetworkCapture(unittest.TestCase):
 
         cap = dc.CommentNetworkCapture()
         cap.collect(fake_cdp)
+        self.assertEqual(fake_cdp.events, [])
         self.assertEqual(len(cap.publish_requests), 1)
         self.assertEqual(len(cap.publish_responses), 1)
         self.assertEqual(cap.publish_responses[0]["status_code"], 0)

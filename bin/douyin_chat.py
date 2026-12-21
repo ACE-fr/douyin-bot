@@ -1385,12 +1385,12 @@ def send_chat_image(
     except Exception:
         pass
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.events.clear()
     except Exception:
         pass
 
-    doc = cdp.call("DOM.getDocument", {"depth": -1})
+    doc = cdp.call("DOM.getDocument", {"depth": 0})
     root_id = (doc.get("root") or {}).get("nodeId")
     if not root_id:
         return {"ok": False, "error": "dom_root_node_unavailable", "image": v, "sent": False}
@@ -1411,7 +1411,8 @@ def send_chat_image(
 
     while time.time() < dl:
         cdp.pump_events(0.35)
-        for ev in list(cdp.events):
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             if ev.get("method") == "Network.responseReceived":
                 resp = ev["params"].get("response", {})
                 u = resp.get("url", "")
@@ -1701,7 +1702,7 @@ def react_to_message_in_open_chat(
             }
 
         try:
-            cdp.call("Network.enable")
+            cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
             cdp.events.clear()
         except Exception:
             pass
@@ -1714,7 +1715,8 @@ def react_to_message_in_open_chat(
 
         cdp.pump_events(1.5)
         react_xhrs = []
-        for ev in cdp.events:
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             if ev.get("method") == "Network.responseReceived":
                 resp = ev["params"].get("response", {})
                 u = resp.get("url", "")
@@ -1814,7 +1816,7 @@ def recall_message_in_open_chat(
             }
 
         try:
-            cdp.call("Network.enable")
+            cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
             cdp.events.clear()
         except Exception:
             pass
@@ -1884,7 +1886,8 @@ def recall_message_in_open_chat(
                 break
 
         recall_xhrs = []
-        for ev in cdp.events:
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             if ev.get("method") == "Network.responseReceived":
                 resp = ev["params"].get("response", {})
                 u = resp.get("url", "")

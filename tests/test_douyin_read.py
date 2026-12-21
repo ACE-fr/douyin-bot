@@ -1167,6 +1167,129 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             self.assertEqual(payload["error"], "refused_chat_url_on_work_tab")
             self.assertEqual(err_buf.getvalue(), "")
 
+    def test_network_enable_passes_buffer_caps_across_entry_points(self):
+        aid = "7000000000000000018"
+        for runner, inner_name, extra in (
+            (dread.run_read_auto, "_read_video_on_page", {"kind": "auto", "comments_only": False}),
+            (dread.run_read_note, "_read_note_on_page", {}),
+            (dread.run_read_video, "_read_video_on_page", {}),
+            (dread.run_read_article, "_read_article_on_page", {}),
+            (dread.run_comments, "_read_comments_on_page", {}),
+        ):
+            fake_cdp = mock.MagicMock()
+            fake_cdp.events = []
+            args = argparse.Namespace(target=aid, keep_page=True, timeout=20.0, heartbeat=0.0, **extra)
+            with mock.patch.object(dread, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+                 mock.patch.object(dread, "CDPClient", return_value=fake_cdp), \
+                 mock.patch.object(dread, "_detect_work_on_page", return_value={"detected_type": "video", "detail_obj": None, "url": f"https://www.douyin.com/video/{aid}", "aweme_id": aid, "early_safety": None}), \
+                 mock.patch.object(dread, inner_name, return_value=({"ok": True}, 0)):
+                res, code = runner(args)
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ok"])
+            net_calls = [c for c in fake_cdp.call.call_args_list if c.args and c.args[0] == "Network.enable"]
+            self.assertEqual(len(net_calls), 1, f"expected 1 Network.enable in {runner.__name__}")
+            self.assertEqual(net_calls[0].args[1], cdpmod.NETWORK_ENABLE_PARAMS)
+
+    def test_read_article_skips_heavy_dom_scan_when_xhr_article_complete(self):
+        aid = "7000000000000000019"
+        article_url = f"https://www.douyin.com/article/{aid}"
+        budget = dread.ReadBudget(timeout_s=30.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+
+        detail_obj = {
+            "aweme_id": aid,
+            "aweme_type": 163,
+            "create_time": 1700000000,
+            "author": {"nickname": "示例作者", "sec_uid": "MS4wLjAB_author"},
+            "article_info": {
+                "article_title": "完整 XHR 长文标题",
+                "read_time": "2分钟",
+                "article_content": json.dumps({
+                    "long_article_abstract": "完整摘要",
+                    "markdown": "第一段完整正文内容。\n\n第二段完整正文内容。",
+                }, ensure_ascii=False),
+                "fe_data": json.dumps({
+                    "image_list": ["https://p3-sign.douyinpic.com/xhr_only.jpeg"],
+                }, ensure_ascii=False),
+            },
+        }
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasCaptchaText" in expr:
+                return {"url": article_url, "title": "完整 XHR 长文标题 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": None, "has_pause_cls": None, "media": [], "autoplay_exists": False}
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 0, "empty_hint": True, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+        args = argparse.Namespace(target=aid, out_dir=tempfile.gettempdir(), keep_page=False, comments_limit=5, capture_images=False)
+
+        with mock.patch.object(dread, "_extract_article_dom") as mock_dom, \
+             mock.patch.object(dread.cdpmod, "scroll_to_comment_section", return_value={"scrolled": True}):
+            res, code = dread._read_article_on_page(fake_cdp, net, args, article_url, aid, budget, t0=1000.0, detail_obj=detail_obj)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["read_complete"])
+        self.assertEqual(mock_dom.call_count, 0)
+        self.assertTrue(res["meta"]["dom_fallback_skipped"])
+        self.assertEqual(res["meta"]["text_source"], "xhr")
+        self.assertEqual(res["title"], "完整 XHR 长文标题")
+        self.assertEqual(res["author"], "示例作者")
+        self.assertIn("第一段完整正文内容。", res["article_text"])
+        self.assertEqual(len(res["inline_images"]), 1)
+
+    def test_read_article_uses_dom_fallback_when_xhr_missing_fields(self):
+        aid = "7000000000000000020"
+        article_url = f"https://www.douyin.com/article/{aid}"
+        budget = dread.ReadBudget(timeout_s=30.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+
+        # Incomplete XHR: missing author & article_content
+        incomplete_detail = {"aweme_id": aid, "aweme_type": 163, "article_info": {"article_title": "仅有标题"}}
+        dom_fallback = {
+            "url": article_url,
+            "page_title": "仅有标题 - 抖音",
+            "title": "仅有标题",
+            "author": "DOM 作者",
+            "publish_time": "发布时间：2026-06-02",
+            "paragraphs": ["来自 DOM 的补充正文。"],
+            "raw_text": "来自 DOM 的补充正文。",
+            "inline_images": [],
+            "has_container": True,
+        }
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasCaptchaText" in expr:
+                return {"url": article_url, "title": "仅有标题 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": None, "has_pause_cls": None, "media": [], "autoplay_exists": False}
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 0, "empty_hint": True, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+        args = argparse.Namespace(target=aid, out_dir=tempfile.gettempdir(), keep_page=False, comments_limit=5, capture_images=False)
+
+        with mock.patch.object(dread, "_extract_article_dom", return_value=dom_fallback) as mock_dom, \
+             mock.patch.object(dread.cdpmod, "scroll_to_comment_section", return_value={"scrolled": True}):
+            res, code = dread._read_article_on_page(fake_cdp, net, args, article_url, aid, budget, t0=1000.0, detail_obj=incomplete_detail)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(mock_dom.call_count, 1)
+        self.assertFalse(res["meta"]["dom_fallback_skipped"])
+        self.assertEqual(res["author"], "DOM 作者")
+        self.assertIn("来自 DOM 的补充正文。", res["article_text"])
+
 
 class TestCliSubparsersAndHelpers(unittest.TestCase):
     def test_register_read_subparsers_and_alias(self):

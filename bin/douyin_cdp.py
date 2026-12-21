@@ -44,6 +44,12 @@ DEFAULT_LOCKFILE = "/var/lib/seestars/patrol.lock"
 HEADER_SAFE_TOP = 68.0
 TARGET_TAG_ATTR = "data-seestars-target"
 
+# Cap DevTools Network response buffer memory on 4GB Pi 5 (8MB total / 2MB per resource).
+NETWORK_ENABLE_PARAMS: Dict[str, int] = {
+    "maxTotalBufferSize": 8 * 1024 * 1024,
+    "maxResourceBufferSize": 2 * 1024 * 1024,
+}
+
 EXIT_OK = 0
 EXIT_RUNTIME_ERR = 1
 EXIT_INVALID_ARG = 2
@@ -1166,11 +1172,13 @@ def ensure_chat_tab(
         const hasMsgList = Boolean(document.querySelector('.messageMessageListlist, [class*="messageList"], [class*="MessageList"]'));
         const hasComposer = Boolean(document.querySelector('.messageEditorinputArea, [contenteditable="true"], textarea'));
         const hasConvContainer = Boolean(document.querySelector('[class*="conversation"], [class*="Conversation"], [class*="chat-list"], [class*="ChatList"], [class*="im-panel"], [class*="session"]'));
-        const hasLeftRows = [...document.querySelectorAll('div,li')].some(e => {
-            const r = e.getBoundingClientRect();
-            return r.left >= 0 && r.left < 360 && r.top >= 40 && r.width >= 160 && r.height >= 44 && r.height <= 110 && (e.innerText || '').trim().length > 0;
-        });
-        const layoutReady = Boolean(hasMsgList || hasComposer || hasConvContainer || hasLeftRows);
+        let layoutReady = Boolean(hasMsgList || hasComposer || hasConvContainer);
+        if (!layoutReady) {
+            layoutReady = [...document.querySelectorAll('div,li')].some(e => {
+                const r = e.getBoundingClientRect();
+                return r.left >= 0 && r.left < 360 && r.top >= 40 && r.width >= 160 && r.height >= 44 && r.height <= 110 && (e.innerText || '').trim().length > 0;
+            });
+        }
         return {
             ready_state: readyState,
             url: href,

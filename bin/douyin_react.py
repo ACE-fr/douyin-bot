@@ -1132,8 +1132,8 @@ class ReactNetworkCapture:
             self.fetched.discard(rid)
 
     def drain(self, cdp: dc.CDPClient) -> None:
-        while cdp.events:
-            ev = cdp.events.pop(0)
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Network.requestWillBeSent":
@@ -1898,7 +1898,7 @@ def run_comment_like(
         result_code = code
 
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         try:
             cdp.eval_js(
@@ -2794,7 +2794,7 @@ def run_react(
         result_code = code
 
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         try:
             cdp.eval_js(

@@ -1136,8 +1136,8 @@ class ListNetworkCapture:
         self.payloads: List[Dict[str, Any]] = []
 
     def drain(self, cdp: cdpmod.CDPClient) -> None:
-        while cdp.events:
-            ev = cdp.events.pop(0)
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Network.responseReceived":
@@ -1205,8 +1205,8 @@ class MultiNetworkCapture:
         return None
 
     def drain(self, cdp: cdpmod.CDPClient) -> None:
-        while cdp.events:
-            ev = cdp.events.pop(0)
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Network.requestWillBeSent":
@@ -1666,7 +1666,7 @@ def run_profile(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     })
     park_info: Dict[str, Any] = {"parked": False, "skipped": no_park}
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.pause_media()
         cdp.events.clear()
@@ -1926,7 +1926,7 @@ def run_search(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "user_search": USER_SEARCH_URL_RE,
     })
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.pause_media()
         cdp.events.clear()
@@ -2376,7 +2376,7 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     cdp = cdpmod.CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = MultiNetworkCapture({"notice": NOTIFICATIONS_URL_RE})
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.pause_media()
         cdp.events.clear()
@@ -2802,7 +2802,7 @@ def run_follow(
         result_code = code
 
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.pause_media()
 

@@ -670,8 +670,8 @@ class NetworkCapture:
         self.comment_reply_meta.clear()
 
     def drain(self, cdp: CDPClient) -> None:
-        while cdp.events:
-            ev = cdp.events.pop(0)
+        batch, cdp.events = cdp.events, []
+        for ev in batch:
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Network.responseReceived":
@@ -1805,6 +1805,22 @@ def extract_article_from_detail(detail_obj: Optional[Dict[str, Any]]) -> Dict[st
     }
 
 
+def _is_xhr_article_complete(detail_article: Optional[Dict[str, Any]]) -> bool:
+    """Return True when XHR article_info already provides complete title, author, and body text."""
+    if not isinstance(detail_article, dict):
+        return False
+    title = (detail_article.get("title") or "").strip()
+    author = (detail_article.get("author") or "").strip()
+    if not title or not author:
+        return False
+    body_text, _ = sanitize_article_text(
+        paragraphs=detail_article.get("paragraphs") or None,
+        title=title,
+        author=author,
+    )
+    return bool(body_text)
+
+
 def merge_article_data(
     dom_data: Dict[str, Any],
     detail_data: Dict[str, Any],
@@ -2720,7 +2736,7 @@ def run_read_note(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = NetworkCapture()
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
         return _read_note_on_page(cdp, net, args, target_url, expected_id, budget, t0)
@@ -3420,7 +3436,7 @@ def run_read_video(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = NetworkCapture()
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
         return _read_video_on_page(cdp, net, args, target_url, expected_id, budget, t0)
@@ -3632,31 +3648,47 @@ def _read_article_on_page(
     no_cleanup = bool(getattr(args, "no_cleanup", False))
     capture_images = bool(getattr(args, "capture_images", False))
 
-    # Fast hydration loop for article text/DOM (NEVER waits for xgplayer-play or <video>!)
-    hydrated = False
-    hydrate_wait = budget.cap_timeout(6.0)
-    deadline = time.time() + hydrate_wait
+    # Fast hydration loop for article content (NEVER waits for xgplayer-play or <video>!)
+    # Prefer complete XHR article_info to avoid heavy full-DOM querySelectorAll/cloneNode scans.
+    detail_article = extract_article_from_detail(detail_obj)
+    xhr_complete = _is_xhr_article_complete(detail_article)
+    hydrated = xhr_complete
     dom_article: Dict[str, Any] = {}
-    while time.time() < deadline and not budget.expired():
-        cdp.pump_events(0.20)
-        net.collect(cdp)
-        dom_article = _extract_article_dom(cdp)
-        cur_id = extract_aweme_id(dom_article.get("url") or "") or expected_id or ""
-        if detail_obj is None:
-            detail_obj = net.find_detail(cur_id)
-        if (
-            len(dom_article.get("paragraphs") or []) >= 1
-            or len(dom_article.get("raw_text") or "") >= 80
-            or len(dom_article.get("inline_images") or []) >= 1
-            or _detail_indicates_article(detail_obj)
-        ):
-            hydrated = True
-            break
-        budget.maybe_heartbeat("hydrate_article", f"paras={len(dom_article.get('paragraphs') or [])}")
-        if time.time() - t0 > 2.5:
-            early = check_safety(cdp)
-            if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
+    if not xhr_complete:
+        hydrate_wait = budget.cap_timeout(6.0)
+        deadline = time.time() + hydrate_wait
+        while time.time() < deadline and not budget.expired():
+            cdp.pump_events(0.20)
+            net.collect(cdp)
+            if detail_obj is None:
+                detail_obj = net.find_detail(expected_id or "")
+            if detail_obj is not None:
+                detail_article = extract_article_from_detail(detail_obj)
+                xhr_complete = _is_xhr_article_complete(detail_article)
+                if xhr_complete:
+                    hydrated = True
+                    break
+            dom_article = _extract_article_dom(cdp)
+            cur_id = extract_aweme_id(dom_article.get("url") or "") or expected_id or ""
+            if detail_obj is None and cur_id:
+                detail_obj = net.find_detail(cur_id)
+                if detail_obj is not None:
+                    detail_article = extract_article_from_detail(detail_obj)
+                    xhr_complete = _is_xhr_article_complete(detail_article)
+            if (
+                xhr_complete
+                or len(dom_article.get("paragraphs") or []) >= 1
+                or len(dom_article.get("raw_text") or "") >= 80
+                or len(dom_article.get("inline_images") or []) >= 1
+                or _detail_indicates_article(detail_obj)
+            ):
+                hydrated = True
                 break
+            budget.maybe_heartbeat("hydrate_article", f"paras={len(dom_article.get('paragraphs') or [])}")
+            if time.time() - t0 > 2.5:
+                early = check_safety(cdp)
+                if early["captcha_detected"] or early["login_expired"] or early["unavailable"]:
+                    break
 
     net.collect(cdp)
     safety = check_safety(cdp)
@@ -3740,9 +3772,13 @@ def _read_article_on_page(
     # Pause any embedded audio/video (instant no-op on pure text article)
     playback_info = read_and_stop_playback(cdp)
 
-    # Refresh DOM article extraction after hydration settles
-    dom_article = _extract_article_dom(cdp)
+    # Skip heavy DOM tree scan when XHR article_info already provides complete title/author/body text
     detail_article = extract_article_from_detail(detail_obj)
+    xhr_complete = _is_xhr_article_complete(detail_article)
+    if xhr_complete:
+        dom_article = {}
+    else:
+        dom_article = _extract_article_dom(cdp)
     merged = merge_article_data(dom_article, detail_article, page_title=safety.get("title") or "")
 
     # Optional viewport screenshots of inline images
@@ -3829,6 +3865,7 @@ def _read_article_on_page(
         "meta": {
             "elapsed_ms": round((time.time() - t0) * 1000, 1),
             "hydrated": hydrated,
+            "dom_fallback_skipped": xhr_complete,
             "text_source": merged["text_source"],
             "char_count": len(merged["article_text"]),
             "paragraph_count": len(merged["paragraphs"]),
@@ -3866,7 +3903,7 @@ def run_read_article(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = NetworkCapture()
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
         return _read_article_on_page(cdp, net, args, target_url, expected_id, budget, t0)
@@ -4409,7 +4446,7 @@ def run_comments(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = NetworkCapture()
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
         return _read_comments_on_page(cdp, net, args, target_url, expected_id, budget, t0)
@@ -4458,7 +4495,7 @@ def run_read_auto(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
     net = NetworkCapture()
     try:
-        cdp.call("Network.enable")
+        cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
         cdp.bring_to_front()
         cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(20.0, floor_s=3.0))
 

@@ -340,11 +340,29 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
                     "DOM.setFileInputFiles": {},
                 },
             )
+            # Simulate an upload XHR event arriving during pump_events to verify incremental drain
+            def _pump_with_xhr(duration=0.1):
+                cdp.events.append({
+                    "method": "Network.responseReceived",
+                    "params": {"response": {"status": 200, "url": "https://www.douyin.com/im/send_message?foo=1"}},
+                })
+            cdp.pump_events = _pump_with_xhr
+
             res = dchat.send_chat_image(cdp, str(img), dry_run=False, verify_timeout=2.0)
             self.assertTrue(res["ok"])
             self.assertTrue(res["sent"])
             self.assertTrue(res["verified"])
             self.assertTrue(res["dom_grew"])
+            # Regression: DOM.getDocument MUST use depth=0 (not depth=-1)
+            doc_calls = [p for m, p in cdp.calls if m == "DOM.getDocument"]
+            self.assertEqual(doc_calls, [{"depth": 0}])
+            # Regression: Network.enable MUST pass cdpmod.NETWORK_ENABLE_PARAMS
+            net_calls = [p for m, p in cdp.calls if m == "Network.enable"]
+            self.assertEqual(net_calls, [cdpmod.NETWORK_ENABLE_PARAMS])
+            # Regression: cdp.events MUST be drained incrementally (empty after loop) and XHR captured
+            self.assertEqual(cdp.events, [])
+            self.assertEqual(len(res["send_xhrs"]), 1)
+            self.assertEqual(res["send_xhrs"][0]["status"], 200)
             set_calls = [(m, p) for m, p in cdp.calls if m == "DOM.setFileInputFiles"]
             self.assertEqual(len(set_calls), 1)
             self.assertEqual(set_calls[0][1]["nodeId"], 42)
