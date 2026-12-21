@@ -1650,8 +1650,12 @@ def is_share_popover_open(cdp: cdpmod.CDPClient) -> bool:
 def close_share_popover(cdp: cdpmod.CDPClient, timeout: float = 1.5) -> Dict[str, Any]:
     """
     Close the hover Share popover cleanly.
-    Live-verified (#5 Section 4): Escape alone while hovered does NOT close the popover;
-    Escape + mouseMoved(10, 10) reliably closes it within ~0.4-0.6s.
+    Live-verified (#5 Section 4, #16 Defect 1):
+      - Escape alone while hovered does NOT close the popover; Escape + mouseMoved(10, 10)
+        reliably closes it (~0.4-0.6s) when no input has focus.
+      - Once the popover's search <input> has focus, Escape + mouseMoved(10, 10) (and even
+        blur alone) can leave it open; blurring document.activeElement + a neutral outside
+        click at (10, 10) + mouseMoved(10, 10) reliably dismisses it.
     """
     try:
         cdp.dispatch_key("Escape", "Escape", 27)
@@ -1663,12 +1667,48 @@ def close_share_popover(cdp: cdpmod.CDPClient, timeout: float = 1.5) -> Dict[str
     except Exception:
         pass
 
-    dl = time.time() + max(0.2, float(timeout))
+    total_timeout = max(0.2, float(timeout))
+    primary_wait = min(0.8, max(0.25, total_timeout * 0.55))
+    dl_primary = time.time() + primary_wait
     still_open = is_share_popover_open(cdp)
-    while still_open and time.time() < dl:
+    while still_open and time.time() < dl_primary:
         time.sleep(0.15)
         still_open = is_share_popover_open(cdp)
-    return {"closed": not still_open, "still_open": still_open}
+
+    used_fallback = False
+    if still_open:
+        used_fallback = True
+        try:
+            cdp.eval_js(
+                "(() => { try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (_) {} return true; })()",
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+        try:
+            click_fn = getattr(cdp, "click_point", None)
+            if callable(click_fn):
+                click_fn(10.0, 10.0)
+            else:
+                cdp.human_click(10.0, 10.0)
+        except Exception:
+            pass
+        time.sleep(0.08)
+        try:
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 10.0, "y": 10.0})
+        except Exception:
+            pass
+        dl_fallback = time.time() + max(0.4, total_timeout * 0.65)
+        still_open = is_share_popover_open(cdp)
+        while still_open and time.time() < dl_fallback:
+            time.sleep(0.15)
+            still_open = is_share_popover_open(cdp)
+
+    return {
+        "closed": not still_open,
+        "still_open": still_open,
+        "used_neutral_click_fallback": used_fallback,
+    }
 
 
 def open_share_popover_via_hover(
@@ -2888,8 +2928,9 @@ def run_share(
                     "spotlight_xhr_captured": pop_open.get("spotlight_xhr_captured"),
                     "has_note_input": has_note_input,
                     "row_count": popover_snap.get("row_count", 0),
-                    "closed": close_info["closed"],
+                    "closed": bool(close_info["closed"]),
                 },
+                "popover_closed": bool(close_info["closed"]),
                 "recipient": recipient_summary,
                 "button_locate": {k: v for k, v in btn_loc.items() if k != "target_nonce"},
                 "note_requested": note_text or None,
@@ -2952,7 +2993,7 @@ def run_share(
             db_path=db_path,
         )
         if not claim_res.get("can_send"):
-            close_share_popover(cdp)
+            close_info = close_share_popover(cdp)
             popover_closed_already = True
             _set_result({
                 "ok": False,
@@ -2964,6 +3005,7 @@ def run_share(
                 "to": to_norm,
                 "task_id": task_id,
                 "ledger_target": ledger_target_key,
+                "popover_closed": bool(close_info["closed"]),
                 "claim": claim_res,
             }, EXIT_BLOCKED_GATE)
             return result_payload, result_code
@@ -3225,9 +3267,10 @@ def run_share(
     finally:
         if popover_opened and not popover_closed_already:
             try:
-                close_share_popover(cdp, timeout=1.0)
+                close_info = close_share_popover(cdp, timeout=1.5)
+                result_payload["popover_closed"] = bool(close_info.get("closed"))
             except Exception:
-                pass
+                result_payload["popover_closed"] = False
         for _nonce in (btn_nonce, trigger_nonce):
             if _nonce:
                 cdpmod.clear_element_tag(cdp, _nonce)

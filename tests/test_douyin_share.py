@@ -108,6 +108,8 @@ class FakeShareCDP:
         self.events: List[Dict[str, Any]] = []
         self.calls: List[tuple] = []
         self.human_clicks: List[tuple] = []
+        self.click_points: List[tuple] = []
+        self.eval_exprs: List[str] = []
         self.keys: List[str] = []
         self.inserted_texts: List[str] = []
         self.mouse_moves: List[tuple] = []
@@ -146,6 +148,7 @@ class FakeShareCDP:
         pass
 
     def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
+        self.eval_exprs.append(expr)
         if "location.href" in expr and len(expr) < 40:
             return self.url
         if "video-share-icon-container" in expr and "getBoundingClientRect" in expr and "some(" in expr:
@@ -161,6 +164,10 @@ class FakeShareCDP:
         if self._send_events_on_click:
             self.events.extend(self._send_events_on_click)
             self._send_events_on_click = []
+
+    def click_point(self, x: float, y: float) -> None:
+        self.click_points.append((x, y))
+        self.human_click(x, y)
 
     def dispatch_key(self, key: str, code: Optional[str] = None, key_code: Optional[int] = None, modifiers: int = 0) -> None:
         self.keys.append(key)
@@ -784,6 +791,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertIn("Escape", fake_cdp.keys)       # Popover closed with Escape + mouseMoved(10, 10)
         self.assertIn((10.0, 10.0), fake_cdp.mouse_moves)
         self.assertTrue(res["popover"]["closed"])
+        self.assertTrue(res["popover_closed"])
         self.assertTrue(shot_path.exists())
         self.assertFalse(res["note_applied"])
         self.assertEqual(res["note_reason"], "popover_has_no_note_input")
@@ -997,7 +1005,87 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertEqual(res["error"], "recipient_not_found")
         self.assertEqual(res["found_via"], "search")
         self.assertEqual(res.get("diag_screenshot"), "/tmp/diag_recipient_not_found.jpg")
+        self.assertTrue(res.get("popover_closed"))
         m_diag.assert_called_once()
+
+    def test_close_share_popover_focused_search_fallback_neutral_click(self):
+        # 1. When Escape + mouseMoved(10, 10) succeeds directly, neutral click is NOT used
+        cdp_direct = FakeShareCDP()
+        with (
+            mock.patch.object(ds, "is_share_popover_open", return_value=False),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            info_direct = ds.close_share_popover(cdp_direct, timeout=0.6)
+        self.assertTrue(info_direct["closed"])
+        self.assertFalse(info_direct["used_neutral_click_fallback"])
+        self.assertEqual(cdp_direct.click_points, [])
+
+        # 2. When search <input> holds focus, Escape + mouseMoved(10, 10) leaves popover open;
+        #    close_share_popover MUST blur activeElement + click_point(10, 10) + mouseMoved(10, 10)
+        cdp_focused = FakeShareCDP()
+
+        def _popover_open_until_neutral_click(_cdp) -> bool:
+            return (10.0, 10.0) not in cdp_focused.click_points
+
+        fake_clock = [0.0]
+
+        def _fake_time() -> float:
+            fake_clock[0] += 0.25
+            return fake_clock[0]
+
+        with (
+            mock.patch.object(ds, "is_share_popover_open", side_effect=_popover_open_until_neutral_click),
+            mock.patch("douyin_share.time.time", side_effect=_fake_time),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            info_fb = ds.close_share_popover(cdp_focused, timeout=1.0)
+
+        self.assertTrue(info_fb["closed"])
+        self.assertFalse(info_fb["still_open"])
+        self.assertTrue(info_fb["used_neutral_click_fallback"])
+        self.assertIn("Escape", cdp_focused.keys)
+        self.assertEqual(cdp_focused.click_points, [(10.0, 10.0)])
+        self.assertGreaterEqual(cdp_focused.mouse_moves.count((10.0, 10.0)), 2)
+        self.assertTrue(any("activeElement.blur" in expr for expr in cdp_focused.eval_exprs))
+
+        # 3. End-to-end exit-4 recipient_not_found with --no-park still dismisses search-focused popover
+        #    via neutral click fallback in finally and reports top-level popover_closed=True!
+        cdp_fail = FakeShareCDP()
+
+        def _fail_popover_open(_cdp) -> bool:
+            return (10.0, 10.0) not in cdp_fail.click_points
+
+        args_fail = _make_args(
+            target_pos="7000000000000000001",
+            to="不存在的测试对象_XYZ_999",
+            screenshot="none",
+            no_park=True,
+            no_lock=True,
+        )
+        with (
+            mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(ds, "CDPClient", return_value=cdp_fail),
+            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": cdp_fail.url}),
+            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
+            mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
+            mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "路人甲")])),
+            mock.patch.object(ds, "search_recipient_in_popover", return_value={
+                "ok": True,
+                "snapshot": _sample_popover_open([])["snapshot"],
+                "match": {"found": False, "ambiguous": False, "reason": "recipient_not_found", "candidates": []},
+            }),
+            mock.patch.object(cdpmod, "capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag_nf.jpg", "diag_bytes": 12000, "diag_hint": {}}),
+            mock.patch.object(ds, "is_share_popover_open", side_effect=_fail_popover_open),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            res_fail, code_fail = ds.run_share(args_fail, db_path=self.db_path, send_env_file=self.env_path)
+
+        self.assertEqual(code_fail, ds.EXIT_FAILED_DEFINITE)
+        self.assertEqual(res_fail["error"], "recipient_not_found")
+        self.assertTrue(res_fail["popover_closed"])
+        self.assertEqual(cdp_fail.click_points, [(10.0, 10.0)])
+        self.assertTrue(res_fail["park"]["skipped"])
 
     def test_fsm_paused_and_captcha_and_url_drift_guards(self):
         # FSM PAUSED_FOR_HUMAN blocks --send with exit 3 before browser
