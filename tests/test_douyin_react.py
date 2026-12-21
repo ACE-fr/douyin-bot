@@ -1,0 +1,881 @@
+#!/opt/seestars/venv/bin/python
+"""
+Offline unit tests for douyin_react.py (like & favorite subcommands).
+Zero network calls, zero live browser writes, isolated temporary SQLite DB.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import douyin_actions as da  # noqa: E402
+import douyin_comment as dc  # noqa: E402
+import douyin_react as dr  # noqa: E402
+
+
+def _make_args(action_type: str, **overrides) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    dr.add_react_arguments(parser, action_type)
+    args = parser.parse_args([])
+    for k, v in overrides.items():
+        setattr(args, k, v)
+    return args
+
+
+def _init_temp_state_db(db_path: Path) -> None:
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS patrol_state (
+              key TEXT PRIMARY KEY,
+              value TEXT,
+              updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              level TEXT,
+              action TEXT,
+              detail TEXT,
+              created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        con.execute("INSERT OR REPLACE INTO patrol_state(key, value) VALUES('fsm_state', 'IDLE')")
+        con.commit()
+    finally:
+        con.close()
+    da.init_schema(db_path)
+
+
+def _note_dom_snap(action_type: str, active: bool, count_text: str = "13") -> dict:
+    spec = dr.get_action_spec(action_type)
+    state_str = spec["state_active"] if active else spec["state_inactive"]
+    if active:
+        fill = "rgb(255, 44, 85)" if action_type == "like" else "rgb(255, 184, 2)"
+    else:
+        fill = "rgb(255, 255, 255)"
+    y = 308.0 if action_type == "like" else 450.0
+    svg_y = 316.5 if action_type == "like" else 461.5
+    svg_sz = 28.0 if action_type == "like" else 34.0
+    return {
+        "viewport": {"width": 1280.0, "height": 720.0},
+        "state_candidates": [
+            {
+                "idx": 0,
+                "e2e": spec["e2e_attr"],
+                "e2e_state": state_str,
+                "text": count_text,
+                "in_feed_active": False,
+                "feed_active_vid": None,
+                "in_note_detail": True,
+                "display": "block",
+                "visibility": "visible",
+                "opacity": "1",
+                "rect": {"x": 851.0, "y": y, "width": 36.0, "height": 74.0, "top": y, "bottom": y + 74.0, "left": 851.0, "right": 887.0},
+                "svg_rect": {"x": 852.0, "y": svg_y, "width": svg_sz, "height": svg_sz, "top": svg_y, "bottom": svg_y + svg_sz, "left": 852.0, "right": 852.0 + svg_sz},
+                "svg_viewbox": "0 0 24 24" if action_type == "like" else "0 0 36 36",
+                "svg_path_count": 1,
+                "svg_fills": [fill],
+                "is_lottie": False,
+            }
+        ],
+        "detail_bar": {"exists": False, "aweme_id_attr": None, "has_share_anchor": False, "share_idx": None, "items": []},
+    }
+
+
+def _video_dom_snap(
+    action_type: str,
+    active: bool,
+    aweme_id: str = "7000000000000000003",
+    count_text: str = "8",
+    collect_x: float = 305.0,
+) -> dict:
+    spec = dr.get_action_spec(action_type)
+    state_str = spec["state_active"] if active else spec["state_inactive"]
+    if active:
+        fill = "rgb(255, 44, 85)" if action_type == "like" else "rgb(255, 184, 2)"
+    else:
+        fill = "rgb(255, 255, 255)"
+    return {
+        "viewport": {"width": 1280.0, "height": 720.0},
+        "state_candidates": [
+            {
+                "idx": 0,
+                "e2e": spec["e2e_attr"],
+                "e2e_state": state_str,
+                "text": count_text,
+                "in_feed_active": False,
+                "feed_active_vid": None,
+                "in_note_detail": False,
+                "display": "block",
+                "visibility": "visible",
+                "opacity": "1",
+                "rect": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0, "top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0},
+                "svg_rect": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0, "top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0},
+                "svg_viewbox": "0 0 24 24" if action_type == "like" else "0 0 36 36",
+                "svg_path_count": 1,
+                "svg_fills": [fill],
+                "is_lottie": False,
+            }
+        ],
+        "detail_bar": {
+            "exists": True,
+            "aweme_id_attr": aweme_id,
+            "has_share_anchor": True,
+            "share_idx": 3,
+            "items": [
+                {
+                    "idx": 0,
+                    "e2e": None,
+                    "text": count_text if action_type == "like" else "8",
+                    "display": "flex",
+                    "visibility": "visible",
+                    "opacity": "1",
+                    "rect": {"x": 155.0, "y": 637.1, "width": 51.0, "height": 46.0, "top": 637.1, "bottom": 683.1, "left": 155.0, "right": 206.0},
+                    "svg_rect": {"x": 155.0, "y": 637.1, "width": 42.0, "height": 42.0, "top": 637.1, "bottom": 679.1, "left": 155.0, "right": 197.0},
+                    "svg_viewbox": "0 0 90 94",
+                },
+                {
+                    "idx": 1,
+                    "e2e": None,
+                    "text": "5",
+                    "display": "flex",
+                    "visibility": "visible",
+                    "opacity": "1",
+                    "rect": {"x": 230.0, "y": 637.1, "width": 51.0, "height": 46.0, "top": 637.1, "bottom": 683.1, "left": 230.0, "right": 281.0},
+                    "svg_rect": {"x": 230.0, "y": 637.1, "width": 42.0, "height": 42.0, "top": 637.1, "bottom": 679.1, "left": 230.0, "right": 272.0},
+                    "svg_viewbox": "0 0 99 99",
+                },
+                {
+                    "idx": 2,
+                    "e2e": None,
+                    "text": count_text if action_type == "favorite" else "收藏",
+                    "display": "flex",
+                    "visibility": "visible",
+                    "opacity": "1",
+                    "rect": {"x": collect_x, "y": 637.1, "width": 72.0, "height": 46.0, "top": 637.1, "bottom": 683.1, "left": collect_x, "right": collect_x + 72.0},
+                    "svg_rect": {"x": collect_x, "y": 637.1, "width": 42.0, "height": 42.0, "top": 637.1, "bottom": 679.1, "left": collect_x, "right": collect_x + 42.0},
+                    "svg_viewbox": "0 0 100 100",
+                },
+                {
+                    "idx": 3,
+                    "e2e": "video-share-icon-container",
+                    "text": "分享",
+                    "display": "flex",
+                    "visibility": "visible",
+                    "opacity": "1",
+                    "rect": {"x": collect_x + 96.0, "y": 637.1, "width": 72.0, "height": 46.0, "top": 637.1, "bottom": 683.1, "left": collect_x + 96.0, "right": collect_x + 168.0},
+                    "svg_rect": {"x": collect_x + 96.0, "y": 637.1, "width": 42.0, "height": 42.0, "top": 637.1, "bottom": 679.1, "left": collect_x + 96.0, "right": collect_x + 138.0},
+                    "svg_viewbox": "0 0 99 99",
+                },
+            ],
+        },
+    }
+
+
+class TestColorAndCountParsing(unittest.TestCase):
+    def test_parse_rgb(self):
+        self.assertEqual(dr.parse_rgb("rgb(255, 44, 85)"), (255, 44, 85, 1.0))
+        self.assertEqual(dr.parse_rgb("rgba(255, 255, 255, 0.6)"), (255, 255, 255, 0.6))
+        self.assertEqual(dr.parse_rgb("rgb(255, 184, 2)"), (255, 184, 2, 1.0))
+        self.assertIsNone(dr.parse_rgb("none"))
+        self.assertIsNone(dr.parse_rgb(""))
+
+    def test_classify_svg_color_like(self):
+        self.assertEqual(dr.classify_svg_color("like", ["rgb(255, 44, 85)"]), "active")
+        self.assertEqual(dr.classify_svg_color("like", ["rgb(254, 44, 85)"]), "active")
+        self.assertEqual(dr.classify_svg_color("like", ["rgb(255, 255, 255)"]), "inactive")
+        self.assertEqual(dr.classify_svg_color("like", ["rgba(255, 255, 255, 0.9)"]), "inactive")
+        # Gold star color must NOT be classified as liked!
+        self.assertEqual(dr.classify_svg_color("like", ["rgb(255, 184, 2)"]), "unknown")
+        self.assertEqual(dr.classify_svg_color("like", ["rgb(100, 100, 100)"]), "unknown")
+        # Multi-path Lottie skips color check cleanly
+        self.assertEqual(dr.classify_svg_color("like", ["rgb(255, 255, 255)", "rgb(255, 44, 85)"], is_lottie=True), "skipped_lottie")
+
+    def test_classify_svg_color_favorite(self):
+        self.assertEqual(dr.classify_svg_color("favorite", ["rgb(255, 184, 2)"]), "active")
+        self.assertEqual(dr.classify_svg_color("favorite", ["rgb(250, 206, 21)"]), "active")
+        self.assertEqual(dr.classify_svg_color("favorite", ["rgb(255, 255, 255)"]), "inactive")
+        # Red heart color must NOT be classified as collected!
+        self.assertEqual(dr.classify_svg_color("favorite", ["rgb(255, 44, 85)"]), "unknown")
+        self.assertEqual(dr.classify_svg_color("favorite", ["rgb(0, 128, 255)"]), "unknown")
+        self.assertEqual(dr.classify_svg_color("favorite", ["rgb(0, 0, 0)"], is_lottie=True), "skipped_lottie")
+
+    def test_count_parsing_and_compare(self):
+        c0 = dr.parse_count_text("收藏", "收藏")
+        self.assertEqual((c0["value"], c0["exact"]), (0, True))
+        c1 = dr.parse_count_text("1", "收藏")
+        cmp1 = dr.compare_counts(c0, c1)
+        self.assertEqual((cmp1["delta"], cmp1["increased"]), (1, True))
+
+        c_abbr_b = dr.parse_count_text("1.1万", "赞")
+        c_abbr_a = dr.parse_count_text("1.1万", "赞")
+        self.assertTrue(c_abbr_b["abbreviated"])
+        cmp_abbr = dr.compare_counts(c_abbr_b, c_abbr_a)
+        self.assertIsNone(cmp_abbr["increased"])
+        self.assertEqual(cmp_abbr["note"], "abbreviated_count_cannot_detect_plus_1")
+
+        cmp_exact = dr.compare_counts(dr.parse_count_text("1500", "收藏"), dr.parse_count_text("1501", "收藏"))
+        self.assertEqual((cmp_exact["delta"], cmp_exact["increased"]), (1, True))
+
+
+class TestStateAnchorAndEvaluation(unittest.TestCase):
+    def test_select_state_anchor_filters_mismatched_feed_vid(self):
+        cands = [
+            {
+                "idx": 0, "e2e": "video-player-collect", "e2e_state": "video-player-is-collected",
+                "in_feed_active": True, "feed_active_vid": "9999999999999999999",
+                "rect": {"width": 36, "height": 74}, "display": "block", "visibility": "visible", "opacity": "1",
+            },
+            {
+                "idx": 1, "e2e": "video-player-collect", "e2e_state": "video-player-no-collect",
+                "in_feed_active": True, "feed_active_vid": "7000000000000000003",
+                "rect": {"width": 36, "height": 74}, "display": "block", "visibility": "visible", "opacity": "1",
+            },
+        ]
+        sel, rej, err = dr.select_state_anchor(cands, expected_aweme_id="7000000000000000003")
+        self.assertIsNone(err)
+        self.assertEqual(sel["idx"], 1)
+        self.assertEqual(len(rej), 1)
+
+    def test_select_state_anchor_rejects_contradictory_same_tier(self):
+        cands = [
+            {"idx": 0, "e2e_state": "video-player-is-collected", "in_note_detail": True, "rect": {"width": 36, "height": 74}},
+            {"idx": 1, "e2e_state": "video-player-no-collect", "in_note_detail": True, "rect": {"width": 0, "height": 0}},
+        ]
+        sel, _, err = dr.select_state_anchor(cands, expected_aweme_id="7000000000000000004")
+        self.assertIsNone(sel)
+        self.assertIn("contradictory_state_anchors", err)
+
+    def test_evaluate_like_and_favorite_states_and_conflicts(self):
+        # Clean liked video with XHR match
+        anchor_like = _video_dom_snap("like", active=True, count_text="8")["state_candidates"][0]
+        res = dr.evaluate_action_state("like", anchor_like, detail_xhr={"user_digged": 1, "digg_count": 8})
+        self.assertEqual(res["state"], "active")
+        self.assertTrue(res["reliable"])
+
+        # Clean uncollected note (no detail XHR on /note/)
+        anchor_fav = _note_dom_snap("favorite", active=False, count_text="收藏")["state_candidates"][0]
+        res2 = dr.evaluate_action_state("favorite", anchor_fav, detail_xhr=None)
+        self.assertEqual(res2["state"], "inactive")
+        self.assertTrue(res2["reliable"])
+
+        # Clean collected favorite
+        anchor_fav_on = _note_dom_snap("favorite", active=True, count_text="1")["state_candidates"][0]
+        res3 = dr.evaluate_action_state("favorite", anchor_fav_on, detail_xhr={"collect_stat": 1, "collect_count": 1})
+        self.assertEqual(res3["state"], "active")
+        self.assertTrue(res3["reliable"])
+
+        # Asymmetric wrong e2e-state string ("video-player-is-collect" instead of "video-player-is-collected") -> unclear
+        bad_attr = dict(anchor_fav_on, e2e_state="video-player-is-collect")
+        res_bad = dr.evaluate_action_state("favorite", bad_attr)
+        self.assertEqual(res_bad["state"], "unclear")
+
+        # DOM vs color conflict -> unclear
+        color_conflict = dict(anchor_fav, svg_fills=["rgb(255, 184, 2)"])
+        res_cc = dr.evaluate_action_state("favorite", color_conflict)
+        self.assertEqual(res_cc["state"], "unclear")
+        self.assertIn("dom_color_conflict", res_cc["reason"])
+
+        # DOM vs XHR conflict -> unclear
+        res_xc = dr.evaluate_action_state("favorite", anchor_fav, detail_xhr={"collect_stat": 1})
+        self.assertEqual(res_xc["state"], "unclear")
+        self.assertIn("xhr_dom_conflict", res_xc["reason"])
+
+        # Missing anchor -> unclear
+        res_missing = dr.evaluate_action_state("like", None)
+        self.assertEqual(res_missing["state"], "unclear")
+
+
+class TestClickTargetSelection(unittest.TestCase):
+    def test_note_selects_visible_e2e_button(self):
+        snap_like = _note_dom_snap("like", active=False)
+        loc_like = dr.select_click_target("like", snap_like["state_candidates"], snap_like["detail_bar"], "7000000000000000004")
+        self.assertTrue(loc_like["found"])
+        self.assertEqual(loc_like["source"], "video-player-e2e")
+        self.assertEqual(loc_like["click_point"], {"x": 866.0, "y": 330.5})
+
+        snap_fav = _note_dom_snap("favorite", active=False)
+        loc_fav = dr.select_click_target("favorite", snap_fav["state_candidates"], snap_fav["detail_bar"], "7000000000000000004")
+        self.assertTrue(loc_fav["found"])
+        self.assertEqual(loc_fav["source"], "video-player-e2e")
+        self.assertEqual(loc_fav["click_point"], {"x": 869.0, "y": 478.5})
+
+    def test_video_selects_detail_bar_dynamically(self):
+        # Small counts: collect at x=305 -> SVG center x=326.0
+        snap1 = _video_dom_snap("favorite", active=False, collect_x=305.0)
+        loc1 = dr.select_click_target("favorite", snap1["state_candidates"], snap1["detail_bar"], "7000000000000000003")
+        self.assertTrue(loc1["found"])
+        self.assertEqual(loc1["source"], "detail-video-info-share-anchor")
+        self.assertEqual(loc1["detail_item_idx"], 2)
+        self.assertTrue(loc1["viewbox_matched"])
+        self.assertEqual(loc1["click_point"], {"x": 326.0, "y": 658.1})
+
+        # Large counts (e.g. 1.1万 / 236 / 1500): collect shifts right to x=351.1 -> center x=372.1
+        snap2 = _video_dom_snap("favorite", active=False, aweme_id="7000000000000000001", count_text="1500", collect_x=351.1)
+        loc2 = dr.select_click_target("favorite", snap2["state_candidates"], snap2["detail_bar"], "7000000000000000001")
+        self.assertTrue(loc2["found"])
+        self.assertEqual(loc2["click_point"], {"x": 372.1, "y": 658.1})
+
+        # Like on video: idx=0, viewBox="0 0 90 94", center x=176.0
+        snap_like = _video_dom_snap("like", active=False)
+        loc_like = dr.select_click_target("like", snap_like["state_candidates"], snap_like["detail_bar"], "7000000000000000003")
+        self.assertTrue(loc_like["found"])
+        self.assertEqual(loc_like["detail_item_idx"], 0)
+        self.assertTrue(loc_like["viewbox_matched"])
+        self.assertEqual(loc_like["click_point"], {"x": 176.0, "y": 658.1})
+
+    def test_video_rejects_mismatched_aweme_id_and_supports_viewbox_fallback(self):
+        snap = _video_dom_snap("favorite", active=False, aweme_id="1111111111111111111")
+        loc_bad = dr.select_click_target("favorite", snap["state_candidates"], snap["detail_bar"], "7000000000000000003")
+        self.assertFalse(loc_bad["found"])
+        self.assertIn("aweme_mismatch", loc_bad["reason"])
+
+        # Share anchor missing -> falls back to unique Lottie viewBox "0 0 100 100"
+        snap_fb = _video_dom_snap("favorite", active=False)
+        snap_fb["detail_bar"]["has_share_anchor"] = False
+        snap_fb["detail_bar"]["share_idx"] = None
+        loc_fb = dr.select_click_target("favorite", snap_fb["state_candidates"], snap_fb["detail_bar"], "7000000000000000003")
+        self.assertTrue(loc_fb["found"])
+        self.assertEqual(loc_fb["source"], "detail-video-info-viewbox-fallback")
+        self.assertEqual(loc_fb["click_point"], {"x": 326.0, "y": 658.1})
+
+
+class TestSubmitPayloadAndOutcomeClassification(unittest.TestCase):
+    def test_parse_submit_payload_digg_and_collect(self):
+        # Digg: status_code=0 with is_digg=0 or 1 is valid; missing is_digg becomes -1 (matches Douyin frontend)
+        p_ok0 = dr.parse_submit_payload("like", {"status_code": 0, "is_digg": 0}, 200)
+        self.assertEqual(p_ok0["effective_status_code"], 0)
+        p_ok1 = dr.parse_submit_payload("like", {"status_code": 0, "is_digg": 1}, 200)
+        self.assertEqual(p_ok1["effective_status_code"], 0)
+        p_missing = dr.parse_submit_payload("like", {"status_code": 0}, 200)
+        self.assertEqual(p_missing["effective_status_code"], -1)
+
+        # Collect: status_code=0 without is_digg is valid; 3009008 is rate-limit; 8 is auth error
+        c_ok = dr.parse_submit_payload("favorite", {"status_code": 0, "status_msg": ""}, 200)
+        self.assertEqual(c_ok["effective_status_code"], 0)
+        c_fast = dr.parse_submit_payload("favorite", {"status_code": 3009008, "status_msg": "收藏速度太快啦"}, 200)
+        self.assertEqual(c_fast["effective_status_code"], 3009008)
+        self.assertTrue(c_fast["is_rate_limit"])
+        c_unlogin = dr.parse_submit_payload("favorite", {"status_code": 8, "status_msg": "请登录"}, 200)
+        self.assertTrue(c_unlogin["is_auth_error"])
+
+    def test_classify_react_outcome_matrix(self):
+        active_st = {"state": "active"}
+        inactive_st = {"state": "inactive"}
+        inc = {"increased": True}
+        abbr = {"increased": None}
+
+        # 1. Dual verified (XHR + DOM)
+        r1 = dr.classify_react_outcome(
+            "favorite",
+            dr.parse_submit_payload("favorite", {"status_code": 0}, 200),
+            [],
+            active_st,
+            inc,
+        )
+        self.assertTrue(r1["ok"] and r1["dual_verified"])
+        self.assertEqual((r1["ledger_status"], r1["exit_code"]), (da.STATUS_CONFIRMED, dr.EXIT_OK))
+
+        # 2. XHR rejected (3009008) overrides optimistic DOM flip -> FAILED_DEFINITE
+        r2 = dr.classify_react_outcome(
+            "favorite",
+            dr.parse_submit_payload("favorite", {"status_code": 3009008, "status_msg": "收藏速度太快啦"}, 200),
+            [],
+            active_st,
+            inc,
+        )
+        self.assertFalse(r2["ok"])
+        self.assertEqual((r2["ledger_status"], r2["exit_code"]), (da.STATUS_FAILED_DEFINITE, dr.EXIT_FAILED_DEFINITE))
+        self.assertTrue(r2.get("rate_limited"))
+
+        # 3. Auth error code 8 -> PAUSED_FOR_HUMAN + exit 3
+        r3 = dr.classify_react_outcome(
+            "favorite",
+            dr.parse_submit_payload("favorite", {"status_code": 8, "status_msg": "未登录"}, 200),
+            [],
+            inactive_st,
+            abbr,
+        )
+        self.assertTrue(r3["pause_for_human"])
+        self.assertEqual((r3["ledger_status"], r3["exit_code"]), (da.STATUS_FAILED_DEFINITE, dr.EXIT_CAPTCHA_OR_AUTH))
+
+        # 4. Digg status_code=0 missing is_digg -> FAILED_DEFINITE
+        r4 = dr.classify_react_outcome(
+            "like",
+            dr.parse_submit_payload("like", {"status_code": 0}, 200),
+            [],
+            inactive_st,
+            abbr,
+        )
+        self.assertEqual((r4["ledger_status"], r4["exit_code"]), (da.STATUS_FAILED_DEFINITE, dr.EXIT_FAILED_DEFINITE))
+
+        # 5. Network loadingFailed + optimistic DOM flip -> UNKNOWN_NEED_AUDIT (never blindly CONFIRMED)
+        r5 = dr.classify_react_outcome(
+            "favorite",
+            None,
+            [{"request_id": "r1", "error_text": "net::ERR_CONNECTION_RESET"}],
+            active_st,
+            inc,
+        )
+        self.assertEqual((r5["ledger_status"], r5["exit_code"]), (da.STATUS_UNKNOWN_NEED_AUDIT, dr.EXIT_UNKNOWN_AUDIT))
+
+        # 6. No XHR & no DOM flip -> UNKNOWN_NEED_AUDIT
+        r6 = dr.classify_react_outcome("like", None, [], inactive_st, abbr)
+        self.assertEqual((r6["ledger_status"], r6["exit_code"]), (da.STATUS_UNKNOWN_NEED_AUDIT, dr.EXIT_UNKNOWN_AUDIT))
+
+        # 7. Clean DOM flip with zero network errors when XHR missed -> CONFIRMED
+        r7 = dr.classify_react_outcome("like", None, [], active_st, inc)
+        self.assertTrue(r7["ok"])
+        self.assertEqual((r7["ledger_status"], r7["exit_code"]), (da.STATUS_CONFIRMED, dr.EXIT_OK))
+
+        # 8. HTTP 502 -> UNKNOWN_NEED_AUDIT
+        r8 = dr.classify_react_outcome("favorite", dr.parse_submit_payload("favorite", None, 502), [], active_st, inc)
+        self.assertEqual((r8["ledger_status"], r8["exit_code"]), (da.STATUS_UNKNOWN_NEED_AUDIT, dr.EXIT_UNKNOWN_AUDIT))
+
+        # 9. Post-click captcha without XHR -> exit 3 + pause_for_human
+        r9 = dr.classify_react_outcome("like", None, [], inactive_st, abbr, post_captcha=True)
+        self.assertTrue(r9["pause_for_human"])
+        self.assertEqual((r9["ledger_status"], r9["exit_code"]), (da.STATUS_FAILED_DEFINITE, dr.EXIT_CAPTCHA_OR_AUTH))
+
+
+class TestNetworkCapture(unittest.TestCase):
+    def test_captures_digg_collect_and_detail_base64(self):
+        for action_type, path, body_obj in (
+            ("like", "/aweme/v1/web/commit/item/digg/?device_platform=webapp", {"status_code": 0, "is_digg": 0}),
+            ("favorite", "/aweme/v1/web/aweme/collect/?device_platform=webapp", {"status_code": 0, "status_msg": ""}),
+        ):
+            net = dr.ReactNetworkCapture(action_type)
+            encoded_sub = base64.b64encode(json.dumps(body_obj).encode()).decode()
+            detail_obj = {
+                "status_code": 0,
+                "aweme_detail": {
+                    "aweme_id": "7000000000000000003",
+                    "user_digged": 1,
+                    "collect_stat": 0,
+                    "statistics": {"digg_count": 8, "collect_count": 0},
+                },
+            }
+            fake_cdp = mock.MagicMock()
+            fake_cdp.events = [
+                {"method": "Network.responseReceived", "params": {"requestId": "d1", "response": {"url": "https://www-hj.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=7000000000000000003", "status": 200}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "d1"}},
+                {"method": "Network.requestWillBeSent", "params": {"requestId": "s1", "request": {"method": "POST", "url": f"https://www-hj.douyin.com{path}"}}},
+                {"method": "Network.responseReceived", "params": {"requestId": "s1", "response": {"url": f"https://www-hj.douyin.com{path}", "status": 200}}},
+                {"method": "Network.loadingFinished", "params": {"requestId": "s1"}},
+            ]
+
+            def _call(method, params=None, timeout=4.0):
+                if method == "Network.getResponseBody":
+                    if params["requestId"] == "d1":
+                        return {"body": json.dumps(detail_obj), "base64Encoded": False}
+                    if params["requestId"] == "s1":
+                        return {"body": encoded_sub, "base64Encoded": True}
+                return {}
+
+            fake_cdp.call.side_effect = _call
+            net.collect(fake_cdp)
+            det = net.get_detail_for_aweme("7000000000000000003")
+            self.assertEqual(det["user_digged"], 1)
+            self.assertEqual(det["collect_stat"], 0)
+            self.assertEqual(len(net.submit_responses), 1)
+            self.assertEqual(net.submit_responses[0]["effective_status_code"], 0)
+
+
+class TestMockedRunReactEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp.name)
+        self.db_path = self.tmp_dir / "state.db"
+        self.env_file = self.tmp_dir / "send.env"
+        _init_temp_state_db(self.db_path)
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _patch_browser(
+        self,
+        action_type: str,
+        url: str,
+        aweme_id: str,
+        initial_active: bool,
+        post_click_active: bool = True,
+        submit_payload: dict | None = None,
+        initial_unclear: bool = False,
+        occlusion_ok: bool = True,
+        hit_login_modal: bool = False,
+        captcha_detected: bool = False,
+        page_type: str = "video",
+        detail_xhr: dict | None = None,
+    ):
+        state_box = {"clicked": 0, "active": initial_active, "parked": False}
+
+        class FakeCDP:
+            def __init__(self, ws_url, role="work", target_id="T_WORK", **kw):
+                self.events = []
+                self.target_id = target_id
+                self.role = role
+
+            def call(self, method, params=None, timeout=15.0):
+                return {}
+
+            def bring_to_front(self):
+                pass
+
+            def pump_events(self, duration=0.25):
+                pass
+
+            def eval_js(self, expr, **kw):
+                if "location.href" in expr:
+                    return url
+                return True
+
+            def human_click(self, x, y):
+                state_box["clicked"] += 1
+                state_box["active"] = post_click_active
+
+            def capture_jpeg(self, out_path, quality=75):
+                return {"path": str(out_path), "bytes": 1234}
+
+            def close(self):
+                pass
+
+        def _fake_read_state(cdp, net, atype, aweme_id=aweme_id, check_xhr=True):
+            active = state_box["active"]
+            count_text = ("9" if active else "8") if atype == "like" else ("1" if active else "收藏")
+            snap = (
+                _note_dom_snap(atype, active=active, count_text=count_text)
+                if page_type == "note"
+                else _video_dom_snap(atype, active=active, aweme_id=aweme_id, count_text=count_text)
+            )
+            if initial_unclear and state_box["clicked"] == 0:
+                snap["state_candidates"][0]["e2e_state"] = "unknown-state"
+            anchor, rej, err = dr.select_state_anchor(snap["state_candidates"], expected_aweme_id=aweme_id)
+            ev = dr.evaluate_action_state(atype, anchor, detail_xhr=detail_xhr if check_xhr else None, check_xhr=check_xhr, anchor_error=err)
+            ev["anchor_tier"] = anchor.get("tier_label") if anchor else None
+            ev["anchor_visible"] = bool(anchor.get("visible")) if anchor else False
+            ev["anchor_rejected"] = rej
+            return ev, snap
+
+        def _fake_locate(cdp, atype, aid, dom_snap, allow_scroll=True):
+            loc = dr.select_click_target(atype, dom_snap["state_candidates"], dom_snap["detail_bar"], expected_aweme_id=aid)
+            if loc.get("found"):
+                loc["scrolled"] = False
+                loc["rect_before"] = [155.0, 637.1, 51.0, 46.0]
+                loc["rect_after"] = [155.0, 637.1, 51.0, 46.0]
+                loc["occlusion"] = {
+                    "ok": occlusion_ok,
+                    "inside": occlusion_ok,
+                    "in_header": False,
+                    "hit_is_login_or_captcha": hit_login_modal,
+                }
+            return loc
+
+        def _fake_collect(self_net, cdp, include_unfinished_submit=False):
+            if state_box["clicked"] > 0 and submit_payload is not None and not self_net.submit_responses:
+                self_net.submit_requests.append({"request_id": "req1", "method": "POST", "url": self_net.spec["submit_path_hint"]})
+                self_net.submit_responses.append(dr.parse_submit_payload(self_net.action_type, submit_payload, 200))
+
+        def _fake_park(cdp, tid):
+            state_box["parked"] = True
+            return {"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}
+
+        stack = [
+            mock.patch.object(dc, "get_work_tab", return_value={"id": "T_WORK", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(dc, "CDPClient", FakeCDP),
+            mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": captcha_detected, "login_expired": False, "unavailable": False, "url": url, "title": "test"}),
+            mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": ["media_element_pause"], "after": {"all_media_paused": True}}),
+            mock.patch.object(dc, "detect_page_type", return_value=page_type),
+            mock.patch.object(dc, "park_work_and_refocus_chat", side_effect=_fake_park),
+            mock.patch.object(dr, "read_react_state", side_effect=_fake_read_state),
+            mock.patch.object(dr, "locate_and_prepare_button", side_effect=_fake_locate),
+            mock.patch.object(dr.ReactNetworkCapture, "collect", _fake_collect),
+            mock.patch.object(dr.time, "sleep", return_value=None),
+        ]
+        return state_box, stack
+
+    def test_static_gates_before_browser(self):
+        # 1. --send missing --task-id -> exit 2
+        res, code = dr.run_react("favorite", _make_args("favorite", target_opt="7000000000000000003", send=True), db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code, dr.EXIT_INVALID_ARG)
+        self.assertEqual(res["error"], "missing_--task-id_required_for_--send")
+
+        # 2. /chat refused -> exit 2
+        res, code = dr.run_react("like", _make_args("like", target_opt="https://www.douyin.com/chat"), db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code, dr.EXIT_INVALID_ARG)
+        self.assertEqual(res["error"], "refused_chat_url_on_work_tab")
+
+        # 3. send.env=0 blocks --send -> exit 5
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=0\n", encoding="utf-8")
+        res, code = dr.run_react("like", _make_args("like", target_opt="7000000000000000003", task_id="t1", send=True), db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code, dr.EXIT_BLOCKED_GATE)
+        self.assertEqual(res["error"], "blocked_by_send_env")
+
+        # 4. PAUSED_FOR_HUMAN blocks --send -> exit 3
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+        con = sqlite3.connect(str(self.db_path))
+        con.execute("UPDATE patrol_state SET value='PAUSED_FOR_HUMAN' WHERE key='fsm_state'")
+        con.commit()
+        con.close()
+        res, code = dr.run_react("favorite", _make_args("favorite", target_opt="7000000000000000003", task_id="t1", send=True), db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code, dr.EXIT_CAPTCHA_OR_AUTH)
+
+    def test_already_active_send_zero_clicks_and_marks_confirmed(self):
+        aweme_id = "7000000000000000003"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        sb, patches = self._patch_browser("like", url, aweme_id, initial_active=True, detail_xhr={"user_digged": 1, "digg_count": 8})
+        for p in patches:
+            p.start()
+        try:
+            args = _make_args("like", target_opt=url, task_id="t-already", send=True)
+            res, code = dr.run_react("like", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in patches:
+                p.stop()
+
+        self.assertEqual(code, dr.EXIT_OK)
+        self.assertTrue(res["ok"] and res["already"])
+        self.assertEqual(res["status"], "already")
+        self.assertFalse(res["clicked"])
+        self.assertEqual(sb["clicked"], 0)
+        self.assertTrue(sb["parked"])
+        row = da.get_action("t-already", aweme_id, "like", db_path=self.db_path)
+        self.assertEqual(row["status"], da.STATUS_CONFIRMED)
+        self.assertEqual(row["attempt_count"], 0)
+        self.assertEqual(row["detail"], "already_active_remote")
+
+        # Separate action_type ("favorite") on same (task_id, aweme_id) is independent!
+        self.assertIsNone(da.get_action("t-already", aweme_id, "favorite", db_path=self.db_path))
+
+    def test_dry_run_zero_clicks_and_zero_ledger_writes(self):
+        aweme_id = "7000000000000000004"
+        url = f"https://www.douyin.com/note/{aweme_id}"
+        sb, patches = self._patch_browser("favorite", url, aweme_id, initial_active=False, page_type="note")
+        for p in patches:
+            p.start()
+        try:
+            args = _make_args("favorite", target_opt=url, task_id="t-dry", screenshot="none")
+            res, code = dr.run_react("favorite", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in patches:
+                p.stop()
+
+        self.assertEqual(code, dr.EXIT_OK)
+        self.assertTrue(res["ok"] and res["dry_run"] and res["would_click"])
+        self.assertEqual(res["status"], "would_click")
+        self.assertFalse(res["clicked"])
+        self.assertEqual(sb["clicked"], 0)
+        self.assertTrue(sb["parked"])
+        self.assertIsNone(da.get_action("t-dry", aweme_id, "favorite", db_path=self.db_path))
+
+    def test_unclear_state_aborts_without_clicking(self):
+        aweme_id = "7000000000000000003"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        sb, patches = self._patch_browser("favorite", url, aweme_id, initial_active=False, initial_unclear=True)
+        for p in patches:
+            p.start()
+        try:
+            args = _make_args("favorite", target_opt=url, task_id="t-unclear", send=True)
+            res, code = dr.run_react("favorite", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in patches:
+                p.stop()
+
+        self.assertEqual(code, dr.EXIT_FAILED_DEFINITE)
+        self.assertEqual(res["error"], "state_unclear_refuse_click")
+        self.assertEqual(sb["clicked"], 0)
+        self.assertIsNone(da.get_action("t-unclear", aweme_id, "favorite", db_path=self.db_path))
+
+    def test_real_send_single_click_dual_verified_and_second_run_short_circuits(self):
+        aweme_id = "7000000000000000003"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        sb, patches = self._patch_browser(
+            "favorite", url, aweme_id,
+            initial_active=False,
+            post_click_active=True,
+            submit_payload={"status_code": 0, "status_msg": ""},
+            detail_xhr={"collect_stat": 0, "collect_count": 0},
+        )
+        for p in patches:
+            p.start()
+        try:
+            args = _make_args("favorite", target_opt=url, task_id="t-fav-real", send=True)
+            res, code = dr.run_react("favorite", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in patches:
+                p.stop()
+
+        self.assertEqual(code, dr.EXIT_OK)
+        self.assertTrue(res["ok"] and res["dual_verified"] and res["clicked"])
+        self.assertEqual(res["count_change"]["delta"], 1)
+        self.assertEqual(sb["clicked"], 1)
+        row = da.get_action("t-fav-real", aweme_id, "favorite", db_path=self.db_path)
+        self.assertEqual((row["status"], row["attempt_count"]), (da.STATUS_CONFIRMED, 1))
+
+        # Second run with same task_id short-circuits BEFORE opening browser!
+        with mock.patch.object(dc, "get_work_tab", side_effect=AssertionError("Should not open browser")):
+            res2, code2 = dr.run_react("favorite", args, db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code2, dr.EXIT_OK)
+        self.assertTrue(res2["already_confirmed"])
+        self.assertFalse(res2["clicked"])
+
+    def test_unknown_need_audit_blocks_retry_until_audit_retry(self):
+        aweme_id = "7000000000000000004"
+        url = f"https://www.douyin.com/note/{aweme_id}"
+        # Attempt 1: click happens, no XHR and DOM stays inactive -> UNKNOWN_NEED_AUDIT (exit 6)
+        sb1, p1 = self._patch_browser("like", url, aweme_id, initial_active=False, post_click_active=False, submit_payload=None, page_type="note")
+        for p in p1:
+            p.start()
+        try:
+            args = _make_args("like", target_opt=url, task_id="t-unk", send=True)
+            res1, code1 = dr.run_react("like", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in p1:
+                p.stop()
+        self.assertEqual(code1, dr.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(sb1["clicked"], 1)
+        self.assertEqual(da.get_action("t-unk", aweme_id, "like", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+
+        # Retry without --audit-retry -> blocked before browser (exit 5)
+        with mock.patch.object(dc, "get_work_tab", side_effect=AssertionError("Must not open browser")):
+            res_blk, code_blk = dr.run_react("like", args, db_path=self.db_path, send_env_file=self.env_file)
+        self.assertEqual(code_blk, dr.EXIT_BLOCKED_GATE)
+        self.assertEqual(res_blk["error"], "blocked_by_ledger_state")
+
+        # Audit retry when remote is confirmed STILL inactive -> releases & clicks once & succeeds!
+        sb2, p2 = self._patch_browser(
+            "like", url, aweme_id,
+            initial_active=False, post_click_active=True,
+            submit_payload={"status_code": 0, "is_digg": 0}, page_type="note",
+        )
+        for p in p2:
+            p.start()
+        try:
+            args_retry = _make_args("like", target_opt=url, task_id="t-unk", send=True, audit_retry=True)
+            res2, code2 = dr.run_react("like", args_retry, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in p2:
+                p.stop()
+        self.assertEqual(code2, dr.EXIT_OK)
+        self.assertTrue(res2["dual_verified"])
+        self.assertEqual(sb2["clicked"], 1)
+        row = da.get_action("t-unk", aweme_id, "like", db_path=self.db_path)
+        self.assertEqual((row["status"], row["attempt_count"]), (da.STATUS_CONFIRMED, 2))
+
+    def test_login_modal_occlusion_refuses_click_and_pauses_fsm(self):
+        aweme_id = "7000000000000000003"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        sb, patches = self._patch_browser("like", url, aweme_id, initial_active=False, occlusion_ok=False, hit_login_modal=True)
+        for p in patches:
+            p.start()
+        try:
+            args = _make_args("like", target_opt=url, task_id="t-modal", send=True)
+            res, code = dr.run_react("like", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(code, dr.EXIT_CAPTCHA_OR_AUTH)
+        self.assertEqual(res["error"], "occluded_by_login_or_captcha_refused")
+        self.assertEqual(sb["clicked"], 0)
+        self.assertTrue(sb["parked"])
+        self.assertEqual(dc.db_get_state("fsm_state", db_path=self.db_path), "PAUSED_FOR_HUMAN")
+
+    def test_audit_retry_confirms_already_active_zero_clicks_and_blocks_unclear(self):
+        aweme_id = "7000000000000000003"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        da.claim("t-aud", aweme_id, "favorite", db_path=self.db_path)
+        da.mark("t-aud", aweme_id, "favorite", da.STATUS_UNKNOWN_NEED_AUDIT, detail="prev_timeout", db_path=self.db_path)
+
+        # Case A: remote audit is unclear -> refuse retry (exit 5), zero clicks, ledger stays UNKNOWN_NEED_AUDIT
+        sb_u, pu = self._patch_browser("favorite", url, aweme_id, initial_active=False, initial_unclear=True)
+        for p in pu:
+            p.start()
+        try:
+            args = _make_args("favorite", target_opt=url, task_id="t-aud", send=True, audit_retry=True)
+            res_u, code_u = dr.run_react("favorite", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in pu:
+                p.stop()
+        self.assertEqual(code_u, dr.EXIT_BLOCKED_GATE)
+        self.assertEqual(res_u["error"], "audit_not_reliable_refuse_retry")
+        self.assertEqual(sb_u["clicked"], 0)
+        self.assertEqual(da.get_action("t-aud", aweme_id, "favorite", db_path=self.db_path)["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+
+        # Case B: remote audit sees already collected -> marks CONFIRMED with ZERO clicks (exit 0)!
+        sb_a, pa = self._patch_browser("favorite", url, aweme_id, initial_active=True, detail_xhr={"collect_stat": 1, "collect_count": 1})
+        for p in pa:
+            p.start()
+        try:
+            res_a, code_a = dr.run_react("favorite", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in pa:
+                p.stop()
+        self.assertEqual(code_a, dr.EXIT_OK)
+        self.assertTrue(res_a["already"] and not res_a["clicked"])
+        self.assertEqual(sb_a["clicked"], 0)
+        row = da.get_action("t-aud", aweme_id, "favorite", db_path=self.db_path)
+        self.assertEqual((row["status"], row["detail"]), (da.STATUS_CONFIRMED, "audit_confirmed_active_remote"))
+
+    def test_captcha_page_aborts_exit_3_and_sets_paused_for_human(self):
+        aweme_id = "7000000000000000003"
+        url = f"https://www.douyin.com/video/{aweme_id}"
+        sb, patches = self._patch_browser("like", url, aweme_id, initial_active=False, captcha_detected=True)
+        for p in patches:
+            p.start()
+        try:
+            args = _make_args("like", target_opt=url, task_id="t-cap", send=True)
+            res, code = dr.run_react("like", args, db_path=self.db_path, send_env_file=self.env_file)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(code, dr.EXIT_CAPTCHA_OR_AUTH)
+        self.assertEqual(res["error"], "captcha_detected")
+        self.assertEqual(sb["clicked"], 0)
+        self.assertTrue(sb["parked"])
+        self.assertEqual(dc.db_get_state("fsm_state", db_path=self.db_path), "PAUSED_FOR_HUMAN")
+
+
+class TestCLIAndLockCompat(unittest.TestCase):
+    def test_cli_flag_mutual_exclusion_and_lock_reentrancy(self):
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="cmd", required=True)
+        dr.register_react_subparsers(sub)
+
+        a1 = parser.parse_args(["like", "7000000000000000003"])
+        self.assertFalse(a1.send)
+        self.assertEqual(dr._resolve_target_arg(a1), "7000000000000000003")
+
+        a2 = parser.parse_args(["favorite", "--target", "https://www.douyin.com/note/7000000000000000004", "--task-id", "t1", "--send"])
+        self.assertTrue(a2.send)
+        self.assertEqual(a2.task_id, "t1")
+
+        # --send and --dry-run mutually exclusive
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["like", "7000000000000000003", "--send", "--dry-run"])
+
+        # Duplicate positional + --target rejected
+        a_dup = parser.parse_args(["like", "7000000000000000003", "--target", "7000000000000000003"])
+        with self.assertRaises(ValueError):
+            dr._resolve_target_arg(a_dup)
+
+        # Lock env re-entrancy
+        with mock.patch.dict(os.environ, {"DOUYIN_REACT_LOCKED": "1"}):
+            self.assertTrue(dr._already_under_lock())
+
+
+if __name__ == "__main__":
+    unittest.main()

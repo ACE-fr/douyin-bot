@@ -1,0 +1,64 @@
+# Python / virtualenvs
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets, credentials, cookies, browser profiles (NEVER commit!)
+.env
+.env.*
+*.env
+!*.env.example
+send.env
+cookies*
+*cookie*
+profile/
+browser-profile/
+user-data-dir/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*secret*
+*token*
+!tests/*
+
+# Runtime state, databases, locks, refs, backups
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+state/
+backups/
+*.lock
+*.lock.meta
+last_refs*.json
+
+# Logs, screenshots, temporary captures, backups
+*.log
+*.bak
+*.bak.*
+*.tmp
+*.swp
+*.swo
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.tar.gz
+*.zip
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

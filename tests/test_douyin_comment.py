@@ -1,0 +1,748 @@
+#!/opt/seestars/venv/bin/python
+"""
+Offline unit tests for douyin_comment.py (zero network, zero real browser writes).
+
+Covers:
+  - Target URL / aweme_id parsing & /chat / non-Douyin / sensitive text guards
+  - Semantic-priority + geometry filtering (0x0 hidden copy, 10x258 collapsed strip, vid mismatch)
+  - Left-zone safe click coordinate calculation avoiding .commentInput-right-ct
+  - Draft.js 3-signal readiness & Draft.js text verification
+  - Comment dedupe strategies (any / same-text / off)
+  - Ledger state machine (douyin_actions.py) & publish dual-verify outcome classification
+  - End-to-end mocked run_comment() flows against a real temporary SQLite DB
+  - Lock re-entrancy detection (run-with-lock.sh compatible)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import douyin_actions as da  # noqa: E402
+import douyin_comment as dc  # noqa: E402
+
+
+def _make_args(**overrides) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    dc.add_comment_arguments(parser)
+    args = parser.parse_args([])
+    for k, v in overrides.items():
+        setattr(args, k, v)
+    return args
+
+
+def _init_temp_state_db(db_path: Path) -> None:
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS patrol_state (
+              key TEXT PRIMARY KEY,
+              value TEXT,
+              updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              level TEXT,
+              action TEXT,
+              detail TEXT,
+              created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        con.execute("INSERT OR REPLACE INTO patrol_state(key, value) VALUES('fsm_state', 'IDLE')")
+        con.commit()
+    finally:
+        con.close()
+    da.init_schema(db_path)
+
+
+class TestTargetAndValidation(unittest.TestCase):
+    def test_parse_bare_aweme_id(self):
+        url, aid, hint = dc.parse_target("7000000000000000004", "note")
+        self.assertEqual(url, "https://www.douyin.com/note/7000000000000000004")
+        self.assertEqual(aid, "7000000000000000004")
+        self.assertEqual(hint, "note")
+
+        url2, aid2, hint2 = dc.parse_target("7000000000000000003", "auto")
+        self.assertEqual(url2, "https://www.douyin.com/video/7000000000000000003")
+        self.assertEqual(aid2, "7000000000000000003")
+        self.assertEqual(hint2, "auto")
+
+    def test_parse_urls_and_modal(self):
+        self.assertEqual(
+            dc.parse_target("https://www.douyin.com/note/7000000000000000004?foo=1", "auto"),
+            ("https://www.douyin.com/note/7000000000000000004", "7000000000000000004", "note"),
+        )
+        self.assertEqual(
+            dc.parse_target("https://www.douyin.com/video/7000000000000000003", "auto"),
+            ("https://www.douyin.com/video/7000000000000000003", "7000000000000000003", "video"),
+        )
+        self.assertEqual(
+            dc.parse_target("https://www.douyin.com/jingxuan?modal_id=7000000000000000003", "auto"),
+            ("https://www.douyin.com/video/7000000000000000003", "7000000000000000003", "auto"),
+        )
+        short_url, short_id, _ = dc.parse_target("https://v.douyin.com/iAbCdEf/", "auto")
+        self.assertEqual(short_url, "https://v.douyin.com/iAbCdEf/")
+        self.assertIsNone(short_id)
+
+    def test_reject_chat_and_non_douyin(self):
+        for bad in (
+            "https://www.douyin.com/chat",
+            "https://www.douyin.com/chat/12345",
+            "https://evil-douyin.com/video/7000000000000000003",
+            "https://example.com/video/7000000000000000003",
+            "not-an-id",
+            "",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                dc.parse_target(bad, "auto")
+
+    def test_validate_comment_text_sensitive_and_empty(self):
+        self.assertEqual(dc.validate_comment_text("这条示例评论写得真不错✨"), (True, None))
+        self.assertEqual(dc.validate_comment_text("   \n\t "), (False, "empty_comment_text"))
+        self.assertEqual(dc.validate_comment_text("a" * 501)[0], False)
+        for bad_text in (
+            "私网 IP 是 100.64.0.1",
+            "内网 172.16.0.10",
+            "路径 /var/lib/seestars/state.db",
+            "密钥 tskey-abc12345",
+            "密码: secret123",
+        ):
+            ok, err = dc.validate_comment_text(bad_text)
+            self.assertFalse(ok, msg=f"Should block sensitive text: {bad_text}")
+            self.assertEqual(err, "sensitive_content_matched")
+
+    def test_cdp_tab_navigation_guards(self):
+        c_work = dc.CDPClient.__new__(dc.CDPClient)
+        c_work.role = "work"
+        with self.assertRaises(RuntimeError):
+            c_work.call("Page.navigate", {"url": "https://www.douyin.com/chat"})
+
+        c_chat = dc.CDPClient.__new__(dc.CDPClient)
+        c_chat.role = "chat"
+        with self.assertRaises(RuntimeError):
+            c_chat.call("Page.navigate", {"url": "https://www.douyin.com/video/7000000000000000003"})
+
+
+class TestInputLocationAndGeometry(unittest.TestCase):
+    def test_note_page_filters_hidden_0x0_and_picks_visible_sidebar(self):
+        candidates = [
+            {
+                "idx": 0,
+                "in_feed_active_merge": False,
+                "feed_active_vid": None,
+                "in_merge_all": False,
+                "in_comment_input_id": True,
+                "in_comment_input_cls": True,
+                "display": "none",
+                "visibility": "visible",
+                "opacity": "1",
+                "pointer_events": "auto",
+                "rect": {"x": 0, "y": 0, "width": 0, "height": 0, "top": 0, "bottom": 0, "left": 0, "right": 0},
+            },
+            {
+                "idx": 1,
+                "in_feed_active_merge": True,
+                "feed_active_vid": "7000000000000000004",
+                "in_merge_all": True,
+                "in_comment_input_id": False,
+                "in_comment_input_cls": True,
+                "display": "flex",
+                "visibility": "visible",
+                "opacity": "1",
+                "pointer_events": "auto",
+                "rect": {"x": 926, "y": 637, "width": 298, "height": 44, "top": 637, "bottom": 681, "left": 926, "right": 1224},
+            },
+        ]
+        sel, rej = dc.select_comment_input_candidate(candidates, expected_aweme_id="7000000000000000004")
+        self.assertIsNotNone(sel)
+        self.assertEqual(sel["idx"], 1)
+        self.assertEqual(sel["tier"], 1)
+        self.assertEqual(len(rej), 1)
+        self.assertEqual(rej[0]["idx"], 0)
+        self.assertIn("display_none", rej[0]["reasons"])
+
+    def test_rejects_collapsed_drawer_10x258_vertical_strip(self):
+        collapsed = [
+            {
+                "idx": 0,
+                "in_feed_active_merge": True,
+                "feed_active_vid": "7000000000000000003",
+                "in_merge_all": True,
+                "in_comment_input_id": False,
+                "in_comment_input_cls": True,
+                "display": "flex",
+                "visibility": "visible",
+                "opacity": "1",
+                "pointer_events": "auto",
+                "rect": {"x": 1228, "y": 200, "width": 10, "height": 258, "top": 200, "bottom": 458, "left": 1228, "right": 1238},
+            }
+        ]
+        sel, rej = dc.select_comment_input_candidate(collapsed, expected_aweme_id="7000000000000000003")
+        self.assertIsNone(sel)
+        self.assertEqual(len(rej), 1)
+        self.assertTrue(any(r.startswith("width_lt_120") for r in rej[0]["reasons"]))
+        self.assertTrue(any(r.startswith("height_out_of_range_24_200") for r in rej[0]["reasons"]))
+
+    def test_rejects_swiper_vid_mismatch_and_picks_matching_tier(self):
+        candidates = [
+            {
+                "idx": 0,
+                "in_feed_active_merge": True,
+                "feed_active_vid": "9999999999999999999",
+                "in_merge_all": True,
+                "in_comment_input_id": False,
+                "in_comment_input_cls": True,
+                "display": "flex",
+                "visibility": "visible",
+                "opacity": "1",
+                "pointer_events": "auto",
+                "rect": {"x": 920, "y": 640, "width": 300, "height": 44, "top": 640, "bottom": 684, "left": 920, "right": 1220},
+            },
+            {
+                "idx": 1,
+                "in_feed_active_merge": False,
+                "feed_active_vid": None,
+                "in_merge_all": False,
+                "in_comment_input_id": True,
+                "in_comment_input_cls": True,
+                "display": "flex",
+                "visibility": "visible",
+                "opacity": "1",
+                "pointer_events": "auto",
+                "rect": {"x": 160, "y": 745, "width": 802, "height": 44, "top": 745, "bottom": 789, "left": 160, "right": 962},
+            },
+        ]
+        sel, rej = dc.select_comment_input_candidate(candidates, expected_aweme_id="7000000000000000003")
+        self.assertIsNotNone(sel)
+        self.assertEqual(sel["idx"], 1)
+        self.assertEqual(sel["tier"], 3)
+        self.assertFalse(sel["in_viewport"])
+        self.assertTrue(dc.needs_scroll_into_view(sel["rect"], {"width": 1280, "height": 720}))
+        self.assertEqual(len(rej), 1)
+        self.assertTrue(any(r.startswith("vid_mismatch") for r in rej[0]["reasons"]))
+
+        # After scrollIntoView center to y=365 -> no longer needs scroll
+        post_rect = {"x": 160, "y": 365, "width": 802, "height": 44, "top": 365, "bottom": 409, "left": 160, "right": 962}
+        self.assertFalse(dc.needs_scroll_into_view(post_rect, {"width": 1280, "height": 720}))
+
+        # Under fixed 56px header (top=40 < 72) -> needs scroll
+        under_header = {"x": 160, "y": 40, "width": 802, "height": 44, "top": 40, "bottom": 84, "left": 160, "right": 962}
+        self.assertTrue(dc.needs_scroll_into_view(under_header, {"width": 1280, "height": 720}))
+
+    def test_safe_click_point_avoids_right_ct_icons(self):
+        # Narrow /note/ input (298x44) with right icon bar starting at x+190
+        rect = {"x": 926, "y": 637, "width": 298, "height": 44}
+        right_ct = {"x": 1116, "y": 637, "width": 108, "height": 44, "left": 1116, "right": 1224}
+        pt = dc.compute_safe_click_point(rect, right_ct)
+        self.assertEqual(pt["x"], 1006.0)  # 926 + min(80, 298*0.3=89.4) = 1006 < 1116-16
+        self.assertEqual(pt["y"], 659.0)
+        self.assertLess(pt["x"], right_ct["left"] - 15)
+
+        # Very narrow box where right_ct starts closer to left edge
+        narrow = {"x": 900, "y": 600, "width": 140, "height": 40}
+        tight_right = {"x": 945, "y": 600, "width": 95, "height": 40, "left": 945, "right": 1040}
+        pt2 = dc.compute_safe_click_point(narrow, tight_right)
+        self.assertLessEqual(pt2["x"], 929.0)  # <= 945 - 16
+        self.assertGreaterEqual(pt2["x"], 916.0)  # >= 900 + 16
+
+
+class TestSignalsDraftAndDedupe(unittest.TestCase):
+    def test_three_signals_all_required(self):
+        for fc in (False, True):
+            for dm in (False, True):
+                for af in (False, True):
+                    res = dc.check_three_signals({"focus_class": fc, "draft_mounted": dm, "active_focused": af})
+                    self.assertEqual(res, fc and dm and af)
+
+    def test_verify_draft_text(self):
+        self.assertTrue(dc.verify_draft_text("这条示例评论写得真不错✨\n", "这条示例评论写得真不错✨")["matched"])
+        self.assertTrue(dc.verify_draft_text("\u200b你好  世界", "你好 世界")["matched"])
+        self.assertFalse(dc.verify_draft_text("留下你的精彩评论吧", "这条示例评论写得真不错✨")["matched"])
+        self.assertFalse(dc.verify_draft_text("", "这条示例评论写得真不错✨")["matched"])
+
+    def test_dedupe_modes(self):
+        comments = [
+            {"cid": "7000000000000000201", "author": "示例账号🐙", "text": "这条示例评论写得真不错✨", "source": "xhr"},
+            {"cid": "7000000000000000202", "author": "路人甲", "text": "这是一条全新测试文案哦🐙", "source": "xhr"},
+        ]
+        # Different text by 示例账号:
+        d_any = dc.check_duplicate_comments(comments, "示例账号", "这是一条全新测试文案哦🐙", mode="any")
+        self.assertTrue(d_any["duplicate"])
+        self.assertEqual(d_any["matched_comment"]["cid"], "7000000000000000201")
+
+        d_same = dc.check_duplicate_comments(comments, "示例账号", "这是一条全新测试文案哦🐙", mode="same-text")
+        self.assertFalse(d_same["duplicate"])  # 路人甲 has same text, not 示例账号!
+        self.assertEqual(d_same["author_matches_count"], 1)
+        self.assertEqual(d_same["same_text_matches_count"], 0)
+
+        d_same_hit = dc.check_duplicate_comments(comments, "示例账号", "这条示例评论写得真不错✨", mode="same-text")
+        self.assertTrue(d_same_hit["duplicate"])
+
+        d_off = dc.check_duplicate_comments(comments, "示例账号", "这条示例评论写得真不错✨", mode="off")
+        self.assertFalse(d_off["duplicate"])
+        self.assertEqual(d_off["author_matches_count"], 1)
+
+    def test_merge_xhr_and_dom_comments_handles_emoji_stripped_dom(self):
+        xhr = [
+            {"cid": "111", "author": "示例账号🐙", "text": "这条示例评论内容写得非常棒值得点赞✨", "source": "xhr"},
+            {"cid": "222", "author": "ExampleUserB", "text": "？", "source": "xhr"},
+        ]
+        dom = [
+            {"cid": "", "author": "示例账号", "text": "这条示例评论内容写得非常棒值得点赞 5小时前·某地 0", "source": "dom"},
+            {"cid": "", "author": "ExampleUserB", "text": "？ 11小时前·某地 0", "source": "dom"},
+            {"cid": "", "author": "新评论作者", "text": "刚刚发出的一条新评论测试", "source": "dom"},
+        ]
+        merged = dc._merge_xhr_and_dom_comments(xhr, dom)
+        self.assertEqual(len(merged), 3)
+        self.assertEqual([m["author"] for m in merged], ["示例账号🐙", "ExampleUserB", "新评论作者"])
+
+    def test_transient_nav_error_helper(self):
+        self.assertTrue(dc._is_transient_nav_error(RuntimeError("CDP error Runtime.evaluate: {'code': -32000, 'message': 'Inspected target navigated or closed'}")))
+        self.assertTrue(dc._is_transient_nav_error(RuntimeError("Execution context was destroyed")))
+        self.assertFalse(dc._is_transient_nav_error(RuntimeError("CDP timeout on Runtime.evaluate")))
+
+
+class TestLedgerAndPublishClassification(unittest.TestCase):
+    def test_evaluate_ledger_precheck_transitions(self):
+        self.assertEqual(dc.evaluate_ledger_precheck(None)["action"], "proceed")
+        self.assertEqual(dc.evaluate_ledger_precheck({"status": "PENDING", "attempt_count": 0})["action"], "proceed")
+        self.assertEqual(dc.evaluate_ledger_precheck({"status": "CONFIRMED", "attempt_count": 1, "cid": "123"})["action"], "skip_confirmed")
+
+        # UNKNOWN_NEED_AUDIT & SENDING MUST block without --audit-retry
+        b1 = dc.evaluate_ledger_precheck({"status": "UNKNOWN_NEED_AUDIT", "attempt_count": 1}, audit_retry=False)
+        self.assertEqual(b1["action"], "block")
+        self.assertEqual(b1["reason"], "blocked_by_UNKNOWN_NEED_AUDIT")
+
+        b2 = dc.evaluate_ledger_precheck({"status": "SENDING", "attempt_count": 1}, audit_retry=False)
+        self.assertEqual(b2["action"], "block")
+        self.assertEqual(b2["reason"], "blocked_by_SENDING")
+
+        # With --audit-retry and attempts < max_attempts -> audit_then_release
+        r1 = dc.evaluate_ledger_precheck({"status": "UNKNOWN_NEED_AUDIT", "attempt_count": 1}, max_attempts=2, audit_retry=True)
+        self.assertEqual(r1["action"], "audit_then_release")
+
+        # With --audit-retry but max_attempts already reached -> still block!
+        r2 = dc.evaluate_ledger_precheck({"status": "UNKNOWN_NEED_AUDIT", "attempt_count": 2}, max_attempts=2, audit_retry=True)
+        self.assertEqual(r2["action"], "block")
+        self.assertIn("max_attempts_reached", r2["reason"])
+
+        # FAILED_DEFINITE within max_attempts -> proceed; at max -> block
+        self.assertEqual(dc.evaluate_ledger_precheck({"status": "FAILED_DEFINITE", "attempt_count": 1}, max_attempts=2)["action"], "proceed")
+        self.assertEqual(dc.evaluate_ledger_precheck({"status": "FAILED_DEFINITE", "attempt_count": 2}, max_attempts=2)["action"], "block")
+
+    def test_classify_publish_outcome_matrix(self):
+        # 1. Dual verified XHR + DOM
+        p_ok = dc.parse_publish_payload({"status_code": 0, "comment": {"cid": "772999", "aweme_id": "7668"}}, 200)
+        o1 = dc.classify_publish_outcome(p_ok, dom_matched=True)
+        self.assertTrue(o1["ok"])
+        self.assertEqual(o1["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o1["exit_code"], dc.EXIT_OK)
+        self.assertEqual(o1["cid"], "772999")
+        self.assertTrue(o1["dual_verified"])
+
+        # 2. XHR status_code=0 with cid, DOM missed (e.g. hot-sort) -> still CONFIRMED so never duplicates
+        o2 = dc.classify_publish_outcome(p_ok, dom_matched=False)
+        self.assertEqual(o2["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o2["cid"], "772999")
+        self.assertFalse(o2["dual_verified"])
+
+        # 3. DOM confirmed without XHR (no drift) -> CONFIRMED
+        o3 = dc.classify_publish_outcome(None, dom_matched=True, post_drifted=False)
+        self.assertEqual(o3["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o3["exit_code"], dc.EXIT_OK)
+
+        # 4. Definite API rejection (code 19 / 3002575) -> FAILED_DEFINITE, exit 4
+        p_rej = dc.parse_publish_payload({"status_code": 19, "status_msg": "该作品评论受限"}, 200)
+        o4 = dc.classify_publish_outcome(p_rej, dom_matched=False)
+        self.assertEqual(o4["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(o4["exit_code"], dc.EXIT_FAILED_DEFINITE)
+        self.assertFalse(o4["pause_for_human"])
+
+        # 5. API rejection mentioning verification -> FAILED_DEFINITE, exit 3, pause_for_human
+        p_cap = dc.parse_publish_payload({"status_code": 2154, "status_msg": "触发安全验证请完成滑块"}, 200)
+        o5 = dc.classify_publish_outcome(p_cap, dom_matched=False)
+        self.assertEqual(o5["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(o5["exit_code"], dc.EXIT_CAPTCHA_OR_AUTH)
+        self.assertTrue(o5["pause_for_human"])
+
+        # 6. Post-submit visible captcha popup -> FAILED_DEFINITE, exit 3, pause_for_human
+        o6 = dc.classify_publish_outcome(None, dom_matched=False, post_captcha=True)
+        self.assertEqual(o6["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(o6["exit_code"], dc.EXIT_CAPTCHA_OR_AUTH)
+        self.assertTrue(o6["pause_for_human"])
+
+        # 7. Missing XHR & no DOM -> UNKNOWN_NEED_AUDIT, exit 6
+        o7 = dc.classify_publish_outcome(None, dom_matched=False)
+        self.assertEqual(o7["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(o7["exit_code"], dc.EXIT_UNKNOWN_AUDIT)
+
+        # 8. status_code=0 but missing cid AND DOM not matched -> UNKNOWN_NEED_AUDIT
+        p_nocid = dc.parse_publish_payload({"status_code": 0}, 200)
+        o8 = dc.classify_publish_outcome(p_nocid, dom_matched=False)
+        self.assertEqual(o8["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(o8["exit_code"], dc.EXIT_UNKNOWN_AUDIT)
+
+        # 9. HTTP 502 + no DOM -> UNKNOWN_NEED_AUDIT
+        p_502 = dc.parse_publish_payload(None, 502)
+        o9 = dc.classify_publish_outcome(p_502, dom_matched=False)
+        self.assertEqual(o9["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(o9["exit_code"], dc.EXIT_UNKNOWN_AUDIT)
+
+        # 10. Optimistic DOM matched + explicit backend rejection (e.g. code 2154 rate limit) MUST override DOM -> FAILED_DEFINITE
+        p_opt_rej = dc.parse_publish_payload({"status_code": 2154, "status_msg": "操作频繁请稍后再试"}, 200)
+        o10 = dc.classify_publish_outcome(p_opt_rej, dom_matched=True)
+        self.assertFalse(o10["ok"])
+        self.assertEqual(o10["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertEqual(o10["exit_code"], dc.EXIT_FAILED_DEFINITE)
+        self.assertTrue(o10["rate_limited"])
+
+        # 11. Optimistic DOM matched + captcha API rejection -> PAUSED_FOR_HUMAN, exit 3
+        p_opt_cap = dc.parse_publish_payload({"status_code": 2154, "status_msg": "请完成安全验证"}, 200)
+        o11 = dc.classify_publish_outcome(p_opt_cap, dom_matched=True)
+        self.assertFalse(o11["ok"])
+        self.assertEqual(o11["exit_code"], dc.EXIT_CAPTCHA_OR_AUTH)
+        self.assertTrue(o11["pause_for_human"])
+
+
+class TestMockedRunCommentEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.db_path = self.tmp / "state.db"
+        _init_temp_state_db(self.db_path)
+        self.env_file = self.tmp / "send.env"
+        self.env_file.write_text("SEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_fake_cdp(self, url: str = "https://www.douyin.com/video/7000000000000000003"):
+        fake = mock.MagicMock()
+        fake.target_id = "WORK_TID_1"
+        fake.events = []
+        fake.eval_js.side_effect = lambda expr, **kw: url if "location.href" in expr else True
+        fake.capture_jpeg.return_value = {"path": str(self.tmp / "dry.jpg"), "bytes": 12345}
+        return fake
+
+    def test_gate_blocks_without_task_id_or_send_env_or_paused(self):
+        # Missing task_id with --send -> exit 2
+        res, code = dc.run_comment(
+            _make_args(target_opt="7000000000000000003", text_opt="测试评论", send=True, task_id=""),
+            db_path=self.db_path,
+            send_env_file=self.env_file,
+        )
+        self.assertEqual(code, dc.EXIT_INVALID_ARG)
+        self.assertEqual(res["error"], "missing_--task-id_required_for_--send")
+
+        # send.env disabled -> exit 5
+        env_off = self.tmp / "send_off.env"
+        env_off.write_text("SEESTARS_ALLOW_SEND=0\n", encoding="utf-8")
+        res2, code2 = dc.run_comment(
+            _make_args(target_opt="7000000000000000003", text_opt="测试评论", send=True, task_id="t1"),
+            db_path=self.db_path,
+            send_env_file=env_off,
+        )
+        self.assertEqual(code2, dc.EXIT_BLOCKED_GATE)
+        self.assertEqual(res2["error"], "blocked_by_send_env")
+
+        # FSM PAUSED_FOR_HUMAN -> exit 3
+        dc.log_safety_pause("prev_captcha", "test", db_path=self.db_path)
+        res3, code3 = dc.run_comment(
+            _make_args(target_opt="7000000000000000003", text_opt="测试评论", send=True, task_id="t1"),
+            db_path=self.db_path,
+            send_env_file=self.env_file,
+        )
+        self.assertEqual(code3, dc.EXIT_CAPTCHA_OR_AUTH)
+        self.assertEqual(res3["error"], "fsm_paused_for_human")
+
+    def test_ledger_confirmed_and_unknown_short_circuit_before_browser(self):
+        da.mark("t_done", "7000000000000000003", "comment", da.STATUS_CONFIRMED, cid="88888", db_path=self.db_path)
+        with mock.patch.object(dc, "get_work_tab", side_effect=AssertionError("Should not open browser")):
+            res, code = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="测试", send=True, task_id="t_done"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code, dc.EXIT_OK)
+        self.assertTrue(res["already_confirmed"])
+        self.assertEqual(res["cid"], "88888")
+
+        da.claim("t_unk", "7000000000000000003", "comment", db_path=self.db_path)
+        da.mark("t_unk", "7000000000000000003", "comment", da.STATUS_UNKNOWN_NEED_AUDIT, db_path=self.db_path)
+        with mock.patch.object(dc, "get_work_tab", side_effect=AssertionError("Should not open browser")):
+            res2, code2 = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="测试", send=True, task_id="t_unk"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code2, dc.EXIT_BLOCKED_GATE)
+        self.assertEqual(res2["error"], "blocked_by_ledger_state")
+
+    def test_dry_run_never_presses_enter_and_never_writes_ledger(self):
+        fake_cdp = self._make_fake_cdp()
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+            "scrolled": True, "rect_before": [160, 745, 802, 44], "rect_after": [160, 365, 802, 44],
+        }
+        snap = {"xhr_total": 3, "dom_item_count": 3, "header_count": 3, "audit_reliable": True, "comments": [], "dom_items": []}
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000003"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": ["media_element_pause"], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 210.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "演练评论内容🐙\n"},
+             ]), \
+             mock.patch.object(dc, "clear_draft_editor", return_value=True) as m_clear, \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="演练评论内容🐙", task_id="dry_task", screenshot=str(self.tmp / "dry.jpg")),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code, dc.EXIT_OK)
+        self.assertTrue(res["dry_run"])
+        self.assertFalse(res["sent"])
+        self.assertTrue(res["draft_verify"]["matched"])
+        self.assertTrue(res["draft_verify"]["cleared"])
+        self.assertTrue(res["comments_after"]["unchanged"])
+        self.assertTrue(res["park"]["parked"])
+        m_clear.assert_called_once()
+        # Enter was NEVER dispatched
+        fake_cdp.dispatch_key.assert_not_called()
+        # Zero rows written into douyin_actions
+        self.assertIsNone(da.get_action("dry_task", "7000000000000000003", "comment", db_path=self.db_path))
+
+    def test_send_dual_verified_and_unknown_then_audit_retry(self):
+        fake_cdp = self._make_fake_cdp()
+        loc = {
+            "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        snap_empty = {"xhr_total": 3, "dom_item_count": 3, "header_count": 3, "audit_reliable": True, "comments": [], "dom_items": []}
+        snap_after_ok = {
+            "xhr_total": 4, "dom_item_count": 4, "header_count": 4, "audit_reliable": True,
+            "comments": [{"cid": "772999111", "author": "示例账号🐙", "text": "真发测试通过🐙", "source": "dom"}],
+            "dom_items": [{"cid": "", "author": "示例账号🐙", "text": "真发测试通过🐙", "source": "dom"}],
+        }
+
+        # Case A: Unknown outcome (no publish XHR, no DOM appearance) -> marks UNKNOWN_NEED_AUDIT (exit 6)
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000003"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_empty), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 180.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "真发测试通过🐙"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "真发测试通过🐙"},
+             ]), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc.time, "time", side_effect=[100.0 + i * 0.6 for i in range(40)]), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_unk, code_unk = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", send=True, task_id="t_flow"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code_unk, dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_unk["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        row_unk = da.get_action("t_flow", "7000000000000000003", "comment", db_path=self.db_path)
+        self.assertEqual(row_unk["status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(row_unk["attempt_count"], 1)
+
+        # Case B: Audit-retry with unreliable audit -> MUST REFUSE (exit 5), row stays UNKNOWN_NEED_AUDIT
+        snap_unreliable = {**snap_empty, "audit_reliable": False}
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000003"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_unreliable), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 180.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "真发测试通过🐙"},
+             ]), \
+             mock.patch.object(dc, "clear_draft_editor", return_value=True), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_refuse, code_refuse = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", send=True, task_id="t_flow", audit_retry=True),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code_refuse, dc.EXIT_BLOCKED_GATE)
+        self.assertEqual(res_refuse["error"], "audit_not_reliable_refuse_retry")
+
+        # Case C: Audit-retry with reliable absent audit + dual-verified publish -> CONFIRMED(cid) on attempt 2!
+        def _fake_collect(net_self, cdp_obj, include_unfinished_publish=False):
+            if cdp_obj.dispatch_key.called and not net_self.publish_responses:
+                net_self.publish_responses.append({
+                    "http_status": 200, "status_code": 0, "status_msg": "", "cid": "772999111",
+                    "aweme_id": "7000000000000000003", "is_captcha_error": False, "parse_ok": True,
+                })
+
+        fake_cdp2 = self._make_fake_cdp()
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp2), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000003"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "read_comments_snapshot", side_effect=[snap_empty, snap_after_ok, snap_after_ok]), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 180.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "真发测试通过🐙"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "真发测试通过🐙"},
+             ]), \
+             mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_ok, code_ok = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="真发测试通过🐙", send=True, task_id="t_flow", audit_retry=True),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code_ok, dc.EXIT_OK)
+        self.assertTrue(res_ok["dual_verified"])
+        self.assertEqual(res_ok["cid"], "772999111")
+        row_ok = da.get_action("t_flow", "7000000000000000003", "comment", db_path=self.db_path)
+        self.assertEqual(row_ok["status"], da.STATUS_CONFIRMED)
+        self.assertEqual(row_ok["cid"], "772999111")
+        self.assertEqual(row_ok["attempt_count"], 2)
+
+    def test_url_drift_aborts_cleanly_and_parks(self):
+        fake_cdp = self._make_fake_cdp(url="https://www.douyin.com/video/9999999999999999999")
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/9999999999999999999"}), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="防漂移测试", send=True, task_id="t_drift"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code, dc.EXIT_FAILED_DEFINITE)
+        self.assertEqual(res["error"], "url_aweme_id_drifted")
+        self.assertTrue(res["drifted"])
+        self.assertTrue(res["park"]["parked"])
+        fake_cdp.dispatch_key.assert_not_called()
+
+    def test_captcha_aborts_with_exit_3_and_sets_paused_for_human(self):
+        fake_cdp = self._make_fake_cdp()
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_TID_1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": True, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000003"}), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt="7000000000000000003", text_opt="验证码测试", send=True, task_id="t_cap"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+        self.assertEqual(code, dc.EXIT_CAPTCHA_OR_AUTH)
+        self.assertEqual(res["error"], "captcha_detected")
+        self.assertEqual(dc.db_get_state("fsm_state", "", db_path=self.db_path), "PAUSED_FOR_HUMAN")
+        self.assertTrue(res["park"]["parked"])
+
+
+class TestLockAndNetworkCapture(unittest.TestCase):
+    def test_already_under_lock_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "patrol.lock"
+            meta = Path(f"{lf}.meta")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DOUYIN_COMMENT_LOCKED", None)
+                self.assertFalse(dc._already_under_lock(str(lf), ancestor_pids={os.getpid()}))
+                meta.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+                self.assertFalse(dc._already_under_lock(str(lf), ancestor_pids={os.getpid()}))
+                meta.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                self.assertTrue(dc._already_under_lock(str(lf), ancestor_pids={os.getpid()}))
+            with mock.patch.dict(os.environ, {"DOUYIN_COMMENT_LOCKED": "1"}):
+                self.assertTrue(dc._already_under_lock(str(lf), ancestor_pids=set()))
+
+    def test_network_capture_publish_base64_and_hj_host(self):
+        import base64
+        body_json = json.dumps({"status_code": 0, "comment": {"cid": "773000123", "aweme_id": "7000000000000000003"}})
+        b64_body = base64.b64encode(body_json.encode("utf-8")).decode("ascii")
+
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = [
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "req1", "request": {"method": "POST", "url": "https://www-hj.douyin.com/aweme/v1/web/comment/publish?aid=6383"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "req1", "response": {"status": 200, "url": "https://www-hj.douyin.com/aweme/v1/web/comment/publish?aid=6383"}},
+            },
+            {
+                "method": "Network.loadingFinished",
+                "params": {"requestId": "req1"},
+            },
+        ]
+        fake_cdp.call.return_value = {"body": b64_body, "base64Encoded": True}
+
+        cap = dc.CommentNetworkCapture()
+        cap.collect(fake_cdp)
+        self.assertEqual(len(cap.publish_requests), 1)
+        self.assertEqual(len(cap.publish_responses), 1)
+        self.assertEqual(cap.publish_responses[0]["status_code"], 0)
+        self.assertEqual(cap.publish_responses[0]["cid"], "773000123")
+
+    def test_cli_arg_combinations_and_conflicts(self):
+        parser = argparse.ArgumentParser()
+        dc.add_comment_arguments(parser)
+        # Positional works
+        a1 = parser.parse_args(["7000000000000000004", "你好呀"])
+        self.assertEqual(dc._resolve_args_fields(a1), ("7000000000000000004", "你好呀"))
+        self.assertFalse(a1.send)
+        # Named works
+        a2 = parser.parse_args(["--target", "7000000000000000004", "--text", "你好呀", "--dry-run"])
+        self.assertEqual(dc._resolve_args_fields(a2), ("7000000000000000004", "你好呀"))
+        self.assertTrue(a2.dry_run)
+        self.assertFalse(a2.send)
+        # Mutually exclusive --send & --dry-run rejected
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--target", "7000000000000000004", "--text", "你好", "--send", "--dry-run"])
+        # Duplicate positional + --target rejected
+        a3 = parser.parse_args(["7000000000000000004", "--target", "7000000000000000004", "--text", "你好"])
+        with self.assertRaises(ValueError):
+            dc._resolve_args_fields(a3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

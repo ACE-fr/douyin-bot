@@ -1,0 +1,1427 @@
+#!/opt/seestars/venv/bin/python
+"""
+douyin-ctl.py — 超轻量抖音网页版原生 CDP 控制 CLI（零常驻内存，毫秒级响应）
+借鉴：
+  - PinchTab / agent-browser: Accessibility Tree 快照 + @e1 短引用 + JSON 精简输出（省 90%+ Token）
+  - dsh-douyin: 默认 dry-run + 三道闸发送模型（--send + send.env 总闸 + 白名单 + 频控 + 敏感信息拦截）
+  - MediaCrawler: 被动监听 XHR/Fetch JSON 响应 + 写操作后端验真（杜绝乐观 UI 假成功）
+  - OpenClaw / Stagehand: SQLite 状态机（IDLE/PATROLLING/WAIT_DECISION/SEND_VERIFY/PAUSED_FOR_HUMAN）
+  - 双 Tab 隔离：Tab 1 (chat) 守卫 /chat 登录真源与私信，Tab 2 (work) 专职看作品/浏览/停泊 about:blank
+"""
+import argparse
+import base64
+import json
+import os
+import random
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import websocket
+
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+
+import douyin_cdp as cdpmod
+import douyin_comment
+import douyin_react
+import douyin_read
+import douyin_chat
+import douyin_browse
+
+CDP_HTTP = "http://127.0.0.1:9222"
+CHAT_URL = "https://www.douyin.com/chat"
+WORK_PARK_URL = "about:blank"
+STATE_DB = Path("/var/lib/seestars/state.db")
+REFS_DIR = Path("/var/lib/seestars")
+REFS_FILE = REFS_DIR / "last_refs.json"
+SEND_ENV_FILE = Path("/var/lib/seestars/send.env")
+
+INTERACTIVE_ROLES = {
+    "button", "link", "textbox", "searchbox", "tab", "menuitem",
+    "checkbox", "radio", "combobox", "switch", "option"
+}
+
+SENSITIVE_PATTERNS = [
+    r"100\.\d{1,3}\.\d{1,3}\.\d{1,3}",   # Tailscale IPs
+    r"(?:172\.(?:1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3}",
+    r"(?:192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}",
+    r"/var/lib/|/etc/|/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+",
+    r"ssh-(?:rsa|ed25519)|tskey-|ghp_|sk-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}",
+    r"\b(?:password|passwd|密码)\s*[:=：]\s*\S+",
+]
+
+
+def is_chat_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "douyin.com" and not host.endswith(".douyin.com"):
+        return False
+    path = parsed.path or ""
+    return path == "/chat" or path.startswith("/chat/")
+
+
+class CDPClient:
+    def __init__(
+        self,
+        ws_url: str,
+        timeout: float = 15.0,
+        role: str = "chat",
+        target_id: str = "",
+        tab_url: str = "",
+    ):
+        self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
+        self.seq = 0
+        self.events: List[Dict[str, Any]] = []
+        self.role = role
+        self.target_id = target_id
+        self.tab_url = tab_url
+
+    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
+        # Hard guard: never allow chat Tab to navigate away from douyin.com/chat
+        if self.role == "chat" and method == "Page.navigate":
+            target_url = (params or {}).get("url", "")
+            if not is_chat_url(target_url):
+                raise RuntimeError(f"Blocked navigation of chat tab to non-/chat URL: {target_url}")
+        self.seq += 1
+        req_id = self.seq
+        self.ws.settimeout(timeout)
+        self.ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while True:
+            rem = deadline - time.time()
+            if rem <= 0:
+                raise TimeoutError(f"CDP timeout on {method}")
+            self.ws.settimeout(rem)
+            raw = self.ws.recv()
+            msg = json.loads(raw)
+            if msg.get("id") == req_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error {method}: {msg['error']}")
+                return msg.get("result", {})
+            if "method" in msg:
+                self.events.append(msg)
+
+    def bring_to_front(self):
+        self.call("Page.bringToFront")
+
+    def pause_media(self) -> int:
+        n = self.eval_js("""(() => {
+            const ms = [...document.querySelectorAll('video,audio')];
+            ms.forEach(m => { try { m.pause(); m.muted = true; } catch(e){} });
+            return ms.length;
+        })()""")
+        return int(n or 0)
+
+    def pump_events(self, duration: float = 0.5):
+        end = time.time() + duration
+        while time.time() < end:
+            rem = max(0.05, end - time.time())
+            self.ws.settimeout(rem)
+            try:
+                raw = self.ws.recv()
+                msg = json.loads(raw)
+                if "method" in msg:
+                    self.events.append(msg)
+            except websocket.WebSocketTimeoutException:
+                break
+            except Exception:
+                break
+
+    def eval_js(self, expr: str, await_promise: bool = False) -> Any:
+        res = self.call("Runtime.evaluate", {
+            "expression": expr,
+            "returnByValue": True,
+            "awaitPromise": await_promise,
+        })
+        if res.get("exceptionDetails"):
+            raise RuntimeError(str(res["exceptionDetails"].get("text", "JS error")))
+        return res.get("result", {}).get("value")
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def list_page_tabs() -> List[Dict[str, Any]]:
+    with urllib.request.urlopen(f"{CDP_HTTP}/json/list", timeout=4) as r:
+        tabs = json.loads(r.read().decode())
+    return [
+        t for t in tabs
+        if t.get("type") == "page"
+        and not (t.get("url") or "").startswith(("devtools://", "chrome://", "chrome-extension://"))
+    ]
+
+
+def _browser_cdp_call(method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0) -> Dict[str, Any]:
+    with urllib.request.urlopen(f"{CDP_HTTP}/json/version", timeout=4) as r:
+        ver = json.loads(r.read().decode())
+    ws_url = ver.get("webSocketDebuggerUrl")
+    if not ws_url:
+        raise RuntimeError("Missing webSocketDebuggerUrl on CDP /json/version")
+    bclient = CDPClient(ws_url, timeout=timeout, role="browser")
+    try:
+        return bclient.call(method, params or {}, timeout=timeout)
+    finally:
+        bclient.close()
+
+
+def create_page_tab(url: str, wait_sec: float = 4.0) -> Dict[str, Any]:
+    res = _browser_cdp_call("Target.createTarget", {"url": url})
+    target_id = res.get("targetId")
+    if not target_id:
+        raise RuntimeError(f"Target.createTarget did not return targetId for {url}")
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        for t in list_page_tabs():
+            if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):
+                return t
+        time.sleep(0.1)
+    raise RuntimeError(f"Newly created tab {target_id} did not appear in /json/list")
+
+
+def close_page_tab(target_id: str) -> bool:
+    if not target_id:
+        return False
+    try:
+        res = _browser_cdp_call("Target.closeTarget", {"targetId": target_id})
+        return bool(res.get("success", True))
+    except Exception:
+        return False
+
+
+def activate_page_tab(target_id: str) -> bool:
+    if not target_id:
+        return False
+    try:
+        _browser_cdp_call("Target.activateTarget", {"targetId": target_id})
+        return True
+    except Exception:
+        return False
+
+
+def get_page_tab(role: str = "chat", create_if_missing: bool = True) -> Dict[str, Any]:
+    if role not in ("chat", "work"):
+        raise ValueError(f"Invalid tab role: {role!r} (expected 'chat' or 'work')")
+    pages = list_page_tabs()
+    chat_pages = [t for t in pages if is_chat_url(t.get("url", ""))]
+    work_pages = [t for t in pages if not is_chat_url(t.get("url", ""))]
+    if role == "chat":
+        if chat_pages:
+            return chat_pages[0]
+        if create_if_missing:
+            tab = create_page_tab(CHAT_URL)
+            time.sleep(1.5)
+            return tab
+        raise RuntimeError("No chat tab (/chat) found on CDP 127.0.0.1:9222")
+    # role == "work"
+    if work_pages:
+        for t in work_pages:
+            if "douyin.com" in (t.get("url") or ""):
+                return t
+        for t in work_pages:
+            if (t.get("url") or "") == WORK_PARK_URL:
+                return t
+        return work_pages[0]
+    if create_if_missing:
+        return create_page_tab(WORK_PARK_URL)
+    raise RuntimeError("No work tab found on CDP 127.0.0.1:9222")
+
+
+def connect(role: str = "chat", bring_to_front: bool = False, create_if_missing: bool = True) -> CDPClient:
+    tab = get_page_tab(role=role, create_if_missing=create_if_missing)
+    cdp = CDPClient(
+        tab["webSocketDebuggerUrl"],
+        role=role,
+        target_id=tab.get("id", ""),
+        tab_url=tab.get("url", ""),
+    )
+    if bring_to_front:
+        cdp.bring_to_front()
+    return cdp
+
+
+def refs_file_for_role(role: str) -> Path:
+    if role not in ("chat", "work"):
+        raise ValueError(f"Invalid tab role for refs: {role!r}")
+    return REFS_DIR / f"last_refs_{role}.json"
+
+
+def save_refs(role: str, target_id: str, url: str, refs_map: Dict[str, Any]):
+    path = refs_file_for_role(role)
+    payload = {
+        "role": role,
+        "target_id": target_id,
+        "url": url,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+        "refs": refs_map,
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def load_refs(role: str, expected_target_id: str = "") -> Dict[str, Any]:
+    path = refs_file_for_role(role)
+    if not path.exists():
+        raise RuntimeError(
+            f"No snapshot refs cached for '{role}' tab; run 'douyin-ctl.py snapshot --tab {role}' first."
+        )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and "refs" in raw and isinstance(raw["refs"], dict):
+        saved_tid = raw.get("target_id", "")
+        if expected_target_id and saved_tid and saved_tid != expected_target_id:
+            raise RuntimeError(
+                f"Cached refs for '{role}' tab belong to a different tab instance; re-run 'douyin-ctl.py snapshot --tab {role}'."
+            )
+        return raw["refs"]
+    return raw
+
+
+def db_conn() -> sqlite3.Connection:
+    con = sqlite3.connect(str(STATE_DB), timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def db_get(key: str, default: str = "") -> str:
+    with db_conn() as con:
+        row = con.execute("SELECT value FROM patrol_state WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+
+def db_set(key: str, value: str):
+    with db_conn() as con:
+        con.execute(
+            "INSERT INTO patrol_state(key, value, updated_at) VALUES(?,?,CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
+            (key, value),
+        )
+
+
+def log_event(level: str, action: str, detail: str):
+    with db_conn() as con:
+        con.execute("INSERT INTO events(level, action, detail) VALUES(?,?,?)", (level, action, detail[:500]))
+        con.execute("DELETE FROM events WHERE id < (SELECT MAX(id) - 500 FROM events)")
+
+
+def load_send_env() -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    if SEND_ENV_FILE.exists():
+        for line in SEND_ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def run_sh(cmd: str) -> str:
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+def out_json(data: Dict[str, Any], exit_code: int = 0):
+    print(json.dumps(data, ensure_ascii=False))
+    sys.exit(exit_code)
+
+
+def check_page_health(cdp: CDPClient) -> Dict[str, Any]:
+    cookies_res = cdp.call("Network.getCookies", {"urls": ["https://www.douyin.com"]})
+    names = {c.get("name", "") for c in cookies_res.get("cookies", [])}
+    has_login = any(k in names for k in ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"))
+    info = cdp.eval_js("""(() => {
+        const body = document.body ? document.body.innerText.slice(0, 4000) : "";
+        const hasCaptchaText = /请完成下列验证|向右拖动滑块|点击.*验证|安全验证/.test(body);
+        const visibleCaptchaBoxes = [...document.querySelectorAll("[class*=captcha],[id*=captcha],[class*=verify]")]
+            .filter(e => {
+                const r = e.getBoundingClientRect();
+                const cs = getComputedStyle(e);
+                return r.width > 120 && r.height > 120 && cs.visibility !== "hidden" && cs.display !== "none" && parseFloat(cs.opacity || "1") > 0;
+            }).length;
+        const loginModal = /登录后免费畅享|扫码登录|验证码登录/.test(body) && !document.querySelector("[data-e2e=user-info]");
+        const videos = [...document.querySelectorAll("video")];
+        const playingVideos = videos.filter(v => !v.paused && v.readyState >= 2).length;
+        return {
+            url: location.href,
+            title: document.title,
+            hasCaptchaText,
+            visibleCaptchaBoxes,
+            loginModal,
+            videoCount: videos.length,
+            playingVideos
+        };
+    })()""")
+    captcha_hit = bool(info["hasCaptchaText"] or info["visibleCaptchaBoxes"] > 0)
+    db_set("login_ok", "1" if has_login else "0")
+    if captcha_hit:
+        db_set("fsm_state", "PAUSED_FOR_HUMAN")
+        db_set("last_error", "captcha_detected")
+        log_event("WARN", "captcha", f"url={info['url']}")
+    elif not has_login:
+        db_set("fsm_state", "PAUSED_FOR_HUMAN")
+        db_set("last_error", "login_expired")
+        log_event("WARN", "login_expired", f"url={info['url']}")
+    return {
+        "logged_in": has_login,
+        "captcha_detected": captcha_hit,
+        **info,
+    }
+
+
+def human_move_and_click(cdp: CDPClient, x: float, y: float):
+    jx = max(0.0, float(x) + random.uniform(-2.2, 2.2))
+    jy = max(0.0, float(y) + random.uniform(-1.8, 1.8))
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": max(0.0, jx - 12.0), "y": max(0.0, jy - 8.0)})
+    time.sleep(random.uniform(0.04, 0.10))
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": jx, "y": jy})
+    time.sleep(random.uniform(0.05, 0.11))
+    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": jx, "y": jy, "button": "left", "clickCount": 1})
+    time.sleep(random.uniform(0.04, 0.09))
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": jx, "y": jy, "button": "left", "clickCount": 1})
+
+
+def resolve_target_point(cdp: CDPClient, target: str) -> Dict[str, Any]:
+    if target.startswith("@e"):
+        refs = load_refs(cdp.role, cdp.target_id)
+        item = refs.get(target)
+        if not item:
+            raise RuntimeError(f"Unknown ref {target} on '{cdp.role}' tab; re-run snapshot --tab {cdp.role}.")
+        node_id = item.get("backendDOMNodeId")
+        if node_id:
+            try:
+                resolved = cdp.call("DOM.resolveNode", {"backendNodeId": node_id})
+                obj_id = resolved["object"]["objectId"]
+                fn_res = cdp.call("Runtime.callFunctionOn", {
+                    "objectId": obj_id,
+                    "returnByValue": True,
+                    "functionDeclaration": """function() {
+                        let r = this.getBoundingClientRect();
+                        const inVp = r.width > 0 && r.height > 0 &&
+                            r.top >= 68 && r.bottom <= window.innerHeight - 8 &&
+                            r.left >= 0 && r.right <= window.innerWidth;
+                        if (!inVp) {
+                            this.scrollIntoView({block: 'center', inline: 'center'});
+                        }
+                        r = this.getBoundingClientRect();
+                        const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                        const hit = document.elementFromPoint(cx, cy);
+                        const occluded = Boolean(hit && hit !== this && !this.contains(hit));
+                        const inHeader = Boolean(hit && hit.closest('#douyin-header, header'));
+                        return {x: cx, y: cy, w: r.width, h: r.height, in_viewport: inVp, occluded, in_header: inHeader};
+                    }"""
+                })
+                val = fn_res.get("result", {}).get("value")
+                if val and val.get("w", 0) > 0 and val.get("h", 0) > 0:
+                    if not val.get("in_viewport"):
+                        time.sleep(0.25)
+                        re_res = cdp.call("Runtime.callFunctionOn", {
+                            "objectId": obj_id,
+                            "returnByValue": True,
+                            "functionDeclaration": """function() {
+                                const r = this.getBoundingClientRect();
+                                const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                                const hit = document.elementFromPoint(cx, cy);
+                                return {x: cx, y: cy, w: r.width, h: r.height, in_viewport: true, occluded: Boolean(hit && hit !== this && !this.contains(hit))};
+                            }"""
+                        })
+                        val = re_res.get("result", {}).get("value") or val
+                    return val
+            except Exception:
+                pass
+        raise RuntimeError(f"Ref {target} on '{cdp.role}' tab is stale (DOM updated); re-run snapshot --tab {cdp.role}.")
+    # CSS selector fallback: prefer visible in-viewport candidate (avoids off-screen feed duplicates)
+    sel_json = json.dumps(target)
+    val = cdp.eval_js(f"""(() => {{
+        const nodes = [...document.querySelectorAll({sel_json})];
+        if (!nodes.length) return null;
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const visible = [];
+        for (const el of nodes) {{
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none' || parseFloat(cs.opacity || '1') <= 0) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            const cx = r.x + r.width / 2;
+            const cy = r.y + r.height / 2;
+            const inVp = cx >= 0 && cx <= vw && cy >= 68 && cy <= vh - 8 && r.bottom > 68 && r.top < vh;
+            visible.push({{el, r, cx, cy, inVp, dist: Math.abs(cy - vh / 2)}});
+        }}
+        if (!visible.length) return null;
+        const inVpList = visible.filter(v => v.inVp).sort((a, b) => a.dist - b.dist);
+        if (inVpList.length) {{
+            const pick = inVpList[0];
+            return {{
+                x: pick.cx, y: pick.cy, w: pick.r.width, h: pick.r.height,
+                matched_total: nodes.length, in_viewport: true
+            }};
+        }}
+        visible.sort((a, b) => a.dist - b.dist);
+        const pick = visible[0];
+        pick.el.scrollIntoView({{block: 'center', inline: 'center'}});
+        const r = pick.el.getBoundingClientRect();
+        return {{
+            x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height,
+            matched_total: nodes.length, in_viewport: false, scrolled: true
+        }};
+    }})()""")
+    if not val or val.get("w", 0) == 0:
+        raise RuntimeError(f"Selector not found or hidden: {target}")
+    if val.get("scrolled"):
+        time.sleep(0.25)
+        re_val = cdp.eval_js(f"""(() => {{
+            const nodes = [...document.querySelectorAll({sel_json})];
+            const vw = window.innerWidth, vh = window.innerHeight;
+            for (const el of nodes) {{
+                const r = el.getBoundingClientRect();
+                const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+                if (r.width > 0 && r.height > 0 && cy >= 68 && cy <= vh - 8 && cx >= 0 && cx <= vw) {{
+                    return {{x: cx, y: cy, w: r.width, h: r.height, matched_total: nodes.length, in_viewport: true}};
+                }}
+            }}
+            return null;
+        }})()""")
+        if re_val:
+            val = re_val
+    return val
+
+
+def ensure_target_focused(cdp: CDPClient, target: str) -> bool:
+    """Ensure the clicked target (ref or selector) holds DOM focus before insertText."""
+    if target.startswith("@e"):
+        try:
+            refs = load_refs(cdp.role, cdp.target_id)
+        except Exception:
+            refs = {}
+        node_id = (refs.get(target) or {}).get("backendDOMNodeId")
+        if node_id:
+            try:
+                resolved = cdp.call("DOM.resolveNode", {"backendNodeId": node_id})
+                obj_id = resolved["object"]["objectId"]
+                res = cdp.call("Runtime.callFunctionOn", {
+                    "objectId": obj_id,
+                    "returnByValue": True,
+                    "functionDeclaration": """function() {
+                        const ae = document.activeElement;
+                        if (ae !== this && !this.contains(ae)) {
+                            try { this.focus({preventScroll: true}); } catch (e) { try { this.focus(); } catch (_) {} }
+                        }
+                        const ae2 = document.activeElement;
+                        return ae2 === this || this.contains(ae2);
+                    }"""
+                })
+                return bool(res.get("result", {}).get("value"))
+            except Exception:
+                return False
+    sel_json = json.dumps(target)
+    return bool(cdp.eval_js(f"""(() => {{
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const nodes = [...document.querySelectorAll({sel_json})].filter(el => {{
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+        }});
+        const el = nodes[0] || document.querySelector({sel_json});
+        if (!el) return false;
+        const ae = document.activeElement;
+        if (ae && (ae === el || el.contains(ae))) return true;
+        try {{ el.focus({{preventScroll: true}}); }} catch (e) {{ try {{ el.focus(); }} catch (_) {{}} }}
+        return document.activeElement === el || el.contains(document.activeElement);
+    }})()"""))
+
+
+def focus_chat_input(cdp: CDPClient, click: bool = True, move_caret_end: bool = False) -> Dict[str, Any]:
+    """Locate, focus, and verify DOM focus on the active Douyin chat composer box."""
+    def _locate_and_focus(do_dom_focus: bool, caret_end: bool) -> Dict[str, Any]:
+        return cdp.eval_js(f"""(() => {{
+            const vw = window.innerWidth, vh = window.innerHeight;
+            const cands = [...document.querySelectorAll('[contenteditable="true"], textarea')].filter(e => {{
+                const cs = getComputedStyle(e);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+                const ph = (e.getAttribute('placeholder') || e.getAttribute('aria-label') || '').trim();
+                if (/搜索/.test(ph)) return false;
+                const r = e.getBoundingClientRect();
+                return r.width > 80 && r.height > 20 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+            }});
+            if (!cands.length) return {{found: false, focused: false}};
+            // Prefer lowest visible composer box (and largest area on tie)
+            cands.sort((a, b) => {{
+                const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+                return (rb.bottom - ra.bottom) || (rb.width * rb.height - ra.width * ra.height);
+            }});
+            const box = cands[0];
+            const r = box.getBoundingClientRect();
+            if ({'true' if do_dom_focus else 'false'}) {{
+                try {{ box.focus({{preventScroll: true}}); }} catch (e) {{ try {{ box.focus(); }} catch (_) {{}} }}
+                if ({'true' if caret_end else 'false'}) {{
+                    try {{
+                        if (box.isContentEditable) {{
+                            const range = document.createRange();
+                            range.selectNodeContents(box);
+                            range.collapse(false);
+                            const sel = window.getSelection();
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }} else if (typeof box.selectionStart === 'number') {{
+                            const n = (box.value || '').length;
+                            box.setSelectionRange(n, n);
+                        }}
+                    }} catch (e) {{}}
+                }}
+            }}
+            const ae = document.activeElement;
+            const focused = Boolean(ae && (ae === box || box.contains(ae)));
+            return {{
+                found: true,
+                focused,
+                x: r.x + r.width / 2,
+                y: r.y + r.height / 2,
+                rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+                tag: box.tagName
+            }};
+        }})()""") or {"found": False, "focused": False}
+
+    info = _locate_and_focus(do_dom_focus=not click, caret_end=move_caret_end)
+    if not info.get("found"):
+        return info
+    if click:
+        human_move_and_click(cdp, info["x"], info["y"])
+        time.sleep(0.12)
+        info = _locate_and_focus(do_dom_focus=True, caret_end=move_caret_end)
+        if not info.get("focused"):
+            human_move_and_click(cdp, info["x"], info["y"])
+            time.sleep(0.12)
+            info = _locate_and_focus(do_dom_focus=True, caret_end=move_caret_end)
+    elif not info.get("focused"):
+        info = _locate_and_focus(do_dom_focus=True, caret_end=move_caret_end)
+    return info
+
+
+def cmd_status(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "chat")
+    all_pages = list_page_tabs()
+    chat_pages = [t for t in all_pages if is_chat_url(t.get("url", ""))]
+    work_pages = [t for t in all_pages if not is_chat_url(t.get("url", ""))]
+
+    # Pure read-only status: prefer requested tab without spawning new tabs if missing
+    actual_role = role
+    try:
+        cdp = connect(role=role, bring_to_front=False, create_if_missing=False)
+    except RuntimeError:
+        fallback_role = "work" if role == "chat" else "chat"
+        actual_role = fallback_role
+        cdp = connect(role=fallback_role, bring_to_front=False, create_if_missing=False)
+    try:
+        health = check_page_health(cdp)
+        db_set("last_ok_ts", time.strftime("%Y-%m-%dT%H:%M:%S+08:00"))
+        mem = run_sh("free -m | awk 'NR==2{print $3\"/\"$2\"MB (avail \"$7\"MB)\"}'")
+        swap = run_sh("free -m | awk 'NR==3{print $3\"/\"$2\"MB\"}'")
+        temp = run_sh("vcgencmd measure_temp 2>/dev/null || true")
+        throttled = run_sh("vcgencmd get_throttled 2>/dev/null || true")
+        with db_conn() as con:
+            allowed = [r["chat_name"] for r in con.execute("SELECT chat_name FROM allowed_chats").fetchall()]
+            sends_1h = con.execute("SELECT COUNT(*) c FROM send_log WHERE sent_at >= datetime('now', '-1 hour')").fetchone()["c"]
+        out_json({
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": actual_role,
+            "target_id": cdp.target_id,
+            "tabs": {
+                "count": len(all_pages),
+                "chat": [{"id": t.get("id", ""), "url": t.get("url", ""), "title": t.get("title", "")} for t in chat_pages],
+                "work": [{"id": t.get("id", ""), "url": t.get("url", ""), "title": t.get("title", "")} for t in work_pages],
+            },
+            "fsm_state": db_get("fsm_state", "IDLE"),
+            "allow_send_env": load_send_env().get("SEESTARS_ALLOW_SEND", "0") == "1",
+            "allowed_chats": allowed,
+            "sends_last_1h": sends_1h,
+            "page": health,
+            "pi": {"mem": mem, "swap": swap, "temp": temp, "throttled": throttled},
+        })
+    finally:
+        cdp.close()
+
+
+def cmd_snapshot(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "work")
+    cdp = connect(role=role, bring_to_front=True)
+    try:
+        ax_nodes = cdp.call("Accessibility.getFullAXTree").get("nodes", [])
+        in_viewport = bool(getattr(args, "in_viewport", False))
+        vp = None
+        if in_viewport:
+            vp = cdp.eval_js("({w: window.innerWidth, h: window.innerHeight})") or {"w": 1280, "h": 720}
+        refs_map: Dict[str, Dict[str, Any]] = {}
+        items: List[Dict[str, Any]] = []
+        idx = 0
+        for n in ax_nodes:
+            if n.get("ignored"):
+                continue
+            ax_role = n.get("role", {}).get("value", "")
+            name = (n.get("name", {}).get("value", "") or "").strip()
+            name = re.sub(r"\s+", " ", name)[:80]
+            if args.interactive and ax_role not in INTERACTIVE_ROLES:
+                continue
+            if not name and ax_role not in ("textbox", "searchbox"):
+                continue
+            if not args.interactive and ax_role not in INTERACTIVE_ROLES and ax_role not in ("heading", "StaticText"):
+                continue
+            rect_out = None
+            if in_viewport:
+                bid = n.get("backendDOMNodeId")
+                if not bid:
+                    continue
+                try:
+                    bm = cdp.call("DOM.getBoxModel", {"backendNodeId": bid})
+                    quad = bm.get("model", {}).get("border") or bm.get("model", {}).get("content")
+                    if not quad or len(quad) < 8:
+                        continue
+                    xs = quad[0::2]
+                    ys = quad[1::2]
+                    x0, x1 = min(xs), max(xs)
+                    y0, y1 = min(ys), max(ys)
+                    w, h = x1 - x0, y1 - y0
+                    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                    if w <= 0 or h <= 0 or cx < 0 or cx > vp["w"] or cy < 0 or cy > vp["h"]:
+                        continue
+                    rect_out = [round(x0), round(y0), round(w), round(h)]
+                except Exception:
+                    continue
+            idx += 1
+            if idx > args.limit:
+                break
+            ref = f"@e{idx}"
+            entry: Dict[str, Any] = {"ref": ref, "role": ax_role, "name": name}
+            if rect_out is not None:
+                entry["rect"] = rect_out
+            if n.get("backendDOMNodeId"):
+                refs_map[ref] = {"role": ax_role, "name": name, "backendDOMNodeId": n["backendDOMNodeId"]}
+            items.append(entry)
+        url = cdp.eval_js("location.href")
+        title = cdp.eval_js("document.title")
+        save_refs(cdp.role, cdp.target_id, url or "", refs_map)
+        payload = {
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": cdp.role,
+            "target_id": cdp.target_id,
+            "refs_file": str(refs_file_for_role(cdp.role)),
+            "url": url,
+            "title": title,
+            "ax_total_nodes": len(ax_nodes),
+            "in_viewport_only": in_viewport,
+            "returned": len(items),
+            "refs": items,
+        }
+        out_json(payload)
+    finally:
+        cdp.close()
+
+
+def cmd_open(args):
+    shortcuts = {
+        "home": "https://www.douyin.com/",
+        "self": "https://www.douyin.com/user/self",
+        "follow": "https://www.douyin.com/follow",
+        "friend": "https://www.douyin.com/friend",
+        "blank": WORK_PARK_URL,
+    }
+    url = shortcuts.get(args.target, args.target)
+    if is_chat_url(url):
+        out_json({
+            "ok": False,
+            "error": "refused_chat_url_on_work_tab",
+            "detail": "/chat is reserved for the chat tab; use check-inbox/reply/say instead.",
+        }, 2)
+    t0 = time.time()
+    cdp = connect(role="work", bring_to_front=True)
+    try:
+        try:
+            cdp.pause_media()
+        except Exception:
+            pass
+        cdp.call("Page.navigate", {"url": url})
+        time.sleep(args.wait)
+        if args.pause_media and url != WORK_PARK_URL:
+            try:
+                cdp.pause_media()
+            except Exception:
+                pass
+        db_set("parked", "1" if (args.target in ("blank", "self") or url == WORK_PARK_URL) else "0")
+        out_json({
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": cdp.role,
+            "target_id": cdp.target_id,
+            "url": cdp.eval_js("location.href"),
+            "title": cdp.eval_js("document.title"),
+        })
+    finally:
+        cdp.close()
+
+
+def cmd_click(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "work")
+    cdp = connect(role=role, bring_to_front=True)
+    try:
+        pt = resolve_target_point(cdp, args.target)
+        human_move_and_click(cdp, pt["x"], pt["y"])
+        time.sleep(args.wait)
+        out_json({
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": cdp.role,
+            "clicked": args.target,
+            "at": [round(pt["x"], 1), round(pt["y"], 1)],
+            "url": cdp.eval_js("location.href"),
+        })
+    finally:
+        cdp.close()
+
+
+def cmd_fill(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "work")
+    cdp = connect(role=role, bring_to_front=True)
+    try:
+        pt = resolve_target_point(cdp, args.target)
+        human_move_and_click(cdp, pt["x"], pt["y"])
+        time.sleep(0.15)
+        focused = ensure_target_focused(cdp, args.target)
+        if not focused:
+            human_move_and_click(cdp, pt["x"], pt["y"])
+            time.sleep(0.12)
+            focused = ensure_target_focused(cdp, args.target)
+        if args.clear:
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "modifiers": 2})
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "modifiers": 2})
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "windowsVirtualKeyCode": 8})
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "windowsVirtualKeyCode": 8})
+            time.sleep(0.08)
+        cdp.call("Input.insertText", {"text": args.text})
+        time.sleep(0.15)
+        out_json({
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": cdp.role,
+            "filled_chars": len(args.text),
+            "focused": focused,
+        })
+    finally:
+        cdp.close()
+
+
+def cmd_press(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "work")
+    cdp = connect(role=role, bring_to_front=True)
+    try:
+        code, vk = cdpmod.KEY_SPECS.get(args.key, (args.key, 0))
+        key_val = " " if args.key == "Space" else args.key
+        base = {"key": key_val, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", **base})
+        time.sleep(0.05)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **base})
+        time.sleep(args.wait)
+        out_json({"ok": True, "ms": round((time.time() - t0) * 1000, 1), "tab_role": cdp.role, "key": args.key, "code": code})
+    finally:
+        cdp.close()
+
+
+def cmd_scroll(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "work")
+    cdp = connect(role=role, bring_to_front=True)
+    try:
+        dy = args.px if args.direction == "down" else -args.px
+        px = py = None
+        if getattr(args, "at", None):
+            parts = [p.strip() for p in str(args.at).split(",")]
+            if len(parts) == 2:
+                px, py = float(parts[0]), float(parts[1])
+        target_sel = getattr(args, "target", None)
+        if target_sel and target_sel.startswith("@e"):
+            pt = resolve_target_point(cdp, target_sel)
+            px, py = pt["x"], pt["y"]
+            target_sel = None
+        res = cdpmod.human_scroll(
+            cdp,
+            delta_y=dy,
+            x=px,
+            y=py,
+            target_selector=target_sel,
+            steps=getattr(args, "steps", None),
+        )
+        res.update({"ms": round((time.time() - t0) * 1000, 1), "tab_role": cdp.role, "direction": args.direction, "px": args.px})
+        out_json(res)
+    finally:
+        cdp.close()
+
+
+def cmd_pause_media(args):
+    role = getattr(args, "tab", "work")
+    try:
+        cdp = connect(role=role, bring_to_front=False, create_if_missing=False)
+    except RuntimeError:
+        out_json({"ok": True, "tab_role": role, "paused_media_elements": 0, "note": "no_tab"})
+    try:
+        n = cdp.pause_media()
+        out_json({"ok": True, "tab_role": cdp.role, "target_id": cdp.target_id, "paused_media_elements": n})
+    finally:
+        cdp.close()
+
+
+def cmd_park_work(args):
+    """Stop media on work Tab, close extra non-/chat tabs, navigate work Tab to about:blank (or self), and refocus chat Tab."""
+    t0 = time.time()
+    park_url = WORK_PARK_URL if args.target == "blank" else "https://www.douyin.com/user/self"
+    pages = list_page_tabs()
+    work_pages = [t for t in pages if not is_chat_url(t.get("url", ""))]
+
+    paused_total = 0
+    closed_extra = 0
+    work_url = None
+    primary_id = ""
+
+    if work_pages:
+        primary = get_page_tab(role="work", create_if_missing=False)
+        primary_id = primary.get("id", "")
+        for extra in work_pages:
+            eid = extra.get("id", "")
+            if eid == primary_id:
+                continue
+            try:
+                ecdp = CDPClient(extra["webSocketDebuggerUrl"], role="work", target_id=eid, tab_url=extra.get("url", ""))
+                try:
+                    paused_total += ecdp.pause_media()
+                finally:
+                    ecdp.close()
+            except Exception:
+                pass
+            if close_page_tab(eid):
+                closed_extra += 1
+
+        cdp = CDPClient(primary["webSocketDebuggerUrl"], role="work", target_id=primary_id, tab_url=primary.get("url", ""))
+        try:
+            try:
+                paused_total += cdp.pause_media()
+            except Exception:
+                pass
+            cdp.call("Page.navigate", {"url": park_url})
+            time.sleep(0.5 if park_url == WORK_PARK_URL else 1.5)
+            work_url = cdp.eval_js("location.href")
+        finally:
+            cdp.close()
+        save_refs("work", primary_id, work_url or park_url, {})
+
+    chat_brought_to_front = False
+    chat_url = None
+    if not args.keep_focus:
+        chat_pages = [t for t in list_page_tabs() if is_chat_url(t.get("url", ""))]
+        if chat_pages:
+            ctab = chat_pages[0]
+            chat_url = ctab.get("url", "")
+            activate_page_tab(ctab.get("id", ""))
+            try:
+                ccdp = CDPClient(ctab["webSocketDebuggerUrl"], role="chat", target_id=ctab.get("id", ""), tab_url=chat_url)
+                try:
+                    ccdp.bring_to_front()
+                    chat_brought_to_front = True
+                finally:
+                    ccdp.close()
+            except Exception:
+                pass
+
+    db_set("parked", "1")
+    remaining = list_page_tabs()
+    out_json({
+        "ok": True,
+        "ms": round((time.time() - t0) * 1000, 1),
+        "tab_role": "work",
+        "target_id": primary_id,
+        "paused_media_elements": paused_total,
+        "closed_extra_tabs": closed_extra,
+        "work_url": work_url,
+        "chat_url": chat_url,
+        "chat_brought_to_front": chat_brought_to_front,
+        "total_tabs": len(remaining),
+        "tabs": [{"id": t.get("id", ""), "url": t.get("url", "")} for t in remaining],
+    })
+
+
+def cmd_screenshot(args):
+    t0 = time.time()
+    role = getattr(args, "tab", "chat")
+    cdp = connect(role=role, bring_to_front=True)
+    try:
+        time.sleep(0.15)
+        res = cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": args.quality})
+        data = base64.b64decode(res["data"])
+        out_path = Path(args.out)
+        out_path.write_bytes(data)
+        out_json({
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": cdp.role,
+            "target_id": cdp.target_id,
+            "url": cdp.eval_js("location.href"),
+            "path": str(out_path),
+            "bytes": len(data),
+        })
+    finally:
+        cdp.close()
+
+
+def open_im_drawer(cdp: CDPClient) -> bool:
+    """Click the Douyin top-bar '消息' / private-message entry if not on /chat and drawer is not open."""
+    opened = cdp.eval_js("""(() => {
+        if (location.pathname.startsWith("/chat")) return {already: true};
+        const drawer = [...document.querySelectorAll("[class*=conversation],[class*=chat-list],[class*=im-panel]")]
+            .find(e => { const r = e.getBoundingClientRect(); return r.width > 180 && r.height > 200; });
+        if (drawer) return {already: true};
+        const candidates = [...document.querySelectorAll("header div, header span, header a, header button")];
+        for (const el of candidates) {
+            const t = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+            if (t === "消息" || t === "私信") {
+                const r = el.getBoundingClientRect();
+                if (r.width >= 16 && r.height >= 16 && r.left > 700 && r.top < 100) {
+                    return {x: r.x + r.width/2, y: r.y + r.height/2};
+                }
+            }
+        }
+        return null;
+    })()""")
+    if not opened:
+        return False
+    if opened.get("already"):
+        return True
+    human_move_and_click(cdp, opened["x"], opened["y"])
+    time.sleep(1.5)
+    return True
+
+
+def cmd_check_inbox(args):
+    t0 = time.time()
+    cdp = connect(role="chat", bring_to_front=True)
+    db_set("fsm_state", "PATROLLING")
+    try:
+        health = check_page_health(cdp)
+        if not health["logged_in"] or health["captcha_detected"]:
+            out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 2)
+
+        cdp.call("Network.enable")
+        if not is_chat_url(health["url"]):
+            cdp.call("Page.navigate", {"url": CHAT_URL})
+            time.sleep(3.0)
+            health = check_page_health(cdp)
+            if not health["logged_in"] or health["captcha_detected"]:
+                out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 2)
+
+        clicked = open_im_drawer(cdp)
+        cdp.pump_events(1.5)
+
+        # Passively harvest XHR response bodies related to IM / notice / conversation
+        im_urls = []
+        for ev in cdp.events:
+            if ev.get("method") == "Network.responseReceived":
+                resp = ev["params"].get("response", {})
+                u = resp.get("url", "")
+                if any(k in u for k in ("/im/", "conversation", "message", "notice", "unread")):
+                    im_urls.append({
+                        "status": resp.get("status"),
+                        "url": u.split("?")[0][-70:],
+                    })
+
+        # Extract deduplicated structured conversations from IM drawer OR /chat left list (filter footer noise)
+        dom_info = cdp.eval_js(r"""(() => {
+            const noise = /^(保存登录信息|批量管理|日期筛选|消息|友情链接|站点地图|下载抖音|抖音电商|电子营业执照|京ICP|｜)/;
+            const timeRe = /(刚刚|\d+秒前|\d+分钟前|\d+小时前|\d+天前|\d{2}:\d{2}|昨天(\s*\d{2}:\d{2})?|前天(\s*\d{2}:\d{2})?|\d{2}-\d{2})/;
+            const isChatPage = location.pathname.startsWith("/chat");
+            const rows = [...document.querySelectorAll("div,li")]
+                .filter(e => {
+                    const r = e.getBoundingClientRect();
+                    const inZone = isChatPage
+                        ? (r.left >= 0 && r.left < 360 && r.top >= 50 && r.width >= 180 && r.height >= 48 && r.height <= 96)
+                        : (r.left > 780 && r.top > 60 && r.width >= 200 && r.height >= 48 && r.height <= 96);
+                    if (!inZone) return false;
+                    const t = (e.innerText || "").trim();
+                    return t && timeRe.test(t) && !noise.test(t) && !t.includes("隐私设置");
+                })
+                .map(e => {
+                    const r = e.getBoundingClientRect();
+                    const lines = (e.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+                    return {y: Math.round(r.y), lines, raw: lines.join(" | ").slice(0, 140)};
+                });
+            const byY = new Map();
+            for (const row of rows) {
+                const key = Math.round(row.y / 20);
+                const prev = byY.get(key);
+                if (!prev || (row.lines.length >= prev.lines.length && row.raw.length <= prev.raw.length + 20)) {
+                    byY.set(key, row);
+                }
+            }
+            const convs = [...byY.values()].sort((a,b) => a.y - b.y).slice(0, 15).map(row => {
+                const l = row.lines;
+                const timeIdx = l.findIndex(x => timeRe.test(x));
+                let name = l[0] || "";
+                let unread = "";
+                let timeStr = timeIdx >= 0 ? l[timeIdx] : "";
+                let preview = timeIdx >= 0 ? l.slice(timeIdx + 1).join(" ") : l.slice(1).join(" ");
+                if (timeIdx === 2 && /^\d{1,3}\+?$/.test(l[1])) unread = l[1];
+                return {name, unread, time: timeStr, preview: preview.slice(0, 90)};
+            }).filter(c => c.name && !noise.test(c.name));
+            const headerBadges = [...document.querySelectorAll("header *")].filter(e => {
+                const t = (e.innerText || "").trim();
+                const r = e.getBoundingClientRect();
+                return /^[1-9]\d{0,2}$|^99\+$/.test(t) && r.left > 1000 && r.top < 80;
+            }).map(e => (e.innerText || "").trim());
+            return {headerBadges: [...new Set(headerBadges)], conversations: convs};
+        })()""")
+
+        if args.park_after:
+            cdp.pause_media()
+
+        db_set("fsm_state", "IDLE")
+        db_set("last_ok_ts", time.strftime("%Y-%m-%dT%H:%M:%S+08:00"))
+        db_set("consecutive_failures", "0")
+        out_json({
+            "ok": True,
+            "ms": round((time.time() - t0) * 1000, 1),
+            "tab_role": "chat",
+            "target_id": cdp.target_id,
+            "url": health["url"],
+            "drawer_opened": clicked,
+            "im_xhr_seen": im_urls[:12],
+            "unread_badges": dom_info["headerBadges"],
+            "conversations": dom_info["conversations"],
+        })
+    except Exception as e:
+        db_set("last_error", str(e)[:200])
+        fails = int(db_get("consecutive_failures", "0") or "0") + 1
+        db_set("consecutive_failures", str(fails))
+        log_event("ERROR", "check_inbox", str(e))
+        out_json({"ok": False, "tab_role": "chat", "error": str(e)}, 1)
+    finally:
+        cdp.close()
+
+
+def cmd_read_chat(args):
+    """Read-only structured messages & shared work URLs from a specific private/group conversation."""
+    t0 = time.time()
+    cdp = connect(role="chat", bring_to_front=True)
+    try:
+        health = check_page_health(cdp)
+        if not health["logged_in"] or health["captcha_detected"]:
+            out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 3)
+        if not is_chat_url(health["url"]):
+            cdp.call("Page.navigate", {"url": CHAT_URL})
+            time.sleep(2.5)
+        opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
+        if not opened.get("ok"):
+            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "chat": args.chat}, 4)
+        res = douyin_chat.collect_chat_messages(cdp, args.chat, limit=args.limit)
+        res["ms"] = round((time.time() - t0) * 1000, 1)
+        res["tab_role"] = "chat"
+        out_json(cdpmod.sanitize_surrogates(res), 0 if res.get("ok") else 4)
+    finally:
+        cdp.close()
+
+
+def cmd_reply(args):
+    """Natural human-paced DM/group reply with optional single-message quote (--quote) and group @mentions (--mention)."""
+    env = load_send_env()
+    blocked_by = []
+    if not args.send:
+        blocked_by.append("missing_--send_flag")
+    if env.get("SEESTARS_ALLOW_SEND", "0") != "1":
+        blocked_by.append("send.env_SEESTARS_ALLOW_SEND!=1")
+    for pat in SENSITIVE_PATTERNS:
+        if re.search(pat, args.text, re.IGNORECASE):
+            blocked_by.append("sensitive_content_matched")
+            break
+    with db_conn() as con:
+        allowed = con.execute("SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')", (args.chat,)).fetchone()
+        if not allowed:
+            blocked_by.append(f"chat_not_in_whitelist:{args.chat}")
+        # Light human-like spacing only when firing back-to-back within 2.5s (no rigid hourly quota wall)
+        last_sec = con.execute("SELECT CAST((julianday('now') - julianday(MAX(sent_at))) * 86400 AS INT) s FROM send_log").fetchone()["s"]
+        if args.send and last_sec is not None and 0 <= last_sec < 3:
+            time.sleep(random.uniform(1.2, 2.6))
+
+    mentions = [m for m in (getattr(args, "mention", None) or []) if (m or "").strip()]
+    quote_query = (getattr(args, "quote", None) or "").strip()
+
+    cdp = connect(role="chat", bring_to_front=True)
+    try:
+        health = check_page_health(cdp)
+        if not health["logged_in"] or health["captcha_detected"]:
+            out_json({"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, 3)
+        if not is_chat_url(health["url"]):
+            out_json({"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health['url']}"}, 1)
+
+        opened = douyin_chat.ensure_conversation_open(cdp, args.chat)
+        if not opened.get("ok"):
+            out_json({"ok": False, "tab_role": "chat", "error": opened.get("error"), "blocked_by": blocked_by}, 4)
+
+        quote_info = None
+        if quote_query:
+            quote_info = douyin_chat.quote_message_in_open_chat(cdp, args.chat, quote_query)
+            if not quote_info.get("ok"):
+                out_json({"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "blocked_by": blocked_by}, 4)
+
+        # Locate & verify focus on chat composer before typing
+        focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
+        if not focus_pre.get("found"):
+            if quote_info:
+                douyin_chat.clear_quote_bar(cdp)
+            out_json({"ok": False, "tab_role": "chat", "error": "chat_input_not_found", "blocked_by": blocked_by}, 1)
+        if not focus_pre.get("focused"):
+            if quote_info:
+                douyin_chat.clear_quote_bar(cdp)
+            out_json({"ok": False, "tab_role": "chat", "error": "chat_input_focus_failed", "blocked_by": blocked_by}, 1)
+
+        mention_info = None
+        if mentions:
+            mention_info = douyin_chat.insert_group_mentions(cdp, mentions)
+            if not mention_info.get("ok"):
+                douyin_chat.clear_chat_composer(cdp)
+                if quote_info:
+                    douyin_chat.clear_quote_bar(cdp)
+                out_json({"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "blocked_by": blocked_by}, 4)
+
+        cdp.call("Input.insertText", {"text": args.text})
+        # Natural human typing/review pause
+        time.sleep(min(2.6, 0.40 + len(args.text) * 0.03) + random.uniform(0.15, 0.55))
+
+        composer_preview = str(cdp.eval_js("""(document.querySelector('.messageEditorinputArea')?.innerText || '').replace(/\u200b/g, '').trim()""") or "")
+
+        if blocked_by:
+            cdp.bring_to_front()
+            time.sleep(0.1)
+            shot = "/tmp/douyin-dryrun.jpg"
+            res = cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 65})
+            Path(shot).write_bytes(base64.b64decode(res["data"]))
+            cleaned_composer = False
+            cleaned_quote = False
+            if not getattr(args, "keep_draft", False):
+                cleaned_composer = douyin_chat.clear_chat_composer(cdp)
+                if quote_info:
+                    cleaned_quote = douyin_chat.clear_quote_bar(cdp)
+            log_event("INFO", "reply_dryrun", f"chat={args.chat} blocked={blocked_by}")
+            out_json(cdpmod.sanitize_surrogates({
+                "ok": True,
+                "tab_role": "chat",
+                "dry_run": True,
+                "sent": False,
+                "blocked_by": blocked_by,
+                "chat": args.chat,
+                "quote": quote_info,
+                "mentions": mention_info,
+                "composer_preview": composer_preview[:200],
+                "preview_chars": len(args.text),
+                "cleaned_up": {"composer": cleaned_composer, "quote_bar": cleaned_quote},
+                "screenshot": shot,
+            }))
+
+        # Re-verify composer still has focus right before Enter (without clearing typed text)
+        focus_send = focus_chat_input(cdp, click=False, move_caret_end=True)
+        if not focus_send.get("focused"):
+            out_json({"ok": False, "tab_role": "chat", "error": "chat_input_lost_focus_before_send"}, 1)
+
+        # All 3 gates open -> send & verify via backend XHR + DOM read-back
+        db_set("fsm_state", "SEND_VERIFY")
+        cdp.call("Network.enable")
+        cdp.events.clear()
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "windowsVirtualKeyCode": 13})
+        time.sleep(0.05)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "windowsVirtualKeyCode": 13})
+        cdp.pump_events(2.0)
+
+        # Douyin chat blurs/remounts composer after sending; restore focus cleanly for subsequent keyboard actions
+        focus_post = focus_chat_input(cdp, click=True, move_caret_end=True)
+
+        send_xhrs = []
+        for ev in cdp.events:
+            if ev.get("method") == "Network.responseReceived":
+                resp = ev["params"].get("response", {})
+                u = resp.get("url", "")
+                if any(k in u for k in ("send_message", "message/send", "/im/", "im_api")):
+                    send_xhrs.append({"status": resp.get("status"), "url": u.split("?")[0][-70:]})
+
+        text_json = json.dumps(args.text[:20])
+        dom_present = bool(cdp.eval_js(f"""(() => document.body.innerText.includes({text_json}))()"""))
+        http_ok = any(x.get("status") == 200 for x in send_xhrs) if send_xhrs else None
+        verified = bool(dom_present and (http_ok is True or http_ok is None))
+
+        with db_conn() as con:
+            con.execute("INSERT INTO send_log(chat_name) VALUES(?)", (args.chat,))
+        db_set("fsm_state", "IDLE")
+        log_event("INFO", "reply_sent", f"chat={args.chat} verified={verified} xhr={len(send_xhrs)}")
+        out_json({
+            "ok": verified,
+            "tab_role": "chat",
+            "dry_run": False,
+            "sent": True,
+            "verified": verified,
+            "input_refocused": bool(focus_post.get("focused")),
+            "dom_present": dom_present,
+            "send_xhrs": send_xhrs[:8],
+            "chat": args.chat,
+            "quote": quote_info,
+            "mentions": mention_info,
+        }, 0 if verified else 3)
+    finally:
+        cdp.close()
+
+
+def cmd_fsm(args):
+    if args.action == "show":
+        with db_conn() as con:
+            rows = {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM patrol_state").fetchall()}
+            allowed = [r["chat_name"] for r in con.execute("SELECT chat_name FROM allowed_chats").fetchall()]
+            events = [dict(r) for r in con.execute("SELECT level, action, detail, created_at FROM events ORDER BY id DESC LIMIT 10").fetchall()]
+        out_json({"ok": True, "state": rows, "allowed_chats": allowed, "recent_events": events})
+    elif args.action == "pause":
+        db_set("fsm_state", "PAUSED_FOR_HUMAN")
+        db_set("last_error", args.value or "manual_pause")
+        log_event("WARN", "manual_pause", args.value or "")
+        out_json({"ok": True, "fsm_state": "PAUSED_FOR_HUMAN"})
+    elif args.action == "resume":
+        db_set("fsm_state", "IDLE")
+        db_set("last_error", "")
+        db_set("consecutive_failures", "0")
+        log_event("INFO", "manual_resume", args.value or "")
+        out_json({"ok": True, "fsm_state": "IDLE"})
+    elif args.action == "allow-chat":
+        if not args.value:
+            raise RuntimeError("Provide chat name")
+        with db_conn() as con:
+            con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'added')", (args.value,))
+        log_event("INFO", "allow_chat", args.value)
+        out_json({"ok": True, "added_chat": args.value})
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Fast raw-CDP Douyin Web control CLI (dual-Tab isolated)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="状态体检（默认检查 chat Tab，不新建标签）")
+    p_status.add_argument("--tab", choices=["chat", "work"], default="chat")
+    p_status.set_defaults(fn=cmd_status)
+
+    p_snap = sub.add_parser("snapshot", help="无障碍树快照并保存按 Tab 隔离的 @eN 引用（默认 work Tab）")
+    p_snap.add_argument("--tab", choices=["chat", "work"], default="work")
+    p_snap.add_argument("--interactive", action="store_true", default=True)
+    p_snap.add_argument("--all", dest="interactive", action="store_false")
+    p_snap.add_argument("--in-viewport", action="store_true", default=False, help="仅保留当前视口内可见元素（规避同 DOM 多视频重复按钮）")
+    p_snap.add_argument("--limit", type=int, default=80)
+    p_snap.set_defaults(fn=cmd_snapshot)
+
+    p_open = sub.add_parser("open", help="在 work Tab 打开页面（绝不动 chat Tab）")
+    p_open.add_argument("target")
+    p_open.add_argument("--wait", type=float, default=2.5)
+    p_open.add_argument("--pause-media", action="store_true", default=True)
+    p_open.add_argument("--no-pause-media", dest="pause_media", action="store_false")
+    p_open.set_defaults(fn=cmd_open)
+
+    p_click = sub.add_parser("click", help="点击 @eN 或 CSS 选择器（默认 work Tab，交互前 bringToFront）")
+    p_click.add_argument("--tab", choices=["chat", "work"], default="work")
+    p_click.add_argument("target")
+    p_click.add_argument("--wait", type=float, default=0.6)
+    p_click.set_defaults(fn=cmd_click)
+
+    p_fill = sub.add_parser("fill", help="向输入框填文本（默认 work Tab，交互前 bringToFront）")
+    p_fill.add_argument("--tab", choices=["chat", "work"], default="work")
+    p_fill.add_argument("target")
+    p_fill.add_argument("text")
+    p_fill.add_argument("--clear", action="store_true")
+    p_fill.set_defaults(fn=cmd_fill)
+
+    p_press = sub.add_parser("press", help="发送按键（默认 work Tab，交互前 bringToFront）")
+    p_press.add_argument("--tab", choices=["chat", "work"], default="work")
+    p_press.add_argument("key")
+    p_press.add_argument("--wait", type=float, default=0.4)
+    p_press.set_defaults(fn=cmd_press)
+
+    p_scroll = sub.add_parser("scroll", help="拟人分段惯性滚动（默认 work Tab，自动识别可滚容器并校验位移）")
+    p_scroll.add_argument("--tab", choices=["chat", "work"], default="work")
+    p_scroll.add_argument("direction", choices=["up", "down"])
+    p_scroll.add_argument("px", nargs="?", type=int, default=420)
+    p_scroll.add_argument("--at", default=None, help="指定滚轮落点 x,y（如 960,400）")
+    p_scroll.add_argument("--target", default=None, help="指定滚动目标元素（CSS 选择器或 @eN）")
+    p_scroll.add_argument("--steps", type=int, default=None, help="分段步数（默认按距离自动 3-6 步）")
+    p_scroll.set_defaults(fn=cmd_scroll)
+
+    p_pause = sub.add_parser("pause-media", help="停播静音媒体元素（默认 work Tab）")
+    p_pause.add_argument("--tab", choices=["chat", "work"], default="work")
+    p_pause.set_defaults(fn=cmd_pause_media)
+
+    p_park = sub.add_parser("park-work", help="停播并停泊 work Tab 到 about:blank（清理多余 work Tab 并切回 chat Tab）")
+    p_park.add_argument("--target", choices=["blank", "self"], default="blank")
+    p_park.add_argument("--keep-focus", action="store_true", default=False, help="停泊后不切回 chat Tab 前台焦点")
+    p_park.set_defaults(fn=cmd_park_work)
+
+    p_shot = sub.add_parser("screenshot", help="截小图（默认 chat Tab，截图前 bringToFront）")
+    p_shot.add_argument("--tab", choices=["chat", "work"], default="chat")
+    p_shot.add_argument("--out", default="/tmp/douyin-shot.jpg")
+    p_shot.add_argument("--quality", type=int, default=70)
+    p_shot.set_defaults(fn=cmd_screenshot)
+
+    p_inbox = sub.add_parser("check-inbox", help="只读巡检私信（强制绑定 chat Tab）")
+    p_inbox.add_argument("--park-after", action="store_true", default=True)
+    p_inbox.set_defaults(fn=cmd_check_inbox)
+
+    p_rchat = sub.add_parser("read-chat", help="只读提取指定私聊/群聊最近消息、msg_id 与分享作品链接（chat Tab）")
+    p_rchat.add_argument("chat", help="会话名称（如 示例群聊）")
+    p_rchat.add_argument("--limit", type=int, default=15, help="读取最近消息条数（默认 15）")
+    p_rchat.set_defaults(fn=cmd_read_chat)
+
+    p_reply = sub.add_parser("reply", help="私聊/群聊回复（支持 --quote 引用单条消息与 --mention 群聊艾特人，默认 dry-run）")
+    p_reply.add_argument("--chat", required=True)
+    p_reply.add_argument("--text", required=True)
+    p_reply.add_argument("--quote", default="", help="引用单条消息（传 read-chat 返回的 msg_id、消息片段、last 或 last_other；私聊/群聊通用）")
+    p_reply.add_argument("--mention", action="append", default=[], help="群聊艾特指定成员昵称（可重复传多次）")
+    p_reply.add_argument("--keep-draft", action="store_true", default=False, help="dry-run 后保留草稿与引用栏不清空")
+    p_reply.add_argument("--send", action="store_true")
+    p_reply.set_defaults(fn=cmd_reply)
+
+    p_say = sub.add_parser("say", help="便捷直接发送私聊/群聊（支持 --quote 引用单条与 --mention 群聊艾特人，敏感词拦截 + 后端验真）")
+    p_say.add_argument("chat")
+    p_say.add_argument("text")
+    p_say.add_argument("--quote", default="", help="引用单条消息（msg_id / 消息片段 / last / last_other；私聊/群聊通用）")
+    p_say.add_argument("--mention", action="append", default=[], help="群聊艾特指定成员昵称（可重复传多次）")
+    p_say.set_defaults(fn=cmd_reply, send=True)
+
+    douyin_read.register_read_subparser(sub)
+    douyin_comment.register_comment_subparser(sub)
+    douyin_react.register_react_subparsers(sub)
+    douyin_browse.register_browse_subparsers(sub)
+
+    p_fsm = sub.add_parser("fsm")
+    p_fsm.add_argument("action", choices=["show", "pause", "resume", "allow-chat"])
+    p_fsm.add_argument("value", nargs="?", default="")
+    p_fsm.set_defaults(fn=cmd_fsm)
+
+    args = parser.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
