@@ -2692,6 +2692,60 @@ class TestFeedBrowseAndHotboard(unittest.TestCase):
         self.assertEqual(it1["cid"], "")
         self.assertEqual(it1["relation_label"], "已关注")
 
+    def test_match_notice_card_for_comment_by_cid_and_author_fallback(self):
+        """Regression: notification card selector matches exact cid first and (aweme_id, author) fallback safely."""
+        cards = [
+            {
+                "nid": "n_1",
+                "aweme_id": "7000000000000000950",
+                "cids": ["7000000000000000951"],
+                "author": "测试好友甲",
+                "x": 1084.0,
+                "y": 147.0,
+            },
+            {
+                "nid": "n_2",
+                "aweme_id": "7000000000000000960",
+                "cids": ["7000000000000000961"],
+                "author": "测试好友乙",
+                "x": 1084.0,
+                "y": 233.0,
+            },
+            {
+                "nid": "n_like_work",
+                "aweme_id": "7000000000000000950",
+                "cids": [],
+                "author": "测试好友丙",
+                "x": 1084.0,
+                "y": 310.0,
+            },
+        ]
+        # 1. Exact cid match
+        hit1 = dbrowse._match_notice_card_for_comment(
+            cards, aweme_id="7000000000000000950", target_cid="7000000000000000951"
+        )
+        self.assertIsNotNone(hit1)
+        self.assertEqual(hit1["nid"], "n_1")
+
+        # 2. Mismatched aweme_id rejects cid hit
+        miss_aid = dbrowse._match_notice_card_for_comment(
+            cards, aweme_id="7000000000000000999", target_cid="7000000000000000951"
+        )
+        self.assertIsNone(miss_aid)
+
+        # 3. Author fallback matches same aweme_id only when card carries a comment cid
+        hit_author = dbrowse._match_notice_card_for_comment(
+            cards, aweme_id="7000000000000000950", author_hint="测试好友甲"
+        )
+        self.assertIsNotNone(hit_author)
+        self.assertEqual(hit_author["nid"], "n_1")
+
+        # 4. Work-only like notice (empty cids) must NOT match author fallback
+        miss_like = dbrowse._match_notice_card_for_comment(
+            cards, aweme_id="7000000000000000950", author_hint="测试好友丙"
+        )
+        self.assertIsNone(miss_like)
+
 
 if __name__ == "__main__":
     unittest.main()

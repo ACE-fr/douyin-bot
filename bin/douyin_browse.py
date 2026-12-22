@@ -4402,6 +4402,483 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         cdp.close()
 
 
+def _match_notice_card_for_comment(
+    cards: List[Dict[str, Any]],
+    *,
+    aweme_id: str = "",
+    target_cid: str = "",
+    author_hint: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Pure selector matching a notification popover card (extracted via React Fiber)
+    against a target comment cid (exact priority) or (aweme_id, author_hint) fallback.
+    """
+    want_aid = str(aweme_id or "").strip()
+    want_cid = str(target_cid or "").strip()
+    want_author = str(author_hint or "").strip().lower()
+
+    if want_cid:
+        for card in cards or []:
+            if not isinstance(card, dict):
+                continue
+            card_cids = [str(c).strip() for c in (card.get("cids") or []) if str(c).strip()]
+            if want_cid not in card_cids:
+                continue
+            card_aid = str(card.get("aweme_id") or "").strip()
+            if want_aid and card_aid and card_aid != want_aid:
+                continue
+            return card
+        return None
+
+    if want_author and want_aid:
+        # Handle "author:snippet" format by taking the author prefix
+        author_part = want_author.split(":", 1)[0].strip() if ":" in want_author else want_author
+        if not author_part:
+            return None
+        matches: List[Dict[str, Any]] = []
+        seen_nids = set()
+        for card in cards or []:
+            if not isinstance(card, dict):
+                continue
+            card_aid = str(card.get("aweme_id") or "").strip()
+            if card_aid != want_aid:
+                continue
+            # Only consider comment/at/like-comment notices that actually carry a cid
+            card_cids = [str(c).strip() for c in (card.get("cids") or []) if str(c).strip()]
+            if not card_cids:
+                continue
+            card_author = str(card.get("author") or "").strip().lower()
+            if not card_author:
+                continue
+            if card_author == author_part or author_part in card_author:
+                nid = str(card.get("nid") or "")
+                if nid and nid in seen_nids:
+                    continue
+                if nid:
+                    seen_nids.add(nid)
+                matches.append(card)
+        if matches:
+            return matches[0]
+    return None
+
+
+def _scan_notification_popover_cards(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
+    """Read visible notification cards and their React Fiber notice metadata inside the open popover."""
+    res = cdp.eval_js("""(() => {
+        const cf = document.querySelector('[data-e2e="cur-filter"]');
+        if (!cf) return {found_panel: false, reached_end: false, cards: []};
+        let box = cf;
+        for (let i = 0; i < 8 && box.parentElement; i++) {
+            const r = box.getBoundingClientRect();
+            if (r.width >= 260 && r.height >= 200 && r.width < 650) break;
+            box = box.parentElement;
+        }
+        const br = box.getBoundingClientRect();
+        const reachedEnd = /暂时没有更多了|没有更多/.test(box.innerText || '');
+
+        const extractNoticeMeta = (cand) => {
+            if (!cand || typeof cand !== 'object') return null;
+            if (!cand.nid && !cand.nid_str && !cand.at && !cand.comment && !cand.digg && !cand.general_notice) {
+                return null;
+            }
+            const sub = cand.comment || cand.at || cand.digg || cand.interactive_notice || {};
+            const gn = (cand.general_notice && typeof cand.general_notice === 'object') ? cand.general_notice : {};
+            const cids = [];
+            const addCid = (v) => {
+                const s = String(v || '').trim();
+                if (s && s !== '0' && /^\\d{10,25}$/.test(s) && !cids.includes(s)) cids.push(s);
+            };
+            const parseSchema = (u) => {
+                const s = String(u || '').trim();
+                if (!s) return {cid: '', aid: ''};
+                let cid = '', aid = '';
+                const cm = s.match(/[?&](?:cid|comment_id|real_cid)=(\\d{10,25})/);
+                if (cm) cid = cm[1];
+                const am = s.match(/aweme\\/detail\\/(\\d{15,22})/) || s.match(/[?&](?:aweme_id|item_id|gid)=(\\d{15,22})/);
+                if (am) aid = am[1];
+                return {cid, aid};
+            };
+            if (sub.comment && typeof sub.comment === 'object') addCid(sub.comment.cid);
+            addCid(sub.real_cid);
+            addCid(sub.cid);
+            addCid(sub.comment_id);
+            addCid(cand.cid);
+            if (cand.at && typeof cand.at === 'object') {
+                if (cand.at.reply_comment && typeof cand.at.reply_comment === 'object') addCid(cand.at.reply_comment.cid);
+                if (cand.at.level1_comment && typeof cand.at.level1_comment === 'object') addCid(cand.at.level1_comment.cid);
+            }
+            let aid = String(
+                (sub.aweme && sub.aweme.aweme_id)
+                || sub.aweme_id
+                || (sub.comment && sub.comment.aweme_id)
+                || cand.aweme_id
+                || ''
+            ).trim();
+            for (const su of [sub.schema_url, gn.schema_url, cand.schema_url]) {
+                const ps = parseSchema(su);
+                if (ps.cid) addCid(ps.cid);
+                if (!aid && ps.aid) aid = ps.aid;
+            }
+            let uObj = sub.from_user || sub.user_info || sub.user || (sub.comment && sub.comment.user) || cand.from_user || cand.user_info || cand.user;
+            if (Array.isArray(uObj)) uObj = uObj[0];
+            const author = (uObj && typeof uObj === 'object') ? String(uObj.nickname || '').trim().slice(0, 60) : '';
+            return {
+                nid: String(cand.nid_str || cand.nid || ''),
+                aweme_id: aid,
+                cids,
+                author,
+            };
+        };
+
+        const cards = [];
+        const seenKey = new Set();
+        const divs = [...box.querySelectorAll('div, li')];
+        for (let idx = 0; idx < divs.length; idx++) {
+            const el = divs[idx];
+            const r = el.getBoundingClientRect();
+            if (r.width < 220 || r.width > 420 || r.height < 48 || r.height > 150) continue;
+            const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+            if (!fk) continue;
+            let cur = el[fk];
+            let meta = null;
+            for (let d = 0; d < 12 && cur; d++) {
+                const p = cur.memoizedProps || cur.pendingProps || {};
+                const cand = p.notice || p.noticeInfo || p.data || p.item;
+                meta = extractNoticeMeta(cand);
+                if (meta) break;
+                cur = cur.return;
+            }
+            if (!meta) continue;
+            const key = meta.nid || (meta.aweme_id + ':' + (meta.cids[0] || '') + ':' + Math.round(r.top));
+            if (seenKey.has(key)) continue;
+            seenKey.add(key);
+            cards.push({
+                ...meta,
+                dom_idx: idx,
+                txt: String(el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 120),
+                x: Math.round((r.left + r.width / 2) * 10) / 10,
+                y: Math.round((r.top + r.height / 2) * 10) / 10,
+                in_view: (r.top >= br.top + 30 && r.bottom <= br.bottom + 4),
+            });
+        }
+        return {found_panel: true, reached_end: reachedEnd, cards};
+    })()""")
+    return res if isinstance(res, dict) else {"found_panel": False, "reached_end": False, "cards": []}
+
+
+def _prepare_notification_card_click(cdp: cdpmod.CDPClient, nid: str = "", target_cid: str = "") -> Optional[Dict[str, float]]:
+    """Scroll the matched notification card into the visible popover viewport and return fresh click coordinates."""
+    res = cdp.eval_js(f"""(() => {{
+        const wantNid = {json.dumps(str(nid or ""))};
+        const wantCid = {json.dumps(str(target_cid or ""))};
+        const cf = document.querySelector('[data-e2e="cur-filter"]');
+        if (!cf) return null;
+        let box = cf;
+        for (let i = 0; i < 8 && box.parentElement; i++) {{
+            const r = box.getBoundingClientRect();
+            if (r.width >= 260 && r.height >= 200 && r.width < 650) break;
+            box = box.parentElement;
+        }}
+        for (const el of box.querySelectorAll('div, li')) {{
+            const r = el.getBoundingClientRect();
+            if (r.width < 220 || r.width > 420 || r.height < 48 || r.height > 150) continue;
+            const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+            if (!fk) continue;
+            let cur = el[fk];
+            let matched = false;
+            for (let d = 0; d < 12 && cur; d++) {{
+                const p = cur.memoizedProps || cur.pendingProps || {{}};
+                const cand = p.notice || p.noticeInfo || p.data || p.item;
+                if (cand && typeof cand === 'object') {{
+                    const cnid = String(cand.nid_str || cand.nid || '');
+                    if (wantNid && cnid === wantNid) {{ matched = true; break; }}
+                    if (wantCid) {{
+                        const sub = cand.comment || cand.at || cand.digg || {{}};
+                        const gn = cand.general_notice || {{}};
+                        const blob = JSON.stringify([
+                            sub.cid, sub.real_cid, sub.comment_id, sub.schema_url,
+                            sub.comment && sub.comment.cid, gn.schema_url, cand.cid, cand.schema_url,
+                        ]);
+                        if (blob.includes(wantCid)) {{ matched = true; break; }}
+                    }}
+                }}
+                cur = cur.return;
+            }}
+            if (!matched) continue;
+            el.scrollIntoView({{block: 'center', inline: 'nearest', behavior: 'instant'}});
+            const r2 = el.getBoundingClientRect();
+            const br = box.getBoundingClientRect();
+            const cy = Math.max(br.top + 40, Math.min(br.bottom - 12, r2.top + r2.height / 2));
+            const cx = Math.max(br.left + 20, Math.min(br.right - 20, r2.left + r2.width / 2));
+            return {{x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10}};
+        }}
+        return null;
+    }})()""")
+    return res if isinstance(res, dict) and "x" in res and "y" in res else None
+
+
+def _scroll_notifications_popover(cdp: cdpmod.CDPClient, delta_y: int = 360) -> Dict[str, Any]:
+    """Scroll the inner scrollable list inside the open notifications popover."""
+    res = cdp.eval_js(f"""(() => {{
+        const cf = document.querySelector('[data-e2e="cur-filter"]');
+        if (!cf) return {{moved: false, reached_end: true}};
+        let box = cf;
+        for (let i = 0; i < 8 && box.parentElement; i++) {{
+            const r = box.getBoundingClientRect();
+            if (r.width >= 260 && r.height >= 200 && r.width < 650) break;
+            box = box.parentElement;
+        }}
+        const sc = [...box.querySelectorAll('div')].find(el => {{
+            const cs = getComputedStyle(el);
+            return /(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 8;
+        }}) || box;
+        const before = sc.scrollTop || 0;
+        const maxT = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+        if (maxT <= before + 2) return {{moved: false, reached_end: true, top: Math.round(before), max_top: Math.round(maxT)}};
+        sc.scrollTop = Math.min(maxT, before + {int(delta_y)});
+        sc.dispatchEvent(new Event('scroll', {{bubbles: true}}));
+        const after = sc.scrollTop || 0;
+        return {{
+            moved: after !== before,
+            reached_end: after >= maxT - 4 || /暂时没有更多了/.test(box.innerText || ''),
+            top: Math.round(after),
+            max_top: Math.round(maxT),
+        }};
+    }})()""")
+    return res if isinstance(res, dict) else {"moved": False, "reached_end": True}
+
+
+def jump_to_comment_via_notification(
+    cdp: cdpmod.CDPClient,
+    net: Any,
+    *,
+    aweme_id: str,
+    target_cid: str = "",
+    author_hint: str = "",
+    budget: Any = None,
+) -> Dict[str, Any]:
+    """
+    Pin a buried comment (e.g. a fresh @mention or reply on a 700+ comment hot post) to comment #1
+    by using Douyin Web's native notification popover click flow.
+    Clicking the matching notification card opens `?modal_id=<aweme_id>` and lets Douyin's own
+    frontend request `/aweme/v1/web/comment/list/?...&insert_ids=<target_cid>`, pinning the exact
+    target comment at index 0 with zero scrolling and zero forged requests.
+    """
+    want_aid = str(aweme_id or "").strip()
+    want_cid = str(target_cid or "").strip()
+    want_author = str(author_hint or "").strip()
+    if not want_aid or (not want_cid and not want_author):
+        return {"jumped": False, "reason": "missing_target_hint"}
+
+    def _expired() -> bool:
+        return bool(budget is not None and hasattr(budget, "expired") and budget.expired())
+
+    def _cap(sec: float) -> float:
+        if budget is not None and hasattr(budget, "cap_timeout"):
+            return float(budget.cap_timeout(sec, floor_s=0.5))
+        return float(sec)
+
+    if _expired():
+        return {"jumped": False, "reason": "budget_expired_before_jump"}
+
+    notice_net = MultiNetworkCapture({"notice": NOTIFICATIONS_URL_RE})
+    cdp.bring_to_front()
+    cdp.pause_media()
+    cdp.events.clear()
+    cdp.call("Page.navigate", {"url": "https://www.douyin.com/user/self"}, timeout=_cap(15.0))
+
+    # Wait for stable header hydration on /user/self
+    hdr_dl = time.time() + _cap(10.0)
+    stable_ticks = 0
+    while time.time() < hdr_dl and not _expired():
+        cdp.pump_events(0.25)
+        notice_net.collect(cdp)
+        try:
+            ready = cdp.eval_js("""(() => {
+                if (document.readyState !== 'complete') return false;
+                const hdr = document.querySelector('#douyin-header, header');
+                if (!hdr) return false;
+                const okBell = [...hdr.querySelectorAll('[data-e2e="something-button"]')].some(el => {
+                    const r = el.getBoundingClientRect();
+                    const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
+                    return r.width >= 16 && r.height >= 16 && r.bottom <= 110 && (txt === '通知' || /^通知\\d*\\+?$/.test(txt));
+                });
+                return okBell && Boolean(document.querySelector('[data-e2e="user-info"]'));
+            })()""")
+            if ready:
+                stable_ticks += 1
+                if stable_ticks >= 2:
+                    time.sleep(0.45)
+                    break
+            else:
+                stable_ticks = 0
+        except Exception:
+            stable_ticks = 0
+
+    safety = cdpmod.check_safety(cdp)
+    if safety.get("captcha_detected") or safety.get("login_expired"):
+        return {
+            "jumped": False,
+            "reason": "captcha_detected" if safety.get("captcha_detected") else "login_expired",
+            "safety": safety,
+        }
+
+    notice_net.reset_key("notice")
+    cdp.events.clear()
+    trigger = _trigger_notifications_panel(cdp, net=notice_net)
+    if not trigger.get("found"):
+        return {"jumped": False, "reason": "notifications_trigger_not_found"}
+
+    # Wait briefly for initial notice list render
+    init_dl = time.time() + _cap(4.5)
+    while time.time() < init_dl and not _expired():
+        if _has_notice_list_payload(notice_net.get("notice")):
+            time.sleep(0.30)
+            notice_net.collect(cdp)
+            break
+        cdp.pump_events(0.25)
+        notice_net.collect(cdp)
+
+    # Scan 'all' first (already open -> 0 clicks), then 'at' and 'comment'
+    checked_cats: List[str] = []
+    matched_card: Optional[Dict[str, Any]] = None
+    matched_cat = ""
+    for cat in ("all", "at", "comment"):
+        if _expired():
+            break
+        if cat != "all":
+            before_n = sum(
+                1 for p in notice_net.get("notice")
+                if isinstance(p, dict) and any(k in p for k in ("notice_list_v2", "notice_list", "notices"))
+            )
+            fres = _select_notifications_filter(cdp, cat)
+            if not fres.get("switched"):
+                continue
+            f_dl = time.time() + _cap(3.5)
+            while time.time() < f_dl and not _expired():
+                cdp.pump_events(0.25)
+                notice_net.collect(cdp)
+                cur_n = sum(
+                    1 for p in notice_net.get("notice")
+                    if isinstance(p, dict) and any(k in p for k in ("notice_list_v2", "notice_list", "notices"))
+                )
+                if cur_n > before_n:
+                    time.sleep(0.30)
+                    break
+        checked_cats.append(cat)
+
+        max_popover_scrolls = 1 if cat == "all" else 3
+        for s_idx in range(max_popover_scrolls + 1):
+            if _expired():
+                break
+            snap = _scan_notification_popover_cards(cdp)
+            if not snap.get("found_panel"):
+                break
+            hit = _match_notice_card_for_comment(
+                snap.get("cards") or [],
+                aweme_id=want_aid,
+                target_cid=want_cid,
+                author_hint=want_author,
+            )
+            if hit:
+                matched_card = hit
+                matched_cat = cat
+                break
+            if snap.get("reached_end") or s_idx >= max_popover_scrolls:
+                break
+            sc = _scroll_notifications_popover(cdp, delta_y=360)
+            if not sc.get("moved"):
+                break
+            time.sleep(0.35)
+            cdp.pump_events(0.25)
+            notice_net.collect(cdp)
+        if matched_card:
+            break
+
+    if not matched_card:
+        return {
+            "jumped": False,
+            "reason": "notice_card_not_found",
+            "checked_categories": checked_cats,
+        }
+
+    pt = _prepare_notification_card_click(
+        cdp,
+        nid=str(matched_card.get("nid") or ""),
+        target_cid=want_cid or (matched_card.get("cids") or [""])[0],
+    )
+    if not pt:
+        pt = {"x": float(matched_card["x"]), "y": float(matched_card["y"])}
+
+    # Reset stale comment list payloads before clicking so the pinned insert_ids payload is clean
+    if hasattr(net, "comment_lists") and isinstance(net.comment_lists, list):
+        net.comment_lists.clear()
+    if hasattr(net, "comment_list_meta") and isinstance(net.comment_list_meta, list):
+        net.comment_list_meta.clear()
+
+    cdp.events.clear()
+    cdp.click_point(float(pt["x"]), float(pt["y"]))
+
+    # Wait for modal/work page to open with visible comment list & matching aweme_id
+    open_dl = time.time() + _cap(7.0)
+    cur_url = ""
+    comment_list_ready = False
+    while time.time() < open_dl and not _expired():
+        cdp.pump_events(0.30)
+        if hasattr(net, "collect"):
+            try:
+                net.collect(cdp)
+            except Exception:
+                pass
+        try:
+            st = cdp.eval_js("""(() => {
+                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                });
+                const items = list ? list.querySelectorAll('[data-e2e="comment-item"]').length : 0;
+                return {href: location.href, has_list: Boolean(list), items};
+            })()""") or {}
+        except Exception:
+            st = {}
+        cur_url = str(st.get("href") or "")
+        if cdpmod.extract_aweme_id(cur_url) == want_aid and st.get("has_list") and int(st.get("items") or 0) > 0:
+            comment_list_ready = True
+            time.sleep(0.35)
+            cdp.pump_events(0.25)
+            if hasattr(net, "collect"):
+                try:
+                    net.collect(cdp)
+                except Exception:
+                    pass
+            break
+
+    cdp.pause_media()
+    actual_aid = cdpmod.extract_aweme_id(cur_url)
+    if actual_aid != want_aid or not comment_list_ready:
+        return {
+            "jumped": False,
+            "reason": "modal_comment_list_not_ready" if actual_aid == want_aid else "notification_jump_aweme_mismatch",
+            "url": cur_url,
+            "actual_aweme_id": actual_aid,
+            "checked_categories": checked_cats,
+            "matched_category": matched_cat,
+            "matched_notice_id": matched_card.get("nid") or "",
+        }
+
+    return {
+        "jumped": True,
+        "url": cur_url,
+        "page_type": "modal" if "modal_id=" in cur_url else "work",
+        "category": matched_cat,
+        "checked_categories": checked_cats,
+        "matched_notice_id": matched_card.get("nid") or "",
+        "matched_cids": matched_card.get("cids") or [],
+        "matched_author": matched_card.get("author") or "",
+    }
+
+
 # ---------------------------------------------------------------------------
 # 5. Follow / Unfollow Creator (`douyin-ctl.py follow <target>`)
 # ---------------------------------------------------------------------------

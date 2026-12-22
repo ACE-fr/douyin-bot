@@ -410,10 +410,12 @@ def compute_safe_click_point(
 def check_three_signals(state: Optional[Dict[str, Any]]) -> bool:
     if not state:
         return False
+    if not (state.get("draft_mounted") and state.get("active_focused")):
+        return False
     return bool(
         state.get("focus_class")
-        and state.get("draft_mounted")
-        and state.get("active_focused")
+        or state.get("reply_banner")
+        or state.get("in_modal")
     )
 
 
@@ -1966,6 +1968,10 @@ def read_draft_signals(cdp: CDPClient, idx: int, target_nonce: Optional[str] = N
         const ae = document.activeElement;
         const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
         const draftText = editor ? (editor.innerText || '') : '';
+        const ctText = String(container.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+        const replyBannerMatch = ctText.match(/回复\\s*@[^\\n]{1,40}/);
+        const replyBanner = replyBannerMatch ? replyBannerMatch[0].trim() : '';
+        const inModal = Boolean(location.search && location.search.includes('modal_id='));
         const editorRect = editor ? (() => {{
             const r = editor.getBoundingClientRect();
             return {{x: r.x, y: r.y, width: r.width, height: r.height}};
@@ -1975,6 +1981,8 @@ def read_draft_signals(cdp: CDPClient, idx: int, target_nonce: Optional[str] = N
             focus_class: focusClass,
             draft_mounted: draftMounted,
             active_focused: activeFocused,
+            reply_banner: replyBanner,
+            in_modal: inModal,
             draft_text: draftText,
             active_tag: ae ? ae.tagName : '',
             editor_rect: editorRect,
@@ -2633,7 +2641,7 @@ def click_reply_and_wait_composer(
     pt = reply_btn_loc["click_point"]
     cdp.human_click(pt["x"], pt["y"])
 
-    allow_note_main_js = "true" if page_type == "note" else "false"
+    allow_note_main_js = "true" if page_type in ("note", "modal") else "false"
     dl = time.time() + timeout_sec
     last_probe: Dict[str, Any] = {}
     while time.time() < dl:
@@ -2661,7 +2669,11 @@ def click_reply_and_wait_composer(
                 const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
                 const phEl = container.querySelector('.public-DraftEditorPlaceholder-inner') || el.querySelector('.public-DraftEditorPlaceholder-inner');
                 const placeholder = String((phEl ? phEl.innerText : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-                return {{focusClass, draftMounted, activeFocused, placeholder}};
+                const ctText = String(container.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+                const replyBannerMatch = ctText.match(/回复\\s*@[^\\n]{{1,40}}/);
+                const replyBanner = replyBannerMatch ? replyBannerMatch[0].trim() : '';
+                const inModal = Boolean(location.search && location.search.includes('modal_id='));
+                return {{focusClass, draftMounted, activeFocused, placeholder, replyBanner, inModal}};
             }};
             // Priority 1: inline reply composer mounted directly inside the tagged comment-item (/video/, /article/)
             let box = null;
@@ -2673,25 +2685,27 @@ def click_reply_and_wait_composer(
                     mode = 'inline';
                 }}
             }}
-            // Priority 2: fallback visible composer whose placeholder contains '回复'
+            // Priority 2: fallback visible composer whose placeholder OR container reply-banner contains '回复'
             if (!box) {{
                 for (const cand of allInputs) {{
                     if (!isVisBox(cand)) continue;
                     const ph = cand.querySelector('.public-DraftEditorPlaceholder-inner');
                     const phTxt = String((ph ? ph.innerText : cand.innerText) || '').trim();
-                    if (/回复/.test(phTxt)) {{
+                    const ct = cand.closest('.comment-input-container') || cand;
+                    const ctTxt = String(ct.innerText || '').trim();
+                    if (/回复/.test(phTxt) || /回复\\s*@/.test(ctTxt)) {{
                         box = cand;
                         mode = 'shared';
                         break;
                     }}
                 }}
             }}
-            // Priority 3 (/note/): clicking '回复' focuses the visible bottom-right main composer
+            // Priority 3 (/note/ & modal): clicking '回复' focuses the visible bottom-right main composer
             if (!box && allowNoteMain) {{
                 const visCands = allInputs.filter(isVisBox);
                 for (const cand of visCands) {{
                     const st = inspectBox(cand);
-                    if (st.focusClass && st.draftMounted && st.activeFocused) {{
+                    if ((st.focusClass || st.replyBanner || st.inModal) && st.draftMounted && st.activeFocused) {{
                         box = cand;
                         mode = 'note_main';
                         break;
@@ -2701,7 +2715,9 @@ def click_reply_and_wait_composer(
             if (!box) return {{mounted: false, ready: false, focus_class: false, draft_mounted: false, active_focused: false, mode: '', placeholder: ''}};
             const idx = allInputs.indexOf(box);
             const st = inspectBox(box);
-            const replyModeOk = (mode === 'inline') || /回复/.test(st.placeholder) || (mode === 'note_main' && st.focusClass && st.draftMounted && st.activeFocused);
+            const effectivePlaceholder = /回复/.test(st.placeholder) ? st.placeholder : (st.replyBanner || st.placeholder);
+            const focusOk = Boolean(st.focusClass || st.replyBanner || st.inModal);
+            const replyModeOk = (mode === 'inline') || /回复/.test(effectivePlaceholder) || (mode === 'note_main' && focusOk && st.draftMounted && st.activeFocused);
             const r = box.getBoundingClientRect();
             const rightCt = box.querySelector('.commentInput-right-ct');
             const rr = rightCt ? rightCt.getBoundingClientRect() : null;
@@ -2709,12 +2725,14 @@ def click_reply_and_wait_composer(
                 mounted: true,
                 idx,
                 mode,
-                placeholder: st.placeholder,
+                placeholder: effectivePlaceholder,
+                reply_banner: st.replyBanner,
+                in_modal: st.inModal,
                 reply_mode_ok: replyModeOk,
                 focus_class: st.focusClass,
                 draft_mounted: st.draftMounted,
                 active_focused: st.activeFocused,
-                ready: Boolean(replyModeOk && st.focusClass && st.draftMounted && st.activeFocused),
+                ready: Boolean(replyModeOk && focusOk && st.draftMounted && st.activeFocused),
                 rect: {{x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right}},
                 right_ct_rect: rr ? {{x: rr.x, y: rr.y, width: rr.width, height: rr.height, left: rr.left, right: rr.right}} : null,
             }};
@@ -2767,11 +2785,19 @@ def close_reply_composer_cleanly(
          re-click the '回复' button to toggle it closed cleanly.
     """
     cleared = clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
+    # In ?modal_id= modals, Escape closes the entire modal and causes a false url-drift signal;
+    # clearing Draft.js + blur is already clean when reply_mode != 'inline' in a modal.
+    in_modal = False
     try:
-        cdp.dispatch_key("Escape", "Escape", 27)
-        time.sleep(0.10)
+        in_modal = bool(cdp.eval_js("Boolean(location.search && location.search.includes('modal_id='))"))
     except Exception:
-        pass
+        in_modal = False
+    if not (in_modal and reply_mode != "inline"):
+        try:
+            cdp.dispatch_key("Escape", "Escape", 27)
+            time.sleep(0.10)
+        except Exception:
+            pass
     closed = True
     if item_nonce and reply_mode != "note_main":
         still_open = bool(cdp.eval_js(f"""(() => {{
@@ -3307,10 +3333,50 @@ def run_comment(
         }
 
         if is_reply:
-            # 8-REPLY: Locate & tag target comment item (scrolling comment list if needed)
+            # 8-REPLY: Locate & tag target comment item (scrolling comment list if needed).
+            # On hot posts (>60 comments), cap initial hot-scroll to leave budget for native notification
+            # jump (insert_ids pinning), which surfaces buried @mention / reply comments at index 0.
+            est_total = int(snap_before.get("xhr_total") or snap_before.get("header_count") or 0)
+            init_max_scrolls = 0 if (reply_to_is_cid and est_total > 60) else (6 if est_total > 120 else 18)
             find_res = scroll_and_find_comment_item(
-                cdp, net, aweme_id=aweme_id, query=reply_to, budget=budget, page_type=page_type
+                cdp, net, aweme_id=aweme_id, query=reply_to, max_scrolls=init_max_scrolls, budget=budget, page_type=page_type
             )
+            if not find_res.get("found") and not find_res.get("timed_out") and not budget.expired():
+                try:
+                    import douyin_browse as _dbrowse
+                    jump_res = _dbrowse.jump_to_comment_via_notification(
+                        cdp,
+                        net,
+                        aweme_id=aweme_id,
+                        target_cid=reply_to if reply_to_is_cid else "",
+                        author_hint="" if reply_to_is_cid else reply_to,
+                        budget=budget,
+                    )
+                except Exception as _jexc:
+                    jump_res = {"jumped": False, "reason": f"jump_exception:{repr(_jexc)[:100]}"}
+                if jump_res.get("jumped"):
+                    cur_url = str(jump_res.get("url") or cur_url)
+                    page_type = detect_page_type(cdp) or str(jump_res.get("page_type") or "modal")
+                    playback = read_and_stop_playback(cdp)
+                    find_res = scroll_and_find_comment_item(
+                        cdp, net, aweme_id=aweme_id, query=reply_to, max_scrolls=3, budget=budget, page_type=page_type
+                    )
+                    find_res["notification_jump"] = jump_res
+                else:
+                    find_res["notification_jump"] = jump_res
+                    # If we capped initial scrolls on a hot post and no notice matched, finish remaining scroll rounds
+                    if not find_res.get("found") and init_max_scrolls < 18 and not budget.expired():
+                        cdp.call("Page.navigate", {"url": target_url}, timeout=budget.cap_timeout(15.0, floor_s=3.0))
+                        time.sleep(1.5)
+                        cdp.pump_events(0.4)
+                        net.collect(cdp)
+                        cur_url = str(cdp.eval_js("location.href") or target_url)
+                        page_type = detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
+                        expand_comment_section(cdp, net, page_type, budget=budget)
+                        find_res = scroll_and_find_comment_item(
+                            cdp, net, aweme_id=aweme_id, query=reply_to, max_scrolls=14, budget=budget, page_type=page_type
+                        )
+                        find_res["notification_jump"] = jump_res
             if not find_res.get("found"):
                 is_to = bool(find_res.get("timed_out"))
                 diag = cdpmod.capture_failure_diag(

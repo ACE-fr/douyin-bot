@@ -5802,6 +5802,7 @@ def _read_comments_on_page(
     with_replies = bool(getattr(args, "with_replies", False))
     max_reply_threads = max(1, min(30, int(getattr(args, "max_reply_threads", 5))))
     replies_of = str(getattr(args, "replies_of", "") or "").strip()
+    pin_cid = str(getattr(args, "cid", "") or "").strip() or replies_of
     sort_mode = str(getattr(args, "sort", "hot") or "hot")
 
     # Fast initial detect (typically 0.8-2.0s) — never flips slides or extracts frames!
@@ -5975,10 +5976,15 @@ def _read_comments_on_page(
     scroll_rounds = 0
     edge_stagnant_rounds = 0
     mid_scroll_no_new = 0
-    max_scroll_rounds = min(36, max(10, math.ceil(limit / 10) * 4 + 4))
+    est_xhr_total = int(cmeta.get("xhr_total") or 0)
+    has_pin_target = bool(pin_cid) and all(str(c.get("cid") or "") != pin_cid for c in comments)
+    if has_pin_target and est_xhr_total > 60:
+        max_scroll_rounds = 0
+    else:
+        max_scroll_rounds = min(36, max(10, math.ceil(limit / 10) * 4 + 4))
     while not budget.expired() and not restricted and scroll_rounds < max_scroll_rounds:
         need_more_count = len(comments) < limit
-        need_target_cid = bool(replies_of) and all(str(c.get("cid") or "") != replies_of for c in comments)
+        need_target_cid = bool(pin_cid) and all(str(c.get("cid") or "") != pin_cid for c in comments)
         if not need_more_count and not need_target_cid:
             break
         if cmeta.get("xhr_has_more") is False:
@@ -6024,6 +6030,22 @@ def _read_comments_on_page(
             if mid_scroll_no_new >= 8:
                 break
         budget.maybe_heartbeat("comments_scroll", f"collected={len(comments)}/{limit} round={scroll_rounds}")
+
+    # Direct cid pinning fallback via native notification jump when --cid / --replies-of wasn't found in hot list
+    notification_jump_info: Optional[Dict[str, Any]] = None
+    if pin_cid and all(str(c.get("cid") or "") != pin_cid for c in comments) and not restricted and not budget.expired():
+        try:
+            import douyin_browse as _dbrowse
+            notification_jump_info = _dbrowse.jump_to_comment_via_notification(
+                cdp, net, aweme_id=actual_id, target_cid=pin_cid, budget=budget
+            )
+        except Exception as _jexc:
+            notification_jump_info = {"jumped": False, "reason": f"jump_exception:{repr(_jexc)[:100]}"}
+        if notification_jump_info.get("jumped"):
+            actual_url = str(notification_jump_info.get("url") or actual_url)
+            comments, cmeta = extract_hot_comments(
+                cdp, net, actual_id, limit=limit, detail_obj=detail_obj, replies_of=replies_of or pin_cid
+            )
 
     # Expand sub-replies when --with-replies or --replies-of requested
     reply_expand_info: Dict[str, Any] = {}
@@ -6141,6 +6163,8 @@ def _read_comments_on_page(
             "sort": sort_info,
             "with_replies": with_replies,
             "replies_of": replies_of or None,
+            "pin_cid": pin_cid or None,
+            "notification_jump": notification_jump_info,
             "scroll_rounds": scroll_rounds,
             "reply_expand": reply_expand_info,
             "comments_tab": tab_info,
@@ -6172,7 +6196,12 @@ def _read_comments_on_page(
 def run_comments(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     """Fast comments-only inspector (zero slide flipping, zero video frame extraction)."""
     t0 = time.time()
-    budget = _budget_from_args(args, DEFAULT_COMMENTS_TIMEOUT)
+    has_pin = bool(str(getattr(args, "cid", "") or "").strip() or str(getattr(args, "replies_of", "") or "").strip())
+    default_to = max(DEFAULT_COMMENTS_TIMEOUT, 40.0) if has_pin else DEFAULT_COMMENTS_TIMEOUT
+    # If caller left default --timeout untouched while passing --cid/--replies-of, give extra headroom for notification jump
+    if has_pin and getattr(args, "timeout", None) == DEFAULT_COMMENTS_TIMEOUT:
+        args = argparse.Namespace(**{**vars(args), "timeout": default_to})
+    budget = _budget_from_args(args, default_to)
     try:
         target_url, expected_id = resolve_target(args.target, "auto")
     except ValueError as e:
@@ -6275,6 +6304,7 @@ def _add_comments_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--limit", type=int, default=20, help="最多提取顶层评论条数（默认 20）")
     p.add_argument("--with-replies", action="store_true", default=False, help="展开并采集楼中楼子回复（reply_count > 0）")
     p.add_argument("--max-reply-threads", type=int, default=5, help="--with-replies 最多展开的父评论条数（默认 5）")
+    p.add_argument("--cid", default="", help="定向置顶定位指定评论 cid（热门作品沉底评论自动通过通知卡片直达）")
     p.add_argument("--replies-of", default="", help="仅展开并采集指定评论 cid 的楼中楼子回复")
     p.add_argument("--sort", choices=["hot", "time"], default="hot", help="评论排序方式（hot|time，默认 hot）")
     p.add_argument("--keep-page", action="store_true", default=False, help="结束后不停泊 work Tab")

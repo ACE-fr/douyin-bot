@@ -1365,6 +1365,27 @@ class TestQABugfixRegressions(unittest.TestCase):
         self.assertEqual(out, sentinel)
         m_cs.assert_called_once_with(fake_cdp)
 
+    def test_modal_reply_banner_satisfies_three_signals_and_notification_jump_fallback(self):
+        """Regression: modal reply banner satisfies check_three_signals without focus_class, and buried cid falls back to notification jump."""
+        # 1. check_three_signals still rejects missing focus_class on regular page
+        self.assertFalse(dc.check_three_signals({"focus_class": False, "draft_mounted": True, "active_focused": True}))
+        # 2. check_three_signals accepts modal reply_banner + draft_mounted + active_focused
+        self.assertTrue(dc.check_three_signals({
+            "focus_class": False,
+            "reply_banner": "回复@测试好友: @测试账号",
+            "in_modal": True,
+            "draft_mounted": True,
+            "active_focused": True,
+        }))
+        # 3. Still rejects if active_focused or draft_mounted is False even with reply_banner
+        self.assertFalse(dc.check_three_signals({
+            "focus_class": False,
+            "reply_banner": "回复@测试好友: @测试账号",
+            "in_modal": True,
+            "draft_mounted": True,
+            "active_focused": False,
+        }))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

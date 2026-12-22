@@ -2230,6 +2230,19 @@ def verify_comment_like_persistence(
             budget=budget,
             page_type=reload_page_type,
         )
+        if not find_res.get("found") and not find_res.get("timed_out") and target_cid and not budget.expired():
+            try:
+                import douyin_browse as _dbrowse
+                jres = _dbrowse.jump_to_comment_via_notification(
+                    cdp, net, aweme_id=aweme_id, target_cid=target_cid, budget=budget
+                )
+            except Exception:
+                jres = {"jumped": False}
+            if jres.get("jumped"):
+                reload_page_type = dc.detect_page_type(cdp) or "modal"
+                find_res = dc.scroll_and_find_comment_item(
+                    cdp, net, aweme_id=aweme_id, query=target_cid, budget=budget, page_type=reload_page_type
+                )
         net.collect(cdp)
         if not target_cid and isinstance(find_res.get("target_comment"), dict):
             target_cid = str(find_res["target_comment"].get("cid") or "").strip()
@@ -2641,11 +2654,41 @@ def run_comment_like(
         page_type = dc.detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
         panel_info = dc.expand_comment_section(cdp, net, page_type, budget=budget)
 
-        # 7. Find & tag target comment item (scrolling comment list if needed)
+        # 7. Find & tag target comment item (scrolling comment list, then notification jump fallback for buried cids)
         query = cid_opt or match_opt
-        find_res = dc.scroll_and_find_comment_item(
-            cdp, net, aweme_id=aweme_id, query=query, budget=budget, page_type=page_type
+        est_total = max(
+            (int(p.get("total") or 0) for p in (getattr(net, "comment_lists", None) or []) if isinstance(p, dict)),
+            default=0,
         )
+        if cid_opt and est_total > 60:
+            find_res = dc.scroll_and_find_comment_item(
+                cdp, net, aweme_id=aweme_id, query=query, max_scrolls=0, budget=budget, page_type=page_type
+            )
+        else:
+            find_res = dc.scroll_and_find_comment_item(
+                cdp, net, aweme_id=aweme_id, query=query, budget=budget, page_type=page_type
+            )
+        if not find_res.get("found") and not find_res.get("timed_out") and not budget.expired():
+            try:
+                import douyin_browse as _dbrowse
+                jump_res = _dbrowse.jump_to_comment_via_notification(
+                    cdp,
+                    net,
+                    aweme_id=aweme_id,
+                    target_cid=cid_opt or "",
+                    author_hint="" if cid_opt else match_opt,
+                    budget=budget,
+                )
+            except Exception as _jexc:
+                jump_res = {"jumped": False, "reason": f"jump_exception:{repr(_jexc)[:100]}"}
+            if jump_res.get("jumped"):
+                cur_url = str(jump_res.get("url") or cur_url)
+                page_type = dc.detect_page_type(cdp) or str(jump_res.get("page_type") or "modal")
+                playback = dc.read_and_stop_playback(cdp)
+                find_res = dc.scroll_and_find_comment_item(
+                    cdp, net, aweme_id=aweme_id, query=query, max_scrolls=3, budget=budget, page_type=page_type
+                )
+            find_res["notification_jump"] = jump_res
         if not find_res.get("found"):
             is_to = bool(find_res.get("timed_out"))
             diag = cdpmod.capture_failure_diag(

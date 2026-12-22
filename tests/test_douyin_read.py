@@ -2861,6 +2861,73 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
         cdp2.click_point.assert_called_once_with(1046.0, 558.0)
         self.assertEqual(info["clicked"], 1)
 
+    def test_comments_cli_cid_flag_and_notification_jump_fallback(self):
+        """Regression: `comments --cid <cid>` falls back to notification jump when buried in huge hot post."""
+        p = argparse.ArgumentParser()
+        sub = p.add_subparsers(dest="cmd", required=True)
+        dread.register_read_subparsers(sub)
+        ns = p.parse_args(["comments", "7000000000000000950", "--cid", "7000000000000000951", "--limit", "20"])
+        self.assertEqual(ns.cid, "7000000000000000951")
+
+        aid = "7000000000000000950"
+        target_cid = "7000000000000000951"
+        note_url = f"https://www.douyin.com/note/{aid}"
+        modal_url = f"https://www.douyin.com/user/self?modal_id={aid}"
+        budget = dread.ReadBudget(timeout_s=25.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        # Hot post has 789 total comments; initial page has 1 unrelated hot comment
+        net.comment_lists.append({
+            "status_code": 0, "total": 789, "cursor": 10, "has_more": 1,
+            "comments": [{"cid": "7000000000000000101", "aweme_id": aid, "text": "热门评论1", "reply_comment_total": 0, "user": {"nickname": "路人甲"}}],
+        })
+        net.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        def fake_jump(cdp, net_arg, *, aweme_id, target_cid="", author_hint="", budget=None):
+            net_arg.comment_lists.clear()
+            net_arg.comment_list_meta.clear()
+            net_arg.comment_lists.append({
+                "status_code": 0, "total": 789, "cursor": 10, "has_more": 1,
+                "comments": [
+                    {"cid": target_cid, "aweme_id": aweme_id, "text": "@测试接收者", "reply_comment_total": 0, "user": {"nickname": "测试艾特好友"}},
+                    {"cid": "7000000000000000101", "aweme_id": aweme_id, "text": "热门评论1", "reply_comment_total": 0, "user": {"nickname": "路人甲"}},
+                ],
+            })
+            net_arg.comment_list_meta.append({"aweme_id": aweme_id, "cursor": "0"})
+            return {"jumped": True, "url": modal_url, "page_type": "modal", "category": "at"}
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasArticleDom" in expr:
+                return {"url": note_url, "ready_state": "complete", "has_note_detail": True}
+            if "hasCaptchaText" in expr:
+                return {"url": note_url, "title": "热门图文 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return note_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 2, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        import douyin_browse as _dbrowse
+        args = argparse.Namespace(target=aid, limit=20, cid=target_cid, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(dread, "_open_note_comments_tab", return_value={"clicked": True, "label": "评论(789)"}), \
+             mock.patch.object(dread, "_scroll_visible_comment_list", return_value={"ok": True, "moved": True, "reached_edge": False}), \
+             mock.patch.object(_dbrowse, "jump_to_comment_via_notification", side_effect=fake_jump) as m_jump, \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            res, code = dread._read_comments_on_page(fake_cdp, net, args, note_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        m_jump.assert_called_once()
+        self.assertEqual(res["comments"][0]["cid"], target_cid)
+        self.assertEqual(res["comments"][0]["author"], "测试艾特好友")
+        self.assertTrue(res["meta"]["notification_jump"]["jumped"])
+
 
 if __name__ == "__main__":
     unittest.main()
