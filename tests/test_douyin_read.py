@@ -2643,6 +2643,224 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
         self.assertEqual(ns_a.audio, "auto")
         self.assertEqual(ns_a.audio_max_sec, 300)
 
+    def test_comments_scroll_does_not_abort_mid_list_on_tall_image_comments(self):
+        """Regression: tall Page-1 comments needing >2 scroll steps to hit bottom sentinel must still load Page 2."""
+        aid = "7000000000000000930"
+        note_url = f"https://www.douyin.com/note/{aid}"
+        budget = dread.ReadBudget(timeout_s=25.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+
+        # Page 1: 10 items, total=13, has_more=1
+        p1_comments = [
+            {
+                "cid": f"70000000000000093{i:02d}",
+                "aweme_id": aid,
+                "text": "" if i % 2 == 1 else f"第一页评论{i}",
+                "reply_comment_total": 0,
+                "user": {"nickname": f"测试用户{i}", "sec_uid": f"MS4wLjAB_u{i}"},
+            }
+            for i in range(10)
+        ]
+        net.comment_lists.append({"status_code": 0, "total": 13, "cursor": 10, "has_more": 1, "comments": p1_comments})
+        net.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        scroll_calls = {"n": 0}
+
+        def fake_scroll(cdp, delta_y=900):
+            scroll_calls["n"] += 1
+            if scroll_calls["n"] == 1:
+                return {"ok": True, "moved": True, "scroll_top_before": 0, "scroll_top_after": 900, "max_top": 2400, "reached_edge": False}
+            if scroll_calls["n"] == 2:
+                return {"ok": True, "moved": True, "scroll_top_before": 900, "scroll_top_after": 1800, "max_top": 2400, "reached_edge": False}
+            # Round 3 reaches bottom sentinel and triggers Page 2 XHR with @mention comment!
+            net.comment_lists.append({
+                "status_code": 0,
+                "total": 13,
+                "cursor": 20,
+                "has_more": 0,
+                "comments": [
+                    {"cid": "7000000000000009310", "aweme_id": aid, "text": "第二页普通评论", "reply_comment_total": 0, "user": {"nickname": "用户十"}},
+                    {"cid": "7000000000000009311", "aweme_id": aid, "text": "@测试接收者", "reply_comment_total": 1, "user": {"nickname": "测试艾特者", "sec_uid": "MS4wLjAB_at"}},
+                ],
+            })
+            net.comment_list_meta.append({"aweme_id": aid, "cursor": "10"})
+            return {"ok": True, "moved": True, "scroll_top_before": 1800, "scroll_top_after": 2400, "max_top": 2400, "reached_edge": True}
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasArticleDom" in expr:
+                return {"url": note_url, "ready_state": "complete", "has_note_detail": True}
+            if "hasCaptchaText" in expr:
+                return {"url": note_url, "title": "高图评论翻页测试 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return note_url
+            if "found_visible_list" in expr:
+                return {"found_visible_list": True, "total_dom_items": 10 + (2 if scroll_calls["n"] >= 3 else 0), "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        args = argparse.Namespace(target=aid, limit=30, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
+        with mock.patch.object(dread, "_open_note_comments_tab", return_value={"clicked": True, "label": "评论(13)"}), \
+             mock.patch.object(dread, "_scroll_visible_comment_list", side_effect=fake_scroll), \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            res, code = dread._read_comments_on_page(fake_cdp, net, args, note_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(scroll_calls["n"], 3)
+        self.assertEqual(res["returned_top_level"], 12)
+        self.assertFalse(res["has_more"])
+        cids = [c["cid"] for c in res["comments"]]
+        self.assertIn("7000000000000009311", cids)
+        at_c = [c for c in res["comments"] if c["cid"] == "7000000000000009311"][0]
+        self.assertEqual(at_c["author"], "测试艾特者")
+        self.assertEqual(at_c["reply_count"], 1)
+
+    def test_extract_hot_comments_supplements_missing_dom_fiber_cid(self):
+        """Defense-in-depth: Fiber-backed DOM comments absent from XHR are safely merged by exact cid."""
+        aid = "7000000000000000935"
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        net.comment_lists.append({
+            "status_code": 0,
+            "total": 2,
+            "cursor": 1,
+            "has_more": 0,
+            "comments": [
+                {
+                    "cid": "7000000000000009351",
+                    "aweme_id": aid,
+                    "text": "XHR评论1",
+                    "digg_count": 5,
+                    "reply_comment_total": 0,
+                    "create_time": 1700000100,
+                    "ip_label": "北京",
+                    "user": {"nickname": "作者甲", "sec_uid": "MS4wLjAB_a1"},
+                },
+            ],
+        })
+        net.comment_list_meta.append({"aweme_id": aid, "cursor": "0"})
+
+        dom_snapshot = {
+            "found_visible_list": True,
+            "total_dom_items": 3,
+            "empty_hint": False,
+            "restricted_text": "",
+            "panel_text": "",
+            "items": [
+                # Duplicate cid already in XHR -> must NOT overwrite or duplicate
+                {
+                    "cid": "7000000000000009351",
+                    "author": "重复DOM",
+                    "sec_uid": "MS4wLjAB_a1",
+                    "text": "被忽略",
+                    "digg_count": 999,
+                    "reply_count": 0,
+                    "create_time": 0,
+                    "ip_label": "",
+                    "is_author": False,
+                    "replies": [],
+                    "source": "dom_fiber",
+                },
+                # Missing from XHR but has exact Fiber cid -> MUST be supplemented
+                {
+                    "cid": "7000000000000009352",
+                    "author": "艾特评论者",
+                    "sec_uid": "MS4wLjAB_work_owner",
+                    "text": "@测试接收者",
+                    "digg_count": 1,
+                    "reply_count": 2,
+                    "create_time": 1700000200,
+                    "ip_label": "江苏",
+                    "is_author": False,
+                    "replies": [],
+                    "source": "dom_fiber",
+                },
+                # Plain DOM item without cid -> must NOT be injected alongside XHR
+                {
+                    "cid": "",
+                    "author": "无cid噪声",
+                    "text": "无cid文本",
+                    "is_author": False,
+                    "replies": [],
+                    "source": "dom",
+                },
+            ],
+        }
+        detail_obj = {"author": {"sec_uid": "MS4wLjAB_work_owner", "uid": "999"}}
+        with mock.patch.object(dread, "_read_dom_comments_snapshot", return_value=dom_snapshot):
+            comments, meta = dread.extract_hot_comments(fake_cdp, net, aid, limit=20, detail_obj=detail_obj)
+
+        self.assertEqual(meta["source"], "xhr+dom_fiber")
+        self.assertEqual(meta["dom_supplemented_count"], 1)
+        self.assertEqual(meta["returned_top_level"], 2)
+        self.assertEqual([c["cid"] for c in comments], ["7000000000000009351", "7000000000000009352"])
+        self.assertEqual(comments[0]["text"], "XHR评论1")
+        self.assertEqual(comments[1]["author"], "艾特评论者")
+        self.assertEqual(comments[1]["text"], "@测试接收者")
+        self.assertEqual(comments[1]["reply_count"], 2)
+        self.assertEqual(comments[1]["ip_label"], "江苏")
+        self.assertTrue(comments[1]["is_author"])
+
+        # Pure DOM Fiber fallback when XHR list is empty
+        net_empty = dread.NetworkCapture()
+        with mock.patch.object(dread, "_read_dom_comments_snapshot", return_value=dom_snapshot):
+            dom_only, dom_meta = dread.extract_hot_comments(fake_cdp, net_empty, aid, limit=20, detail_obj=detail_obj)
+        self.assertEqual(dom_meta["source"], "dom_fiber")
+        self.assertEqual(dom_only[1]["cid"], "7000000000000009352")
+        self.assertEqual(dom_only[1]["reply_count"], 2)
+
+    def test_network_capture_skips_preflight_and_offscreen_reply_expand_relocates(self):
+        """Regression: CORS Preflight is ignored and offscreen reply-expand re-locates after layout settle."""
+        net = dread.NetworkCapture()
+        fake_cdp = mock.MagicMock()
+        reply_url = "https://www-hj.douyin.com/aweme/v1/web/comment/list/reply/?item_id=7000000000000000940&comment_id=7000000000000009401"
+        fake_cdp.events = [
+            {"method": "Network.responseReceived", "params": {"requestId": "preflight_1", "type": "Preflight", "response": {"url": reply_url, "status": 200}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "preflight_1"}},
+            {"method": "Network.responseReceived", "params": {"requestId": "xhr_1", "type": "XHR", "response": {"url": reply_url, "status": 200}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "xhr_1"}},
+        ]
+        fake_cdp.call.return_value = {
+            "body": json.dumps({"status_code": 0, "has_more": 0, "comments": [{"cid": "7000000000000009402", "reply_id": "7000000000000009401", "text": "楼中楼回复", "user": {"nickname": "回复者"}}]}),
+            "base64Encoded": False,
+        }
+        net.collect(fake_cdp)
+        # Preflight requestId must NEVER be fetched via Network.getResponseBody
+        fake_cdp.call.assert_called_once_with("Network.getResponseBody", {"requestId": "xhr_1"}, timeout=4.0)
+        self.assertEqual(len(net.comment_replies), 1)
+
+        # Offscreen button triggers a post-scroll re-locate before clicking settled coordinates
+        net2 = dread.NetworkCapture()
+        cdp2 = mock.MagicMock()
+        cdp2.events = []
+        locs = [
+            {"found": True, "label": "展开1条回复", "was_offscreen": True, "x": 1040.0, "y": 420.0},
+            {"found": True, "label": "展开1条回复", "was_offscreen": False, "x": 1046.0, "y": 558.0},
+        ]
+        def fake_click(x, y):
+            net2.comment_replies.append({"status_code": 0, "has_more": 0, "comments": [{"cid": "7000000000000009402"}]})
+            net2.comment_reply_meta.append({"item_id": "7000000000000000940", "comment_id": "7000000000000009401"})
+        cdp2.click_point.side_effect = fake_click
+        with mock.patch.object(dread, "_locate_expand_reply_button", side_effect=locs) as m_loc, \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            info = dread._find_and_click_expand_reply_buttons(
+                cdp2,
+                net2,
+                budget=dread.ReadBudget(timeout_s=15.0, heartbeat_s=0.0),
+                target_comments=[{"cid": "7000000000000009401", "author": "测试者", "text": "@测试", "reply_count": 1}],
+                max_threads=5,
+            )
+        self.assertEqual(m_loc.call_count, 2)
+        cdp2.click_point.assert_called_once_with(1046.0, 558.0)
+        self.assertEqual(info["clicked"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

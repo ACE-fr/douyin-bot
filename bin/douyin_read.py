@@ -383,6 +383,8 @@ class NetworkCapture:
             m = ev.get("method")
             params = ev.get("params") or {}
             if m == "Network.responseReceived":
+                if params.get("type") == "Preflight":
+                    continue
                 rid = params.get("requestId")
                 resp = params.get("response") or {}
                 url = resp.get("url") or ""
@@ -1209,6 +1211,40 @@ def _read_dom_comments_snapshot(cdp: CDPClient, limit: int = 20) -> Dict[str, An
                 items: [],
             }};
         }}
+        const readFiberComment = (el) => {{
+            try {{
+                const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+                if (!key) return null;
+                let cur = el[key];
+                for (let d = 0; d < 14 && cur; d++) {{
+                    const p = cur.memoizedProps || cur.pendingProps || cur;
+                    const ci = p && (p.commentInfo || p.comment || p.data);
+                    if (ci && typeof ci === 'object' && ci.cid) {{
+                        const u = (ci.user && typeof ci.user === 'object') ? ci.user : {{}};
+                        return {{
+                            cid: String(ci.cid),
+                            author: String(u.nickname || '').trim().slice(0, 60),
+                            sec_uid: String(u.sec_uid || '').trim(),
+                            uid: String(u.uid || '').trim(),
+                            has_text: ci.text !== undefined && ci.text !== null,
+                            text: (ci.text !== undefined && ci.text !== null) ? String(ci.text).slice(0, 500) : '',
+                            digg_count: typeof ci.digg_count === 'number' ? ci.digg_count : null,
+                            reply_count: typeof ci.reply_comment_total === 'number'
+                                ? ci.reply_comment_total
+                                : (typeof ci.reply_count === 'number' ? ci.reply_count : null),
+                            create_time: typeof ci.create_time === 'number' ? ci.create_time : 0,
+                            ip_label: String(ci.ip_label || '').trim(),
+                            reply_id: String(ci.reply_id || '').trim(),
+                            reply_to_reply_id: String(ci.reply_to_reply_id || '0').trim(),
+                            reply_to_username: String(ci.reply_to_username || '').trim(),
+                            is_author: Boolean(ci.is_author || ci.label_type === 1),
+                        }};
+                    }}
+                    cur = cur.return;
+                }}
+            }} catch (e) {{}}
+            return null;
+        }};
         const list = lists[0];
         const txtAll = (list.innerText || '');
         const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(txtAll);
@@ -1225,41 +1261,50 @@ def _read_dom_comments_snapshot(cdp: CDPClient, limit: int = 20) -> Dict[str, An
         }});
         const parsed = [];
         for (const it of topItems.slice(0, limit)) {{
+            const fi = readFiberComment(it);
             const clone = it.cloneNode(true);
             clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
             const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
             const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多回复|收起|留下你的精彩评论吧)$/.test(l));
-            if (!cleaned.length) continue;
-            const author = cleaned[0].slice(0, 60);
-            const rest = cleaned.slice(1).join(' ').slice(0, 260);
-            const isAuthor = lines.includes('作者');
+            if (!cleaned.length && !fi) continue;
+            const domAuthor = cleaned.length ? cleaned[0].slice(0, 60) : '';
+            const domRest = cleaned.length ? cleaned.slice(1).join(' ').slice(0, 260) : '';
+            const isAuthor = lines.includes('作者') || Boolean(fi && fi.is_author);
             // Extract visible nested replies if already expanded in DOM
             const subNodes = [...it.querySelectorAll('[data-e2e="comment-item"]')];
             const subReplies = [];
             for (const sn of subNodes.slice(0, 20)) {{
+                const sfi = readFiberComment(sn);
                 const slines = (sn.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
                 const sclean = slines.filter(l => !/^(分享|回复|\\.\\.\\.|收起)$/.test(l));
-                if (!sclean.length) continue;
+                if (!sclean.length && !sfi) continue;
                 subReplies.push({{
-                    cid: '',
-                    reply_id: '',
-                    reply_to_reply_id: '0',
-                    reply_to_username: '',
-                    author: sclean[0].slice(0, 60),
-                    sec_uid: '',
-                    text: (sclean.slice(1).join(' ') || sclean[0]).slice(0, 260),
-                    digg_count: null,
-                    create_time: 0,
-                    ip_label: '',
-                    is_author: slines.includes('作者'),
+                    cid: sfi ? sfi.cid : '',
+                    reply_id: sfi ? (sfi.reply_id || (fi ? fi.cid : '')) : (fi ? fi.cid : ''),
+                    reply_to_reply_id: sfi ? (sfi.reply_to_reply_id || '0') : '0',
+                    reply_to_username: sfi ? sfi.reply_to_username : '',
+                    author: (sfi && sfi.author) ? sfi.author : (sclean.length ? sclean[0].slice(0, 60) : ''),
+                    sec_uid: sfi ? sfi.sec_uid : '',
+                    text: (sfi && sfi.has_text) ? sfi.text : ((sclean.slice(1).join(' ') || (sclean[0] || '')).slice(0, 260)),
+                    digg_count: sfi ? sfi.digg_count : null,
+                    create_time: sfi ? sfi.create_time : 0,
+                    ip_label: sfi ? sfi.ip_label : '',
+                    is_author: slines.includes('作者') || Boolean(sfi && sfi.is_author),
                 }});
             }}
             parsed.push({{
-                author,
-                text: rest || cleaned[0].slice(0, 260),
+                cid: fi ? fi.cid : '',
+                author: (fi && fi.author) ? fi.author : domAuthor,
+                sec_uid: fi ? fi.sec_uid : '',
+                uid: fi ? fi.uid : '',
+                text: (fi && fi.has_text) ? fi.text : (domRest || domAuthor.slice(0, 260)),
+                digg_count: fi ? fi.digg_count : null,
+                reply_count: (fi && fi.reply_count !== null) ? fi.reply_count : subReplies.length,
+                create_time: fi ? fi.create_time : 0,
+                ip_label: fi ? fi.ip_label : '',
                 is_author: isAuthor,
                 replies: subReplies,
-                source: 'dom',
+                source: fi ? 'dom_fiber' : 'dom',
             }});
         }}
         return {{
@@ -1273,6 +1318,124 @@ def _read_dom_comments_snapshot(cdp: CDPClient, limit: int = 20) -> Dict[str, An
     }})()""") or {}
 
 
+def _normalize_dom_comment_item(
+    it: Dict[str, Any],
+    *,
+    work_author_sec_uid: str = "",
+    work_author_uid: str = "",
+) -> Dict[str, Any]:
+    cid = str(it.get("cid") or "").strip()
+    if cid == "0":
+        cid = ""
+    sec_uid = str(it.get("sec_uid") or "").strip()
+    uid = str(it.get("uid") or "").strip()
+    is_author = bool(it.get("is_author"))
+    if not is_author and work_author_sec_uid and sec_uid and sec_uid == work_author_sec_uid:
+        is_author = True
+    if not is_author and work_author_uid and uid and uid == work_author_uid:
+        is_author = True
+    raw_replies = it.get("replies") or []
+    replies: List[Dict[str, Any]] = []
+    for r in raw_replies:
+        if not isinstance(r, dict):
+            continue
+        r_sec = str(r.get("sec_uid") or "").strip()
+        r_is_author = bool(r.get("is_author")) or bool(work_author_sec_uid and r_sec and r_sec == work_author_sec_uid)
+        replies.append({
+            "cid": "" if str(r.get("cid") or "").strip() == "0" else str(r.get("cid") or "").strip(),
+            "reply_id": str(r.get("reply_id") or cid or "").strip(),
+            "reply_to_reply_id": str(r.get("reply_to_reply_id") or "0").strip() or "0",
+            "reply_to_username": cdpmod.sanitize_surrogates(str(r.get("reply_to_username") or "")),
+            "author": cdpmod.sanitize_surrogates(str(r.get("author") or "")),
+            "sec_uid": r_sec,
+            "text": cdpmod.sanitize_surrogates(str(r.get("text") or "")),
+            "digg_count": _safe_int(r.get("digg_count"), 0) if r.get("digg_count") is not None else None,
+            "create_time": _safe_int(r.get("create_time"), 0),
+            "ip_label": cdpmod.sanitize_surrogates(str(r.get("ip_label") or "")),
+            "is_author": r_is_author,
+        })
+    raw_rc = it.get("reply_count")
+    reply_count = max(len(replies), _safe_int(raw_rc, 0) if raw_rc is not None else 0)
+    raw_digg = it.get("digg_count")
+    return {
+        "cid": cid,
+        "author": cdpmod.sanitize_surrogates(str(it.get("author") or "")),
+        "sec_uid": sec_uid,
+        "text": cdpmod.sanitize_surrogates(str(it.get("text") or "")),
+        "digg_count": _safe_int(raw_digg, 0) if raw_digg is not None else None,
+        "reply_count": reply_count,
+        "create_time": _safe_int(it.get("create_time"), 0),
+        "ip_label": cdpmod.sanitize_surrogates(str(it.get("ip_label") or "")),
+        "is_author": is_author,
+        "replies": replies,
+    }
+
+
+def supplement_comments_with_dom_fiber(
+    xhr_comments: List[Dict[str, Any]],
+    dom_items: List[Dict[str, Any]],
+    *,
+    limit: int,
+    replies_of: str = "",
+    work_author_sec_uid: str = "",
+    work_author_uid: str = "",
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Supplement XHR comments with any missing Fiber-backed DOM comments (identified by exact cid)
+    and any expanded Fiber-backed sub-replies absent from XHR replies.
+    Never overwrites XHR comments and never injects fuzzy text-only DOM items without a cid.
+    """
+    merged = list(xhr_comments)
+    by_cid: Dict[str, Dict[str, Any]] = {}
+    for c in merged:
+        cid_k = str(c.get("cid") or "").strip()
+        if cid_k:
+            by_cid[cid_k] = c
+    rcid_str = str(replies_of or "").strip()
+    supplemented = 0
+    for raw_it in dom_items or []:
+        if not isinstance(raw_it, dict):
+            continue
+        cid = str(raw_it.get("cid") or "").strip()
+        if not cid or cid == "0":
+            continue
+        if cid in by_cid:
+            # Merge any expanded Fiber-backed sub-replies not yet attached from XHR
+            norm_it = _normalize_dom_comment_item(
+                raw_it,
+                work_author_sec_uid=work_author_sec_uid,
+                work_author_uid=work_author_uid,
+            )
+            dom_sub = [r for r in (norm_it.get("replies") or []) if r.get("cid")]
+            if dom_sub:
+                target_c = by_cid[cid]
+                existing_r = list(target_c.get("replies") or [])
+                seen_rcids = {str(r.get("cid") or "").strip() for r in existing_r if r.get("cid")}
+                added_r = False
+                for r in dom_sub:
+                    if r["cid"] not in seen_rcids:
+                        seen_rcids.add(r["cid"])
+                        existing_r.append(r)
+                        added_r = True
+                if added_r:
+                    target_c["replies"] = existing_r
+                    if len(existing_r) > int(target_c.get("reply_count") or 0):
+                        target_c["reply_count"] = len(existing_r)
+            continue
+        is_target_reply = bool(rcid_str and cid == rcid_str)
+        if len(merged) >= max(0, int(limit)) and not is_target_reply:
+            continue
+        norm_new = _normalize_dom_comment_item(
+            raw_it,
+            work_author_sec_uid=work_author_sec_uid,
+            work_author_uid=work_author_uid,
+        )
+        by_cid[cid] = norm_new
+        merged.append(norm_new)
+        supplemented += 1
+    return merged, supplemented
+
+
 def extract_hot_comments(
     cdp: CDPClient,
     net: NetworkCapture,
@@ -1282,7 +1445,7 @@ def extract_hot_comments(
     replies_of: str = "",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     net.collect(cdp)
-    dom_res = _read_dom_comments_snapshot(cdp, limit=max(limit, 10))
+    dom_res = _read_dom_comments_snapshot(cdp, limit=max(limit, 20))
 
     dom_first_text = ""
     if dom_res.get("items"):
@@ -1312,16 +1475,34 @@ def extract_hot_comments(
     )
 
     if xhr_comments:
-        return xhr_comments, {
-            "source": "xhr",
+        merged_comments, dom_sup = supplement_comments_with_dom_fiber(
+            xhr_comments,
+            dom_res.get("items") or [],
+            limit=limit,
+            replies_of=replies_of,
+            work_author_sec_uid=work_author_sec_uid,
+            work_author_uid=work_author_uid,
+        )
+        target_replies = merge_meta["target_replies"]
+        if replies_of and not target_replies:
+            rcid_str = str(replies_of)
+            for c in merged_comments:
+                if str(c.get("cid") or "") == rcid_str:
+                    target_replies = list(c.get("replies") or [])
+                    break
+        attached_threads = sum(1 for c in merged_comments if c.get("replies"))
+        attached_replies = sum(len(c.get("replies") or []) for c in merged_comments)
+        return merged_comments, {
+            "source": "xhr+dom_fiber" if dom_sup > 0 else "xhr",
             "xhr_total": merge_meta["xhr_total"],
             "xhr_captured_count": merge_meta["xhr_captured_count"],
-            "returned_top_level": merge_meta["returned_top_level"],
+            "dom_supplemented_count": dom_sup,
+            "returned_top_level": len(merged_comments),
             "xhr_has_more": merge_meta["xhr_has_more"],
             "has_more": merge_meta["has_more"],
-            "reply_threads_attached": merge_meta["reply_threads_attached"],
-            "replies_attached": merge_meta["replies_attached"],
-            "target_replies": merge_meta["target_replies"],
+            "reply_threads_attached": attached_threads,
+            "replies_attached": attached_replies,
+            "target_replies": target_replies,
             "dom_visible_list": bool(dom_res.get("found_visible_list")),
             "dom_item_count": int(dom_res.get("total_dom_items") or 0),
             "comments_restricted": restricted,
@@ -1329,27 +1510,25 @@ def extract_hot_comments(
         }
 
     dom_items = [
-        {
-            "cid": "",
-            "author": cdpmod.sanitize_surrogates(it["author"]),
-            "sec_uid": "",
-            "text": cdpmod.sanitize_surrogates(it["text"]),
-            "digg_count": None,
-            "reply_count": len(it.get("replies") or []),
-            "create_time": 0,
-            "ip_label": "",
-            "is_author": bool(it.get("is_author")),
-            "replies": it.get("replies") or [],
-        }
+        _normalize_dom_comment_item(
+            it,
+            work_author_sec_uid=work_author_sec_uid,
+            work_author_uid=work_author_uid,
+        )
         for it in (dom_res.get("items") or [])[:limit]
     ]
     xhr_total = merge_meta["xhr_total"]
     dom_threads = sum(1 for it in dom_items if it.get("replies"))
     dom_replies = sum(len(it.get("replies") or []) for it in dom_items)
+    has_fiber_cid = any(bool(it.get("cid")) for it in dom_items)
+    dom_source = ("dom_fiber" if has_fiber_cid else "dom") if dom_items else (
+        "empty" if dom_res.get("empty_hint") or xhr_total == 0 else "none"
+    )
     return dom_items, {
-        "source": "dom" if dom_items else ("empty" if dom_res.get("empty_hint") or xhr_total == 0 else "none"),
+        "source": dom_source,
         "xhr_total": xhr_total,
         "xhr_captured_count": 0,
+        "dom_supplemented_count": 0,
         "returned_top_level": len(dom_items),
         "xhr_has_more": merge_meta["xhr_has_more"],
         "has_more": merge_meta["has_more"],
@@ -5415,11 +5594,18 @@ def _locate_expand_reply_button(
         }}
         if (!picked) return {{found: false, reason: 'expand_button_not_found'}};
 
+        const lr = list.getBoundingClientRect();
+        const rBefore = picked.target.getBoundingClientRect();
+        const wasOffscreen = (
+            rBefore.top < Math.max(0, lr.top)
+            || rBefore.bottom > Math.min(window.innerHeight || 720, lr.bottom)
+        );
         picked.target.scrollIntoView({{block: 'center', inline: 'nearest', behavior: 'instant'}});
         const r = picked.target.getBoundingClientRect();
         return {{
             found: true,
             label: picked.label,
+            was_offscreen: wasOffscreen,
             x: Math.round((r.left + r.width / 2) * 10) / 10,
             y: Math.round((r.top + r.height / 2) * 10) / 10,
         }};
@@ -5487,19 +5673,58 @@ def _find_and_click_expand_reply_buttons(
             if not loc.get("found"):
                 break
 
-            time.sleep(0.15)
-            cdp.click_point(float(loc["x"]), float(loc["y"]))
-            expanded_clicks += 1
-            if hint["cid"] and hint["cid"] not in matched_targets:
-                matched_targets.append(hint["cid"])
+            # When jumping from far away over lazy-loaded sticker/image comments, wait briefly for
+            # layout to settle and re-read the button coordinates before clicking.
+            if loc.get("was_offscreen"):
+                time.sleep(0.30)
+                cdp.pump_events(0.10)
+                loc2 = _locate_expand_reply_button(
+                    cdp,
+                    want_cid=hint["cid"],
+                    want_author=hint["author"],
+                    want_text=hint["text"],
+                    allow_more_only=(page_idx > 0),
+                )
+                if loc2.get("found"):
+                    loc = loc2
+            else:
+                time.sleep(0.15)
 
-            wait_dl = time.time() + budget.cap_timeout(2.5, floor_s=0.3)
             got_new_xhr = False
-            while time.time() < wait_dl and not budget.expired():
-                cdp.pump_events(0.20)
-                net.collect(cdp)
-                if len(net.comment_replies) > before_reply_cnt:
-                    got_new_xhr = True
+            for attempt in range(2):
+                if attempt > 0:
+                    # Retry once ONLY if the expand button is still present AND its coordinates shifted
+                    # (meaning lazy image layout pushed the button after attempt 0's scrollIntoView).
+                    loc_retry = _locate_expand_reply_button(
+                        cdp,
+                        want_cid=hint["cid"],
+                        want_author=hint["author"],
+                        want_text=hint["text"],
+                        allow_more_only=(page_idx > 0),
+                    )
+                    if not loc_retry.get("found"):
+                        break
+                    dx = abs(float(loc_retry["x"]) - float(loc["x"]))
+                    dy = abs(float(loc_retry["y"]) - float(loc["y"]))
+                    if dx < 3.0 and dy < 3.0:
+                        break
+                    loc = loc_retry
+                    time.sleep(0.15)
+
+                cdp.click_point(float(loc["x"]), float(loc["y"]))
+                expanded_clicks += 1
+                if hint["cid"] and hint["cid"] not in matched_targets:
+                    matched_targets.append(hint["cid"])
+
+                wait_s = 1.6 if attempt == 0 else 2.2
+                wait_dl = time.time() + budget.cap_timeout(wait_s, floor_s=0.3)
+                while time.time() < wait_dl and not budget.expired():
+                    cdp.pump_events(0.20)
+                    net.collect(cdp)
+                    if len(net.comment_replies) > before_reply_cnt:
+                        got_new_xhr = True
+                        break
+                if got_new_xhr or budget.expired():
                     break
 
             budget.maybe_heartbeat("comments_replies", f"expanded={expanded_clicks}")
@@ -5745,10 +5970,12 @@ def _read_comments_on_page(
     )
     restricted = bool(cmeta.get("comments_restricted"))
 
-    # Scroll the TRUE visible comment list container to load additional pages (fixes 7/45 /note/ stop!)
+    # Scroll the TRUE visible comment list container to load additional pages (fixes 7/45 /note/ stop
+    # and tall image/sticker comment lists where reaching the bottom sentinel takes >2 scroll steps!).
     scroll_rounds = 0
-    stagnant_rounds = 0
-    max_scroll_rounds = min(20, max(4, math.ceil(limit / 10) + 2))
+    edge_stagnant_rounds = 0
+    mid_scroll_no_new = 0
+    max_scroll_rounds = min(36, max(10, math.ceil(limit / 10) * 4 + 4))
     while not budget.expired() and not restricted and scroll_rounds < max_scroll_rounds:
         need_more_count = len(comments) < limit
         need_target_cid = bool(replies_of) and all(str(c.get("cid") or "") != replies_of for c in comments)
@@ -5760,24 +5987,42 @@ def _read_comments_on_page(
             break
 
         prev_n = max(len(comments), int(cmeta.get("xhr_captured_count") or 0))
+        before_cl_count = len(net.comment_lists)
         scroll_rounds += 1
         try:
-            sres = _scroll_visible_comment_list(cdp, delta_y=620)
+            sres = _scroll_visible_comment_list(cdp, delta_y=900)
         except Exception:
             sres = {"moved": False}
         cdp.pump_events(0.45)
         net.collect(cdp)
 
+        # Reaching the bottom sentinel is what triggers Douyin's next-page /comment/list/ XHR;
+        # wait briefly for that async XHR to land before declaring bottom-edge stagnation.
+        at_edge_or_stuck = bool(sres.get("reached_edge") or not sres.get("moved"))
+        if at_edge_or_stuck and len(net.comment_lists) == before_cl_count and not budget.expired():
+            settle_dl = time.time() + budget.cap_timeout(0.9, floor_s=0.1)
+            while time.time() < settle_dl and not budget.expired():
+                cdp.pump_events(0.25)
+                net.collect(cdp)
+                if len(net.comment_lists) > before_cl_count:
+                    break
+
         comments, cmeta = extract_hot_comments(
             cdp, net, actual_id, limit=limit, detail_obj=detail_obj, replies_of=replies_of
         )
         new_n = max(len(comments), int(cmeta.get("xhr_captured_count") or 0))
-        if new_n <= prev_n:
-            stagnant_rounds += 1
-            if stagnant_rounds >= 2 or (not sres.get("moved") and sres.get("reached_edge")):
+        if new_n > prev_n:
+            edge_stagnant_rounds = 0
+            mid_scroll_no_new = 0
+        elif at_edge_or_stuck:
+            edge_stagnant_rounds += 1
+            if edge_stagnant_rounds >= 2:
                 break
         else:
-            stagnant_rounds = 0
+            # Still actively scrolling down through tall already-loaded comments toward the bottom sentinel.
+            mid_scroll_no_new += 1
+            if mid_scroll_no_new >= 8:
+                break
         budget.maybe_heartbeat("comments_scroll", f"collected={len(comments)}/{limit} round={scroll_rounds}")
 
     # Expand sub-replies when --with-replies or --replies-of requested
@@ -5851,7 +6096,7 @@ def _read_comments_on_page(
     # Accurate has_more: True whenever XHR says has_more==1, buffered > returned, or pagination stopped early while short of expected count
     stopped_early = bool(
         budget.timed_out
-        or (scroll_rounds > 0 and (stagnant_rounds >= 2 or scroll_rounds >= max_scroll_rounds))
+        or (scroll_rounds > 0 and (edge_stagnant_rounds >= 2 or mid_scroll_no_new >= 8 or scroll_rounds >= max_scroll_rounds))
     )
     xhr_says_more = bool(cmeta.get("has_more") is True or cmeta.get("xhr_has_more") is True)
     expected_cap = min(limit, xhr_total) if isinstance(xhr_total, int) else min(limit, int(comment_count or 0))

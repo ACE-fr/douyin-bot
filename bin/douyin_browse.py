@@ -1164,11 +1164,56 @@ def _extract_notice_user(obj: Any) -> Dict[str, str]:
         obj = obj[0]
     if not isinstance(obj, dict):
         return {"nickname": "", "sec_uid": "", "unique_id": ""}
+    unique_id = str(obj.get("unique_id") or "").strip()
+    if not unique_id:
+        short_id = str(obj.get("short_id") or "").strip()
+        if short_id and short_id != "0":
+            unique_id = short_id
     return {
         "nickname": str(obj.get("nickname") or "").strip()[:60],
         "sec_uid": str(obj.get("sec_uid") or "").strip(),
-        "unique_id": str(obj.get("unique_id") or "").strip(),
+        "unique_id": unique_id,
     }
+
+
+def _extract_notice_schema_ids(schema_urls: List[Any]) -> Tuple[str, str]:
+    """
+    Extract (cid, aweme_id) from Douyin notice schema URLs such as:
+      aweme://aweme/detail/<aweme_id>?cid=<cid>
+    """
+    found_cid = ""
+    found_aweme_id = ""
+    for raw_url in schema_urls:
+        s = str(raw_url or "").strip()
+        if not s:
+            continue
+        try:
+            parsed = urllib.parse.urlparse(s)
+            qs = urllib.parse.parse_qs(parsed.query)
+        except Exception:
+            parsed = None
+            qs = {}
+        if not found_cid:
+            for key in ("cid", "comment_id", "real_cid"):
+                vals = qs.get(key) or []
+                cand = str(vals[0] if vals else "").strip()
+                if cand and cand != "0" and re.fullmatch(r"\d{10,25}", cand):
+                    found_cid = cand
+                    break
+        if not found_aweme_id:
+            m = re.search(r"aweme/detail/(\d{15,22})", s)
+            if m:
+                found_aweme_id = m.group(1)
+            else:
+                for key in ("aweme_id", "item_id", "gid"):
+                    vals = qs.get(key) or []
+                    cand = str(vals[0] if vals else "").strip()
+                    if cand and re.fullmatch(r"\d{15,22}", cand):
+                        found_aweme_id = cand
+                        break
+        if found_cid and found_aweme_id:
+            break
+    return found_cid, found_aweme_id
 
 
 def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1191,11 +1236,28 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(sub, dict):
         sub = {}
 
+    comment_obj = sub.get("comment") if isinstance(sub.get("comment"), dict) else {}
+    reply_comment_obj = sub.get("reply_comment") if isinstance(sub.get("reply_comment"), dict) else {}
+    level1_comment_obj = sub.get("level1_comment") if isinstance(sub.get("level1_comment"), dict) else {}
+    general_notice = raw.get("general_notice") if isinstance(raw.get("general_notice"), dict) else {}
+
+    schema_cid, schema_aweme_id = _extract_notice_schema_ids([
+        sub.get("schema_url"),
+        general_notice.get("schema_url"),
+        raw.get("schema_url"),
+    ])
+
     # Resolve sender user (preserve raw dict for follow_status/follower_status relation check)
+    # Note: Douyin type=45 ("at") stores sender under sub["user_info"] rather than sub["from_user"].
     user_src = (
         sub.get("from_user")
-        or (sub.get("comment") or {}).get("user")
+        or sub.get("user_info")
+        or sub.get("user")
+        or comment_obj.get("user")
+        or reply_comment_obj.get("user")
+        or level1_comment_obj.get("user")
         or raw.get("from_user")
+        or raw.get("user_info")
         or raw.get("user")
     )
     sender_dict = (
@@ -1228,11 +1290,11 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     relation_label = relation_label[:30]
 
     # Resolve content
-    comment_obj = sub.get("comment") if isinstance(sub.get("comment"), dict) else {}
     sub_title = (sub.get("title") or {}).get("title") if isinstance(sub.get("title"), dict) else ""
     content = str(
         sub.get("content")
         or comment_obj.get("text")
+        or general_notice.get("content")
         or sub_title
         or raw.get("content")
         or raw.get("title")
@@ -1248,13 +1310,18 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         or sub.get("aweme_id")
         or comment_obj.get("aweme_id")
         or raw.get("aweme_id")
+        or schema_aweme_id
         or ""
     ).strip()
     if aweme_id and not re.fullmatch(r"\d{15,22}", aweme_id):
         aweme_id = cdpmod.extract_aweme_id(aweme_id) or ""
-    if aweme_obj.get("aweme_type") == 163 or aweme_obj.get("article_info"):
+    if aweme_obj.get("aweme_type") in (151, 152, 160, 163) or aweme_obj.get("article_info"):
         work_kind = "article"
-    elif (aweme_obj.get("aweme_type") == 68) or bool(aweme_obj.get("images")):
+    elif (
+        aweme_obj.get("aweme_type") in (2, 68, 150)
+        or bool(aweme_obj.get("images"))
+        or aweme_obj.get("media_type") == 2
+    ):
         work_kind = "note"
     else:
         work_kind = "video"
@@ -1265,11 +1332,19 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     )
 
     # Resolve comment id (cid)
+    # Note: Douyin type=45 ("at") puts comment cid in schema_url (?cid=...) rather than sub["cid"].
+    at_fallback_cid = (
+        (reply_comment_obj.get("cid") or level1_comment_obj.get("cid") or "")
+        if ntype == "at" else ""
+    )
     raw_cid = str(
         comment_obj.get("cid")
         or sub.get("real_cid")
         or sub.get("cid")
+        or sub.get("comment_id")
         or raw.get("cid")
+        or schema_cid
+        or at_fallback_cid
         or ""
     ).strip()
     cid = "" if raw_cid == "0" else raw_cid
@@ -1280,8 +1355,6 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     extra_fields: Dict[str, Any] = {}
     if ntype == "comment":
         comment_type = sub.get("comment_type")
-        reply_comment_obj = sub.get("reply_comment") if isinstance(sub.get("reply_comment"), dict) else {}
-        level1_comment_obj = sub.get("level1_comment") if isinstance(sub.get("level1_comment"), dict) else {}
         raw_reply_id = str(comment_obj.get("reply_id") or "").strip()
         is_reply = (
             comment_type == 2
@@ -1348,7 +1421,13 @@ def parse_notice_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         action_label = "回关了你" if relation_label in ("朋友", "互相关注") else "关注了你"
     elif ntype == "at":
         subtype = "at_mention"
-        action_label = "@了你"
+        at_sub_type = sub.get("sub_type")
+        if cid or at_sub_type in (2, 7):
+            action_label = "在评论中@了你"
+        elif at_sub_type == 1:
+            action_label = "在作品中@了你"
+        else:
+            action_label = "@了你"
     else:
         subtype = "other"
         action_label = str(sub_title or raw.get("title") or "").strip()[:60]

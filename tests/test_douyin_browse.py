@@ -2601,6 +2601,97 @@ class TestFeedBrowseAndHotboard(unittest.TestCase):
         self.assertEqual(res_lv["items"][0]["type"], "live")
         self.assertEqual(res_lv["skipped_lives"], 0)
 
+    def test_notifications_at_real_schema_user_info_and_schema_url_cid(self):
+        """Regression: real Douyin type=45 ('at') puts sender in at.user_info and comment cid in schema_url."""
+        payloads = [{
+            "status_code": 0,
+            "notice_list_v2": [
+                {
+                    "nid": 7000000000000000900,
+                    "nid_str": "7000000000000000900",
+                    "type": 45,
+                    "create_time": 1700020001,
+                    "has_read": False,
+                    "at": {
+                        "content": "@测试接收者",
+                        "title": "",
+                        "schema_url": "aweme://aweme/detail/7000000000000000901?cid=7000000000000000902",
+                        "sub_type": 2,
+                        "label_text": "朋友",
+                        "user_info": {
+                            "uid": "1000000001",
+                            "nickname": "测试艾特好友",
+                            "sec_uid": "MS4wLjAB_at_friend",
+                            "unique_id": "",
+                            "short_id": "88001234",
+                            "follow_status": 2,
+                            "follower_status": 1,
+                        },
+                        "reply_comment": {"reply_comment": None},
+                        "level1_comment": {"reply_comment": None},
+                        "aweme": {
+                            "aweme_id": "7000000000000000901",
+                            "media_type": 2,
+                        },
+                    },
+                    "general_notice": {
+                        "content": "@测试接收者",
+                        "schema_url": "aweme://aweme/detail/7000000000000000901?cid=7000000000000000902",
+                    },
+                },
+                {
+                    "nid_str": "7000000000000000910",
+                    "type": 45,
+                    "create_time": 1700020002,
+                    "has_read": True,
+                    "at": {
+                        "content": "作品里提到了你",
+                        "sub_type": 1,
+                        "user_info": {
+                            "nickname": "测试作品艾特者",
+                            "sec_uid": "MS4wLjAB_at_work",
+                            "unique_id": "work_at_handle",
+                            "follow_status": 1,
+                            "follower_status": 0,
+                        },
+                    },
+                    "general_notice": {
+                        "schema_url": "aweme://aweme/detail/7000000000000000911",
+                    },
+                },
+            ],
+        }]
+
+        res = dbrowse.extract_notifications_from_payloads(payloads, category="at", limit=10)
+        self.assertEqual(len(res["items"]), 2)
+
+        it0 = res["items"][0]
+        self.assertEqual(it0["type"], "at")
+        self.assertEqual(it0["subtype"], "at_mention")
+        self.assertEqual(it0["action_label"], "在评论中@了你")
+        self.assertEqual(it0["relation_label"], "朋友")
+        self.assertEqual(it0["from_user"]["nickname"], "测试艾特好友")
+        self.assertEqual(it0["from_user"]["sec_uid"], "MS4wLjAB_at_friend")
+        self.assertEqual(it0["from_user"]["unique_id"], "88001234")
+        self.assertEqual(it0["cid"], "7000000000000000902")
+        self.assertEqual(it0["aweme_id"], "7000000000000000901")
+        self.assertEqual(it0["work_url"], "https://www.douyin.com/note/7000000000000000901")
+        self.assertEqual(it0["content"], "@测试接收者")
+        self.assertTrue(it0["is_unread"])
+
+        # Online-status enrichment now matches because from_user.nickname is populated!
+        dbrowse.enrich_notifications_with_online_status(res["items"], {"测试艾特好友": "刚刚在线"})
+        self.assertEqual(it0["online_status"], "刚刚在线")
+
+        it1 = res["items"][1]
+        self.assertEqual(it1["action_label"], "在作品中@了你")
+        self.assertEqual(it1["from_user"]["nickname"], "测试作品艾特者")
+        self.assertEqual(it1["from_user"]["unique_id"], "work_at_handle")
+        self.assertEqual(it1["aweme_id"], "7000000000000000911")
+        self.assertEqual(it1["work_url"], "https://www.douyin.com/video/7000000000000000911")
+        self.assertEqual(it1["cid"], "")
+        self.assertEqual(it1["relation_label"], "已关注")
+
 
 if __name__ == "__main__":
     unittest.main()
