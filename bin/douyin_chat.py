@@ -853,15 +853,33 @@ def _probe_message_list_metrics(cdp: Any) -> Optional[Dict[str, Any]]:
         if (!list) return null;
         const r = list.getBoundingClientRect();
         const cs = getComputedStyle(list);
-        const boxes = list.querySelectorAll('.messageMessageBoxmessageBox').length;
+        const boxNodes = [...list.querySelectorAll('.messageMessageBoxmessageBox')];
+        const boxes = boxNodes.length;
+        const isRev = String(cs.flexDirection || '').includes('column-reverse');
+        const newestBox = boxes ? (isRev ? boxNodes[0] : boxNodes[boxes - 1]) : null;
+        let latestMsgId = '';
+        if (newestBox) {
+            try {
+                const fk = Object.keys(newestBox).find(k => k.startsWith('__reactFiber'));
+                let f = fk ? newestBox[fk] : null;
+                for (let d = 0; d < 12 && f; d++, f = f.return) {
+                    const m = f.memoizedProps && f.memoizedProps.message;
+                    if (m && (m.serverId || m.clientId)) {
+                        latestMsgId = String(m.serverId || m.clientId);
+                        break;
+                    }
+                }
+            } catch (_) {}
+        }
         return {
             ok: true,
             boxes,
+            latest_msg_id: latestMsgId,
             scroll_top: Math.round(list.scrollTop || 0),
             scroll_height: Math.round(list.scrollHeight || 0),
             client_height: Math.round(list.clientHeight || 0),
             flex_direction: String(cs.flexDirection || ''),
-            is_column_reverse: String(cs.flexDirection || '').includes('column-reverse'),
+            is_column_reverse: isRev,
             px: +(r.left + r.width / 2).toFixed(1),
             py: +(r.top + Math.max(40, Math.min(r.height - 40, r.height * 0.45))).toFixed(1),
             title: (document.title || '').trim(),
@@ -1756,9 +1774,10 @@ def send_chat_image(
             "image_input": inp,
         }
 
-    # Live send path: capture baseline DOM box count and enable Network monitoring
+    # Live send path: capture baseline DOM box count + newest msg_id (virtualized list caps at ~12 boxes)
     before_metrics = _probe_message_list_metrics(cdp) or {}
     boxes_before = int(before_metrics.get("boxes") or 0)
+    latest_id_before = str(before_metrics.get("latest_msg_id") or "")
     try:
         cdp.call("DOM.enable")
     except Exception:
@@ -1781,11 +1800,13 @@ def send_chat_image(
 
     cdp.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [v["path"]]})
 
-    # Wait briefly to see whether Douyin auto-sends OR displays a preview / send button
-    time.sleep(0.8)
+    # Wait briefly to see whether Douyin auto-sends OR displays a preview/confirm dialog ("发送 (1)")
+    time.sleep(0.5)
     preview_send_clicked = False
     after_boxes = boxes_before
-    dl = time.time() + max(2.0, float(verify_timeout))
+    latest_id_after = latest_id_before
+    t_start = time.time()
+    dl = t_start + max(2.5, float(verify_timeout))
     send_xhrs: List[Dict[str, Any]] = []
 
     while time.time() < dl:
@@ -1795,54 +1816,118 @@ def send_chat_image(
             if ev.get("method") == "Network.responseReceived":
                 resp = ev["params"].get("response", {})
                 u = resp.get("url", "")
-                if any(k in u for k in ("send_message", "message/send", "/im/", "im_api", "imagex", "upload")):
+                if any(k in u for k in ("send_message", "message/send", "/im/", "im_api", "imapi.douyin.com", "imagex", "upload")):
                     entry = {"status": resp.get("status"), "url": u.split("?")[0][-80:]}
                     if entry not in send_xhrs:
                         send_xhrs.append(entry)
         cur = _probe_message_list_metrics(cdp) or {}
         after_boxes = int(cur.get("boxes") or boxes_before)
-        if after_boxes > boxes_before:
+        latest_id_after = str(cur.get("latest_msg_id") or latest_id_after)
+        dom_grew_now = after_boxes > boxes_before
+        msg_id_advanced = bool(latest_id_after and latest_id_after != latest_id_before)
+        if dom_grew_now or msg_id_advanced:
             break
 
-        # If not yet sent after 1.2s, check for an explicit image preview "发送" button modal
-        if not preview_send_clicked and (dl - time.time()) < (float(verify_timeout) - 1.1):
+        # Check for Douyin's file/image preview confirmation dialog (live-verified button text: "发送 (1)")
+        if not preview_send_clicked and (time.time() - t_start) >= 0.4:
             btn_pt = cdp.eval_js("""(() => {
-                const modals = [...document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="Modal"], [class*="preview"], [class*="Preview"]')];
+                const sendRe = /^(?:确认)?发送(?:\\s*[\\(（]\\d+[\\)）])?$/;
+                const modals = [...document.querySelectorAll('.semi-modal-content, .semi-modal, [role="dialog"], [class*="modal"], [class*="Modal"], [class*="preview"], [class*="Preview"], [class*="dialog"], [class*="Dialog"]')];
                 for (const m of modals) {
+                    const cs = getComputedStyle(m);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
                     const mr = m.getBoundingClientRect();
                     if (mr.width < 120 || mr.height < 80) continue;
-                    const btns = [...m.querySelectorAll('button, [role="button"], div, span')];
-                    const sendBtn = btns.find(b => {
-                        const t = (b.innerText || '').trim();
+                    const btns = [...m.querySelectorAll('button, [role="button"], div, span')].filter(b => {
+                        const bcs = getComputedStyle(b);
+                        if (bcs.display === 'none' || bcs.visibility === 'hidden') return false;
+                        const t = String(b.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (!sendRe.test(t)) return false;
                         const r = b.getBoundingClientRect();
-                        return (t === '发送' || t === '确认发送') && r.width >= 30 && r.height >= 20;
+                        if (r.width < 30 || r.height < 20 || r.width > 260 || r.height > 72) return false;
+                        // Prefer leaf-like or <button> element
+                        if (b.tagName === 'BUTTON' || b.getAttribute('role') === 'button') return true;
+                        return ![...b.children].some(ch => sendRe.test(String(ch.innerText || '').replace(/\\s+/g, ' ').trim()));
                     });
-                    if (sendBtn) {
-                        const r = sendBtn.getBoundingClientRect();
-                        return {x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)};
-                    }
+                    if (!btns.length) continue;
+                    btns.sort((a, b) => {
+                        const sa = (a.tagName === 'BUTTON' ? 0 : 1);
+                        const sb = (b.tagName === 'BUTTON' ? 0 : 1);
+                        return sa - sb;
+                    });
+                    const sendBtn = btns[0];
+                    const r = sendBtn.getBoundingClientRect();
+                    return {
+                        x: +(r.x + r.width / 2).toFixed(1),
+                        y: +(r.y + r.height / 2).toFixed(1),
+                        label: String(sendBtn.innerText || '').replace(/\\s+/g, ' ').trim(),
+                    };
                 }
                 return null;
             })()""")
-            if btn_pt:
+            if isinstance(btn_pt, dict) and btn_pt.get("x") is not None:
                 if hasattr(cdp, "human_click"):
                     cdp.human_click(btn_pt["x"], btn_pt["y"])
                 else:
                     cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": btn_pt["x"], "y": btn_pt["y"], "button": "left", "clickCount": 1})
                     cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": btn_pt["x"], "y": btn_pt["y"], "button": "left", "clickCount": 1})
                 preview_send_clicked = True
+                # Grant extra upload+send settle time after confirming the preview dialog
+                dl = max(dl, time.time() + 4.0)
 
     http_ok = any(x.get("status") == 200 for x in send_xhrs) if send_xhrs else None
+    has_send_api_200 = any(
+        x.get("status") == 200 and any(k in (x.get("url") or "") for k in ("message/send", "send_message"))
+        for x in send_xhrs
+    )
     dom_grew = after_boxes > boxes_before
-    verified = bool(dom_grew and (http_ok is True or http_ok is None))
+    msg_id_advanced = bool(latest_id_after and latest_id_after != latest_id_before)
+    dom_updated = bool(dom_grew or msg_id_advanced)
+    verified = bool(
+        (dom_updated and (http_ok is True or http_ok is None))
+        or (preview_send_clicked and has_send_api_200)
+    )
+
+    # Never leave a lingering upload preview modal open on failure/timeout (would block subsequent /chat clicks)
+    if not verified:
+        try:
+            cancel_pt = cdp.eval_js("""(() => {
+                const modals = [...document.querySelectorAll('.semi-modal-content, .semi-modal, [role="dialog"]')];
+                for (const m of modals) {
+                    const r = m.getBoundingClientRect();
+                    if (r.width < 120 || r.height < 80) continue;
+                    const c = [...m.querySelectorAll('button, [role="button"]')].find(b => (b.innerText || '').trim() === '取消');
+                    if (c) {
+                        const cr = c.getBoundingClientRect();
+                        if (cr.width > 20 && cr.height > 16) return {x: +(cr.x + cr.width / 2).toFixed(1), y: +(cr.y + cr.height / 2).toFixed(1)};
+                    }
+                }
+                return null;
+            })()""")
+            if isinstance(cancel_pt, dict) and cancel_pt.get("x") is not None:
+                if hasattr(cdp, "human_click"):
+                    cdp.human_click(cancel_pt["x"], cancel_pt["y"])
+                else:
+                    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cancel_pt["x"], "y": cancel_pt["y"], "button": "left", "clickCount": 1})
+                    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cancel_pt["x"], "y": cancel_pt["y"], "button": "left", "clickCount": 1})
+                time.sleep(0.15)
+            else:
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        except Exception:
+            pass
+
     return {
         "ok": verified,
         "dry_run": False,
         "sent": True,
         "verified": verified,
         "dom_grew": dom_grew,
+        "dom_updated": dom_updated,
         "boxes_before": boxes_before,
         "boxes_after": after_boxes,
+        "latest_msg_id_before": latest_id_before,
+        "latest_msg_id_after": latest_id_after,
         "preview_send_clicked": preview_send_clicked,
         "send_xhrs": send_xhrs[:8],
         "image": v,
@@ -2425,8 +2510,13 @@ def locate_profile_dm_button(cdp_work: Any) -> Dict[str, Any]:
         const el = cands[0];
         const r = el.getBoundingClientRect();
         const a = el.closest('a');
+        const pk = Object.keys(el).find(k => k.startsWith('__reactProps'));
+        const hasOnClick = Boolean(pk && el[pk] && typeof el[pk].onClick === 'function');
+        const hydrated = Boolean(hasOnClick || (document.readyState === 'complete' && Boolean((document.title || '').trim())));
         return {
             found: true,
+            hydrated,
+            has_onclick: hasOnClick,
             text: (el.innerText || '').trim(),
             tag: el.tagName,
             href: a ? (a.getAttribute('href') || '') : '',

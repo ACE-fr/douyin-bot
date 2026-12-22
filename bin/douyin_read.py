@@ -4004,6 +4004,10 @@ def _ffmpeg_extract_audio(
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", str(aweme_id or "unknown")) or "unknown"
     clamped_sec = max(1, min(HARD_MAX_AUDIO_SEC, int(max_sec or DEFAULT_AUDIO_MAX_SEC)))
+    if duration_hint and duration_hint > 0:
+        # Cap ffmpeg -t to the video's actual duration (+1s pad) so full-length background/original
+        # music tracks don't inflate a 10s video's audio into a 300s (~940KB) download.
+        clamped_sec = min(clamped_sec, max(1, math.ceil(float(duration_hint)) + 1))
     eff_dur = round(min(float(duration_hint), float(clamped_sec)), 2) if duration_hint and duration_hint > 0 else 0.0
 
     # Cap to at most 2 URLs per tier (max 6 total) so dead hosts in tier 1 don't starve tier 2/3

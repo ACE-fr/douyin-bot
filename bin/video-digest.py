@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,13 @@ def main() -> None:
     args = p.parse_args()
     n_frames = max(0, min(6, args.frames))
 
-    if is_chat_url(args.url):
+    raw_url = str(args.url or "").strip()
+    if re.fullmatch(r"\d{15,25}", raw_url):
+        target_url = f"https://www.douyin.com/video/{raw_url}"
+    else:
+        target_url = raw_url
+
+    if is_chat_url(target_url):
         cdpmod.out_json({"ok": False, "error": "refused_chat_url_on_work_tab"}, cdpmod.EXIT_INVALID_ARG)
 
     if not args.no_lock:
@@ -68,37 +75,49 @@ def main() -> None:
     )
     try:
         cdp.bring_to_front()
-        cdp.call("Page.navigate", {"url": args.url}, timeout=15.0)
-        time.sleep(3.5)
+        cdp.call("Page.navigate", {"url": target_url}, timeout=15.0)
+        time.sleep(1.5)
 
-        meta = cdp.eval_js(
-            """(() => {
-                // Immediately pause & mute so Pi CPU stays cool and autoplay cannot drift
-                const media = [...document.querySelectorAll('video,audio')];
-                let videoSrc = '';
-                for (const m of media) {
-                    try { m.pause(); m.muted = true; } catch(e){}
-                    if (m.tagName === 'VIDEO' && !videoSrc && (m.currentSrc || m.src) && !(m.currentSrc || m.src).startsWith('blob:')) {
-                        videoSrc = m.currentSrc || m.src;
+        meta: dict = {}
+        dl = time.time() + 8.0
+        while True:
+            meta = cdp.eval_js(
+                """(() => {
+                    // Immediately pause & mute so Pi CPU stays cool and autoplay cannot drift
+                    const media = [...document.querySelectorAll('video,audio')];
+                    let videoSrc = '';
+                    for (const m of media) {
+                        try { m.pause(); m.muted = true; } catch(e){}
+                        if (m.tagName === 'VIDEO' && !videoSrc && (m.currentSrc || m.src) && !(m.currentSrc || m.src).startsWith('blob:')) {
+                            videoSrc = m.currentSrc || m.src;
+                        }
                     }
-                }
-                const descEl = document.querySelector('[data-e2e="detail-video-info"], h1');
-                const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
-                const comments = [...document.querySelectorAll('[data-e2e="comment-item"]')]
-                    .slice(0, 8)
-                    .map(c => (c.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 140))
-                    .filter(Boolean);
-                return {
-                    title: document.title,
-                    url: location.href,
-                    desc: descEl ? descEl.innerText.trim().slice(0, 400) : '',
-                    author: authorEl ? authorEl.innerText.trim().slice(0, 80) : '',
-                    videoSrc,
-                    top_comments: comments
-                };
-            })()""",
-            timeout=15.0,
-        ) or {}
+                    const descEl = document.querySelector('[data-e2e="detail-video-info"], h1');
+                    const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
+                    const comments = [...document.querySelectorAll('[data-e2e="comment-item"]')]
+                        .slice(0, 8)
+                        .map(c => (c.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 140))
+                        .filter(Boolean);
+                    return {
+                        title: document.title || '',
+                        url: location.href,
+                        desc: descEl ? descEl.innerText.trim().slice(0, 400) : '',
+                        author: authorEl ? authorEl.innerText.trim().slice(0, 80) : '',
+                        videoSrc,
+                        top_comments: comments
+                    };
+                })()""",
+                timeout=15.0,
+            ) or {}
+            title_s = str(meta.get("title") or "").strip()
+            hydrated = bool(
+                meta.get("desc")
+                or meta.get("author")
+                or (title_s and title_s not in ("抖音", "抖音-记录美好生活"))
+            )
+            if hydrated or time.time() >= dl:
+                break
+            time.sleep(0.5)
 
         frame_paths = []
         if n_frames > 0 and meta.get("videoSrc"):

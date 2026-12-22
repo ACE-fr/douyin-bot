@@ -471,6 +471,67 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             self.assertEqual(set_calls[0][1]["nodeId"], 42)
             self.assertEqual(set_calls[0][1]["files"], [str(img.resolve())])
 
+    def test_send_chat_image_clicks_counted_preview_send_button(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "demo2.jpg"
+            img.write_bytes(b"\xff\xd8\xff\xe0" + b"C" * 32)
+            modal_js_seen = []
+            clicked_send = [False]
+
+            def _eval_side(expr):
+                if "querySelector(sel)" in expr:
+                    return {"found": True, "selector": 'input[type="file"]', "accept": "", "disabled": False}
+                if "messageMessageBoxmessageBox" in expr:
+                    # Simulate virtualized list cap (boxes stays 12!) where newest msg_id advances after send
+                    return {
+                        "ok": True,
+                        "boxes": 12,
+                        "latest_msg_id": "7000000000000000999" if clicked_send[0] else "7000000000000000888",
+                        "scroll_top": 0,
+                        "scroll_height": 800,
+                        "client_height": 500,
+                        "is_column_reverse": True,
+                        "px": 600,
+                        "py": 300,
+                        "title": "示例好友",
+                    }
+                if "sendRe" in expr:
+                    modal_js_seen.append(expr)
+                    return {"x": 650.0, "y": 460.0, "label": "发送 (1)"}
+                return None
+
+            cdp = _FakeCDP(
+                eval_side_effects=[_eval_side] * 10,
+                call_responses={
+                    "DOM.getDocument": {"root": {"nodeId": 1}},
+                    "DOM.querySelector": {"nodeId": 55},
+                    "DOM.setFileInputFiles": {},
+                },
+            )
+
+            def _human_click(x, y):
+                if x == 650.0 and y == 460.0:
+                    clicked_send[0] = True
+                    cdp.events.append({
+                        "method": "Network.responseReceived",
+                        "params": {"response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send"}},
+                    })
+            cdp.human_click = _human_click
+
+            fake_t = [0.0]
+
+            def _adv_time():
+                fake_t[0] += 0.5
+                return fake_t[0]
+
+            with mock.patch("douyin_chat.time.sleep", return_value=None), \
+                 mock.patch("douyin_chat.time.time", side_effect=_adv_time):
+                res = dchat.send_chat_image(cdp, str(img), dry_run=False, verify_timeout=3.0)
+
+            self.assertTrue(res["ok"] and res["verified"] and res["preview_send_clicked"] and res["dom_updated"])
+            self.assertEqual(res["latest_msg_id_after"], "7000000000000000999")
+            self.assertTrue(modal_js_seen and "发送" in modal_js_seen[0] and "\\d+" in modal_js_seen[0])
+
     def test_collect_chat_messages_js_never_uses_is_my_message_bug8(self):
         captured_js = []
         cdp = _FakeCDP(
@@ -979,6 +1040,43 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
             call_order,
             [("park_work", "WORK_TID_1"), ("connect_chat_hydrated", True)],
         )
+
+    def test_cmd_dm_user_polls_for_delayed_profile_hydration(self):
+        work_cdp = _FakeCDP(
+            eval_side_effects=[
+                "示例博主主页",
+                "https://www.douyin.com/user/MS4wLjABAAAA_test_uid",
+            ]
+        )
+        work_cdp.role = "work"
+        work_cdp.target_id = "WORK_TID_2"
+        work_cdp.pause_media = lambda: 0
+
+        locate_results = iter([
+            {"found": True, "hydrated": False, "text": "私信", "tag": "BUTTON", "x": 320.0, "y": 240.0},
+            {"found": False},
+            {"found": True, "hydrated": True, "text": "私信", "tag": "BUTTON", "href": "", "target_attr": "", "x": 320.0, "y": 240.0},
+        ])
+        parser = self.ctl.build_parser()
+        args = parser.parse_args(["dm-user", "MS4wLjABAAAA_test_uid", "--wait", "0.1"])
+        buf = io.StringIO()
+        with mock.patch.object(self.ctl.time, "sleep", return_value=None), \
+             mock.patch.object(self.ctl, "connect", return_value=work_cdp), \
+             mock.patch.object(self.ctl, "list_page_tabs", return_value=[{"id": "WORK_TID_2", "url": "https://www.douyin.com/user/MS4wLjABAAAA_test_uid"}]), \
+             mock.patch.object(self.ctl, "human_move_and_click"), \
+             mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False}), \
+             mock.patch.object(cdpmod, "park_work_and_refocus_chat", return_value={"parked": True}), \
+             mock.patch.object(self.ctl.douyin_chat, "locate_profile_dm_button", side_effect=lambda _c: next(locate_results)) as m_loc, \
+             mock.patch.object(self.ctl.douyin_chat, "inspect_inline_dm_drawer", return_value={"open": True, "kind": "im_dialog"}), \
+             mock.patch("sys.stdout", buf):
+            with self.assertRaises(SystemExit) as cm:
+                self.ctl.cmd_dm_user(args)
+
+        self.assertEqual(cm.exception.code, 0)
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["mode"], "im_dialog")
+        self.assertEqual(m_loc.call_count, 3)
 
     def test_check_page_health_delegates_cookie_retry_and_visible_modal_bug6(self):
         with tempfile.TemporaryDirectory() as td:

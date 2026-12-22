@@ -1760,7 +1760,8 @@ def cmd_dm_user(args):
     try:
         cdp.pause_media()
         cdp.call("Page.navigate", {"url": profile_url})
-        time.sleep(max(0.8, float(getattr(args, "wait", 2.5))))
+        wait_base = max(0.8, float(getattr(args, "wait", 2.5)))
+        time.sleep(min(2.0, wait_base))
         cdp.pause_media()
 
         safety = cdpmod.check_safety(cdp)
@@ -1768,8 +1769,21 @@ def cmd_dm_user(args):
             cdpmod.log_safety_pause("dm_user_safety", f"url={safety.get('url')}")
             out_json({"ok": False, "tab_role": "work", "fsm_state": "PAUSED_FOR_HUMAN", "safety": safety}, 3)
 
-        profile_title = str(cdp.eval_js("document.title || ''") or "").strip()
+        # Poll for profile SPA hydration (Douyin SSR renders a dead '私信' button without React onClick
+        # before unmounting and re-hydrating the real interactive button around ~4.5s on Raspberry Pi 5).
         btn = douyin_chat.locate_profile_dm_button(cdp)
+        hydrate_dl = time.time() + max(9.0, wait_base + 6.5)
+        while (not btn.get("found") or not btn.get("hydrated", True)) and time.time() < hydrate_dl:
+            time.sleep(0.45)
+            cdp.pause_media()
+            btn = douyin_chat.locate_profile_dm_button(cdp)
+        if not btn.get("found"):
+            safety_post = cdpmod.check_safety(cdp)
+            if safety_post.get("captcha_detected") or safety_post.get("login_expired"):
+                cdpmod.log_safety_pause("dm_user_safety", f"url={safety_post.get('url')}")
+                out_json({"ok": False, "tab_role": "work", "fsm_state": "PAUSED_FOR_HUMAN", "safety": safety_post}, 3)
+
+        profile_title = str(cdp.eval_js("document.title || ''") or "").strip()
         if not btn.get("found"):
             diag = cdpmod.capture_failure_diag(
                 cdp, "dm_user_button_not_found", hint={"profile_url": profile_url}
@@ -1810,15 +1824,22 @@ def cmd_dm_user(args):
 
         tabs_before = {t.get("id", "") for t in list_page_tabs()}
         human_move_and_click(cdp, btn["x"], btn["y"])
-        time.sleep(1.5)
 
-        tabs_after = list_page_tabs()
-        new_tabs = [t for t in tabs_after if t.get("id", "") not in tabs_before]
-        new_chat_tabs = [t for t in new_tabs if is_chat_url(t.get("url", ""))]
-        work_url_after = str(cdp.eval_js("location.href") or "").strip()
-
-        # Check if an inline IM drawer opened on the profile page
-        drawer = douyin_chat.inspect_inline_dm_drawer(cdp) if not is_chat_url(work_url_after) else {"open": False}
+        new_chat_tabs = []
+        work_url_after = ""
+        drawer: Dict[str, Any] = {"open": False}
+        click_dl = time.time() + 3.5
+        while True:
+            time.sleep(0.5)
+            tabs_after = list_page_tabs()
+            new_tabs = [t for t in tabs_after if t.get("id", "") not in tabs_before]
+            new_chat_tabs = [t for t in new_tabs if is_chat_url(t.get("url", ""))]
+            work_url_after = str(cdp.eval_js("location.href") or "").strip()
+            if is_chat_url(work_url_after) or new_chat_tabs:
+                break
+            drawer = douyin_chat.inspect_inline_dm_drawer(cdp)
+            if drawer.get("open") or time.time() >= click_dl:
+                break
 
         # Enforce dual-Tab isolation if clicking 私信 navigated work Tab itself to /chat
         if is_chat_url(work_url_after):

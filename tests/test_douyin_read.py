@@ -2299,6 +2299,22 @@ class TestPhase3StoryboardAndAudio(unittest.TestCase):
             self.assertEqual(res_net["codec"], "libopus")
             self.assertEqual(res_net["source_kind"], "muxed_video")
 
+            # 4. Short video duration_hint caps ffmpeg -t (prevents 300s full background music downloads)
+            cmds_short = []
+
+            def fake_short_ok(cmd, timeout=20.0, capture_output=True):
+                cmds_short.append(cmd)
+                Path(cmd[-1]).write_bytes(b"OggS" + (b"\x44" * 1024))
+                return mock.MagicMock(returncode=0, stderr=b"")
+
+            with mock.patch.object(dread.subprocess, "run", side_effect=fake_short_ok):
+                res_short = dread._ffmpeg_extract_audio(
+                    [("https://cdn.example.com/song.mp3", "original_music")],
+                    td, "7000000000000000043", "UA/1.0", max_sec=300, duration_hint=10.29,
+                )
+            self.assertEqual(res_short["duration_sec"], 10.29)
+            self.assertEqual(cmds_short[0][cmds_short[0].index("-t") + 1], "12")
+
 
 class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
     def _run_mocked_video(

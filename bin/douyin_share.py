@@ -748,6 +748,7 @@ def parse_share_send_payload(
     method: str = "",
     content_type: str = "",
     url: str = "",
+    body_fetch_error: str = "",
 ) -> Dict[str, Any]:
     """Normalize passive share/IM send XHR response (JSON or binary/protobuf HTTP 200)."""
     ctype_l = (content_type or "").lower()
@@ -770,6 +771,12 @@ def parse_share_send_payload(
         and raw_body_len > 0
         and (is_explicit_binary_ct or is_douyin_im_binary_endpoint)
     )
+    body_evicted_binary = bool(
+        http_status == 200
+        and payload is None
+        and bool(body_fetch_error)
+        and (is_explicit_binary_ct or is_douyin_im_binary_endpoint)
+    )
     if not isinstance(payload, dict):
         return {
             "http_status": http_status,
@@ -777,6 +784,8 @@ def parse_share_send_payload(
             "content_type": content_type,
             "parse_ok": False,
             "binary_ok": is_binary_im,
+            "body_evicted_binary": body_evicted_binary,
+            **({"body_fetch_error": str(body_fetch_error)[:120]} if body_fetch_error else {}),
             "raw_body_len": int(raw_body_len),
             "raw_body_preview": str(raw_body_preview or "")[:120],
             "status_code": None,
@@ -889,7 +898,16 @@ def classify_share_outcome(
         and send_res.get("binary_ok")
         and (dom_flipped or positive_toast)
     )
-    xhr_confirmed = xhr_json_confirmed or xhr_binary_confirmed
+    xhr_evicted_binary_confirmed = bool(
+        isinstance(send_res, dict)
+        and http_status == 200
+        and send_res.get("body_evicted_binary")
+        and (not send_failures)
+        and (not post_drifted)
+        and dom_flipped
+        and positive_toast
+    )
+    xhr_confirmed = xhr_json_confirmed or xhr_binary_confirmed or xhr_evicted_binary_confirmed
 
     xhr_rejected = bool(
         isinstance(send_res, dict)
@@ -969,7 +987,11 @@ def classify_share_outcome(
 
     # 3. Post-click captcha / login expired without XHR confirmation
     if post_captcha or post_login_expired:
-        tr = cdpmod.translate_douyin_error(None, "", toast_text=clean_toast, action="share") if clean_toast else None
+        tr = (
+            cdpmod.translate_douyin_error(None, "", toast_text=clean_toast, action="share")
+            if (clean_toast and not positive_toast)
+            else None
+        )
         reason = "captcha_after_share_click" if post_captcha else "login_expired_after_share_click"
         ledger = da.STATUS_UNKNOWN_NEED_AUDIT if (dom_flipped or positive_toast) else da.STATUS_FAILED_DEFINITE
         return {
@@ -1087,7 +1109,11 @@ def classify_share_outcome(
     if not positive_toast:
         parts.append("no_positive_toast")
 
-    tr = cdpmod.translate_douyin_error(None, "", toast_text=clean_toast, action="share") if clean_toast else None
+    tr = (
+        cdpmod.translate_douyin_error(None, "", toast_text=clean_toast, action="share")
+        if (clean_toast and not positive_toast)
+        else None
+    )
     return {
         "ok": False,
         "ledger_status": da.STATUS_UNKNOWN_NEED_AUDIT,
@@ -1144,7 +1170,12 @@ class ShareNetworkCapture:
             return None
         for resp in reversed(self.send_responses):
             http_st = resp.get("http_status")
-            if resp.get("parse_ok") or resp.get("binary_ok") or (isinstance(http_st, int) and 400 <= http_st < 500):
+            if (
+                resp.get("parse_ok")
+                or resp.get("binary_ok")
+                or resp.get("body_evicted_binary")
+                or (isinstance(http_st, int) and 400 <= http_st < 500)
+            ):
                 return resp
         return self.send_responses[-1]
 
@@ -1185,11 +1216,21 @@ class ShareNetworkCapture:
                 req_type = str(params.get("type") or "")
                 headers = resp.get("headers") or {}
                 ctype = ""
+                clen = 0
                 if isinstance(headers, dict):
                     for hk, hv in headers.items():
-                        if str(hk).lower() == "content-type":
+                        hkl = str(hk).lower()
+                        if hkl == "content-type":
                             ctype = str(hv or "")
-                            break
+                        elif hkl == "content-length":
+                            try:
+                                clen = max(clen, int(str(hv).strip()))
+                            except (ValueError, TypeError):
+                                pass
+                try:
+                    resp_enc = int(resp.get("encodedDataLength") or 0)
+                except (ValueError, TypeError):
+                    resp_enc = 0
                 if not rid or rid in self.ignored_rids:
                     continue
                 if is_share_send_xhr_url(url):
@@ -1198,13 +1239,16 @@ class ShareNetworkCapture:
                     ):
                         self.ignored_rids.add(rid)
                         continue
-                    prev_method = str((self.pending.get(rid) or {}).get("method") or "")
+                    prev_meta = self.pending.get(rid) or {}
+                    prev_method = str(prev_meta.get("method") or "")
                     self.pending[rid] = {
                         "kind": "send",
                         "url": url,
                         "status": status,
                         "method": prev_method,
                         "content_type": ctype,
+                        "content_length": max(int(prev_meta.get("content_length") or 0), clen),
+                        "encoded_data_len": max(int(prev_meta.get("encoded_data_len") or 0), resp_enc),
                     }
                 elif status == 200 and SPOTLIGHT_RELATION_URL_RE.search(url):
                     self.pending[rid] = {"kind": "spotlight", "url": url, "status": status}
@@ -1215,6 +1259,15 @@ class ShareNetworkCapture:
             elif m == "Network.loadingFinished":
                 rid = params.get("requestId")
                 if rid and rid not in self.ignored_rids and rid in self.pending:
+                    try:
+                        fin_enc = int(params.get("encodedDataLength") or 0)
+                    except (ValueError, TypeError):
+                        fin_enc = 0
+                    if fin_enc > 0:
+                        self.pending[rid]["encoded_data_len"] = max(
+                            int(self.pending[rid].get("encoded_data_len") or 0),
+                            fin_enc,
+                        )
                     self.finished.add(rid)
             elif m == "Network.loadingFailed":
                 rid = params.get("requestId")
@@ -1281,17 +1334,22 @@ class ShareNetworkCapture:
                         self.shorten_links.append(short_url)
                 elif kind == "detail" and isinstance(payload, dict):
                     self.details.append(payload)
-            except Exception:
+            except Exception as exc:
                 if kind == "send" and rid in self.finished:
                     self.fetched.add(rid)
+                    fallback_len = max(
+                        int(meta.get("encoded_data_len") or 0),
+                        int(meta.get("content_length") or 0),
+                    )
                     parsed = parse_share_send_payload(
                         None,
                         http_status,
-                        raw_body_len=0,
+                        raw_body_len=fallback_len,
                         raw_body_preview="",
                         method=req_method,
                         content_type=ctype,
                         url=meta["url"],
+                        body_fetch_error=repr(exc)[:120],
                     )
                     parsed["url"] = meta["url"].split("?")[0]
                     self.send_responses.append(parsed)
@@ -3735,7 +3793,7 @@ def run_share(
                     time.sleep(0.30)
                     toast_text = capture_share_toast(cdp) or toast_text
                     break
-                if http_st == 200 and (eff_code == 0 or send_res.get("binary_ok")):
+                if http_st == 200 and (eff_code == 0 or send_res.get("binary_ok") or send_res.get("body_evicted_binary")):
                     if got_xhr_ts is None:
                         got_xhr_ts = time.time()
 
@@ -3758,7 +3816,9 @@ def run_share(
                 modal_info = maybe_handle_secondary_share_modal(cdp, note=note_text)
 
             if send_res and send_res.get("http_status") == 200 and (
-                send_res.get("effective_status_code") == 0 or send_res.get("binary_ok")
+                send_res.get("effective_status_code") == 0
+                or send_res.get("binary_ok")
+                or (send_res.get("body_evicted_binary") and dom_flipped and pos_toast)
             ) and (dom_flipped or pos_toast):
                 break
             if got_xhr_ts is not None and (time.time() - got_xhr_ts >= 1.5):

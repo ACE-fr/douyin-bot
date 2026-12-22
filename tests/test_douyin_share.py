@@ -1353,6 +1353,45 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertIn("data-userid", js_expr)
         self.assertIn("123456", js_expr)
 
+        # 4. Evicted CDP response body on HTTP 200 application/x-protobuf (live group-share regression):
+        #    (a) loadingFinished.encodedDataLength > 0 recovers binary_ok=True directly
+        class _EvictedBodyCDP(FakeShareCDP):
+            def call(self, method: str, params=None, timeout: float = 15.0):
+                if method == "Network.getResponseBody":
+                    raise RuntimeError("No resource with given identifier found")
+                return super().call(method, params, timeout=timeout)
+
+        cdp_ev1 = _EvictedBodyCDP()
+        net_ev1 = ds.ShareNetworkCapture()
+        cdp_ev1.events = [
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "r_ev1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "r_ev1", "type": "Fetch", "response": {"url": "https://imapi.douyin.com/v1/message/send", "status": 200, "headers": {"Content-Type": "application/x-protobuf"}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_ev1", "encodedDataLength": 129}},
+        ]
+        net_ev1.collect(cdp_ev1)
+        best_ev1 = net_ev1.pick_best_send_response()
+        self.assertTrue(best_ev1["binary_ok"])
+        self.assertEqual(best_ev1["raw_body_len"], 129)
+        out_ev1 = ds.classify_share_outcome(best_ev1, [], dom_flipped=True, toast_text="分享成功")
+        self.assertEqual((out_ev1["ledger_status"], out_ev1["exit_code"]), (da.STATUS_CONFIRMED, ds.EXIT_OK))
+
+        #    (b) Even if encodedDataLength==0 when getResponseBody failed, body_evicted_binary confirms
+        #        ONLY when BOTH dom_flipped AND positive_toast hold (genuine empty 200 stays UNKNOWN)
+        cdp_ev2 = _EvictedBodyCDP()
+        net_ev2 = ds.ShareNetworkCapture()
+        cdp_ev2.events = [
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "r_ev2", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "r_ev2", "type": "Fetch", "response": {"url": "https://imapi.douyin.com/v1/message/send", "status": 200, "headers": {"Content-Type": "application/x-protobuf"}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_ev2", "encodedDataLength": 0}},
+        ]
+        net_ev2.collect(cdp_ev2)
+        best_ev2 = net_ev2.pick_best_send_response()
+        self.assertTrue(best_ev2["body_evicted_binary"])
+        out_ev2_ok = ds.classify_share_outcome(best_ev2, [], dom_flipped=True, toast_text="分享成功")
+        self.assertEqual((out_ev2_ok["ledger_status"], out_ev2_ok["exit_code"]), (da.STATUS_CONFIRMED, ds.EXIT_OK))
+        out_ev2_no_toast = ds.classify_share_outcome(best_ev2, [], dom_flipped=True, toast_text="")
+        self.assertEqual((out_ev2_no_toast["ledger_status"], out_ev2_no_toast["exit_code"]), (da.STATUS_UNKNOWN_NEED_AUDIT, ds.EXIT_UNKNOWN_AUDIT))
+
     def test_option_a_chat_note_followup_success_idempotent_fuse_and_skip_on_unconfirmed(self):
         # 1. Real send_share_note_via_chat_tab happy path with fake /chat CDP
         class FakeChatNoteCDP(FakeShareCDP):
