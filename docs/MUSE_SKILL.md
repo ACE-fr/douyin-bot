@@ -114,10 +114,10 @@
 4. **按情境自由选择分享渠道**：
    - **渠道 1 — 抖音站内原生作品卡片**（仅限白名单好友/群，默认 `dry-run`，`--send` 须带 `--task-id`）：
      ```bash
-     # 建议首次先不带 --send 演练命中唯一对象，确认后再 --send：
-     douyin-ctl.py share 7000000000000000001 --to "示例好友" --task-id share_001 --timeout 45 --heartbeat 5 --send
+     # 建议首次先不带 --send 演练命中唯一对象，确认后再 --send（可带 --note 附言）：
+     douyin-ctl.py share 7000000000000000001 --to "示例好友" --note "顺手分享给你看看" --task-id share_001 --timeout 45 --heartbeat 5 --send
      ```
-     > 注意：抖音网页版分享悬浮窗当前不含附言输入框；若传了 `--note` 且返回 `"note_applied": false`（`note_reason: "popover_has_no_note_input"`），按需补发一条 `say "示例好友" "顺手分享给你..."` 即可。
+     > 附言说明：抖音网页版分享悬浮窗本身不含附言输入框；当传入 `--note` 且作品卡片在 `work` Tab 确认送达（`CONFIRMED`，校验 `imapi.douyin.com` HTTP 200 / 按钮翻转为「捎句话」/ 浮层 Toast「分享成功」）后，工具会自动停泊 `work` Tab 并切至专用 `/chat` Tab 向同一白名单收件人补发附言（独立 `share_note` 账本防重 + `chat_send` 写熔断保护，`note_applied: true, note_via: "chat_followup"`；卡片未确认时绝不补发附言，无需再手动补一条 `say`）。
    - **渠道 2 — 抖音会话内文字链接**：`douyin-ctl.py say "示例群聊" "刚刷到一条挺有意思的 https://www.douyin.com/video/7000000000000000001"`。
    - **渠道 3 — 云端 Muse 直接告知用户**：不触发任何抖音写接口，直接用 Muse 消息向用户总结看点并附原链接。
 

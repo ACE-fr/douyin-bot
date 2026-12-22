@@ -116,7 +116,7 @@ chmod 600 /var/lib/seestars/send.env
 | **作品评论 / 楼中楼回复（含限评预检与错误码翻译）** | `./bin/douyin-ctl.py comment <ID> "文案" --task-id t1 [--type auto\|note\|video\|article] [--reply-to <cid\|作者\|片段>] [--timeout 45] [--heartbeat 5] [--send]` |
 | **作品点赞 / 收藏 / 评论点赞（默认 dry-run）** | `./bin/douyin-ctl.py like <ID> --task-id t1 [--type auto\|note\|video\|article] [--timeout 35] [--heartbeat 5] [--send]`<br>`./bin/douyin-ctl.py favorite <ID> --task-id t1 [--type auto\|note\|video\|article] [--send]`（注：抖音网页版长文 `/article/` 无可见收藏按钮，明确返回 `favorite_unsupported_on_article` 且零点击）<br>`./bin/douyin-ctl.py comment-like <ID> --cid <cid> --task-id t2 [--type auto\|note\|video\|article] [--verify-persist\|--no-verify-persist] [--timeout 35] [--heartbeat 5] [--send]`（默认开启 `--verify-persist` 重载核验防服务端静默吞赞假确认，自动过滤 `OPTIONS` 预检并精准识别风控空 200 响应） |
 | **同作品一次加载串行赞/藏/评（透出可读错误原因）** | `./bin/douyin-ctl.py engage <ID> --like --favorite --comment "文案" --task-id t1 [--type auto\|note\|video\|article] [--reuse-if-loaded] [--send]` |
-| **站内原生作品卡片分享（白名单 + 全闸 + 幂等，默认 dry-run）** | `./bin/douyin-ctl.py share <ID或URL> --to "示例好友" [--note "附言"] --task-id s1 [--type auto\|note\|video\|article] [--timeout 45] [--heartbeat 5] [--send]`（默认演练零点击；若浮窗无附言输入框则透出 `note_applied: false`） |
+| **站内原生作品卡片分享（白名单 + 全闸 + 幂等，默认 dry-run）** | `./bin/douyin-ctl.py share <ID或URL> --to "示例好友" [--note "附言"] --task-id s1 [--type auto\|note\|video\|article] [--timeout 45] [--heartbeat 5] [--send]`（默认演练零点击；识别「捎句话」按钮翻转 + Protobuf 200 + 浮层 Toast 双验真；卡片确认后若传 `--note` 自动在 `/chat` Tab 补发附言） |
 | **拟人分段惯性滚动** | `./bin/douyin-ctl.py scroll down 420 [--target CSS/@eN] [--at x,y]` |
 | **停泊 work Tab 释放资源** | `./bin/douyin-ctl.py park-work` |
 

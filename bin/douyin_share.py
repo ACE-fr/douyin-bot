@@ -30,10 +30,12 @@ douyin_share.py — 抖音作品卡片站内分享原子执行模块
      - 浮层内先扫已渲染 58px 好友行，未命中时在 [data-e2e="video-share-container"]
        input.semi-input[placeholder="搜索"] 输入 --to 筛选，经确定性纯函数
        select_share_recipient_candidate(rows, query) 精确匹配（歧义/未命中一律拒点）。
-     - 初始浮层不含附言输入框时，绝不伪造附言：诚实返回 note_applied=False,
-       note_reason="popover_has_no_note_input"。
-     - 结束前始终以 Escape + mouseMoved(10, 10) 干净关闭浮层，并在 finally 默认停泊 work Tab
-       至 about:blank 且切回 chat Tab。
+     - 初始浮层不含附言输入框时，若显式真发且卡片已 CONFIRMED，则在停泊 work Tab 后
+       自动切至专用 /chat Tab 向同一白名单收件人补发 --note 文本消息（独立 5 态账本
+       action_type="share_note" 幂等防重 + chat_send 写熔断保护；卡片未确认时绝不补发；
+       dry-run 零发送并诚实透出 note_via="chat_followup"）。
+     - 结束前始终以 Escape + mouseMoved(10, 10)（含失焦中性点击兜底）干净关闭浮层，
+       并在 finally 默认停泊 work Tab 至 about:blank 且切回 chat Tab。
 
 退出码约定（与 douyin_comment.py / douyin_react.py 完全一致）：
   0  - 成功（--send 已 CONFIRMED / 账本已确认跳过 / dry-run 演练通过）
@@ -65,6 +67,7 @@ if str(_BIN_DIR) not in sys.path:
 
 import douyin_actions as da  # noqa: E402
 import douyin_cdp as cdpmod  # noqa: E402
+import douyin_chat  # noqa: E402
 import douyin_comment as dc  # noqa: E402
 
 STATE_DB = cdpmod.STATE_DB
@@ -173,6 +176,14 @@ CDPClient = cdpmod.CDPClient
 
 def get_work_tab() -> Dict[str, Any]:
     return cdpmod.get_work_tab()
+
+
+def ensure_chat_tab(wait_hydrated: bool = True, timeout: float = 12.0) -> Dict[str, Any]:
+    return cdpmod.ensure_chat_tab(wait_hydrated=wait_hydrated, timeout=timeout)
+
+
+def get_chat_tab(create_if_missing: bool = False) -> Dict[str, Any]:
+    return cdpmod.get_chat_tab(create_if_missing=create_if_missing)
 
 
 def park_work_and_refocus_chat(
@@ -736,17 +747,28 @@ def parse_share_send_payload(
     raw_body_preview: str = "",
     method: str = "",
     content_type: str = "",
+    url: str = "",
 ) -> Dict[str, Any]:
     """Normalize passive share/IM send XHR response (JSON or binary/protobuf HTTP 200)."""
+    ctype_l = (content_type or "").lower()
+    url_l = (url or "").lower()
+    preview_l = str(raw_body_preview or "").lstrip().lower()
+    is_explicit_binary_ct = (
+        "protobuf" in ctype_l
+        or "octet-stream" in ctype_l
+        or "x-protobuf" in ctype_l
+    )
+    is_douyin_im_binary_endpoint = (
+        ("imapi.douyin.com" in url_l or "imapi.snssdk.com" in url_l or "/v1/message/send" in url_l or "/im/v1/message/send" in url_l)
+        and "text/html" not in ctype_l
+        and "application/json" not in ctype_l
+        and not preview_l.startswith(("<!doctype", "<html"))
+    )
     is_binary_im = bool(
         http_status == 200
         and payload is None
         and raw_body_len > 0
-        and (
-            "protobuf" in (content_type or "").lower()
-            or "octet-stream" in (content_type or "").lower()
-            or "x-protobuf" in (content_type or "").lower()
-        )
+        and (is_explicit_binary_ct or is_douyin_im_binary_endpoint)
     )
     if not isinstance(payload, dict):
         return {
@@ -1247,6 +1269,7 @@ class ShareNetworkCapture:
                         raw_body_preview=raw_preview,
                         method=req_method,
                         content_type=ctype,
+                        url=meta["url"],
                     )
                     parsed["url"] = meta["url"].split("?")[0]
                     self.send_responses.append(parsed)
@@ -1268,6 +1291,7 @@ class ShareNetworkCapture:
                         raw_body_preview="",
                         method=req_method,
                         content_type=ctype,
+                        url=meta["url"],
                     )
                     parsed["url"] = meta["url"].split("?")[0]
                     self.send_responses.append(parsed)
@@ -1506,8 +1530,8 @@ def inspect_share_popover(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             .filter(el => el !== searchInput && el.type !== 'hidden' && el.type !== 'checkbox' && el.type !== 'radio' && isVis(el, 40, 16));
         const hasNoteInput = otherInputs.length > 0;
 
-        // Locate share buttons inside panel (right-aligned leaf div/button with text '分享'/'已分享'/'发送'/'已发送')
-        const btnTextRe = /^(分享|已分享|发送|已发送)$/;
+        // Locate share buttons inside panel (right-aligned leaf div/button with text '分享'/'捎句话'/'已分享'/'发送'/'已发送')
+        const btnTextRe = /^(分享|捎句话|已分享|发送|已发送)$/;
         const rawBtns = [...panel.querySelectorAll('div, button, span')].filter(el => {{
             if (!isVis(el, 32, 18)) return false;
             const r = el.getBoundingClientRect();
@@ -1561,13 +1585,19 @@ def inspect_share_popover(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
             const btnTxt = String(btn.innerText || '').replace(/\\s+/g, ' ').trim();
             const btnCs = getComputedStyle(btn);
             const btnCls = String(btn.className || '');
+            const dataUserId = String(btn.getAttribute('data-userid') || '').trim();
             const disabled = Boolean(
                 btn.hasAttribute('disabled')
                 || btn.getAttribute('aria-disabled') === 'true'
                 || /disabled/i.test(btnCls)
                 || btnCs.pointerEvents === 'none'
             );
-            const alreadyShared = (btnTxt === '已分享' || btnTxt === '已发送');
+            const alreadyShared = (
+                btnTxt === '捎句话'
+                || btnTxt === '已分享'
+                || btnTxt === '已发送'
+                || /hasShared/i.test(btnCls)
+            );
 
             // Extract display name cleanly by cloning row and removing the action button
             const clone = bestRow.cloneNode(true);
@@ -1603,7 +1633,8 @@ def inspect_share_popover(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
                 disabled,
                 is_group: fmeta.is_group,
                 conversation_id: fmeta.conversation_id,
-                uid: fmeta.uid,
+                uid: fmeta.uid || dataUserId,
+                data_userid: dataUserId,
                 row_rect: rRect,
                 button_rect: bRect,
                 button_in_viewport: inVp,
@@ -1896,7 +1927,7 @@ def tag_and_prepare_recipient_share_button(
     nonce = cdpmod.tag_element_by_js(
         cdp,
         f"""(() => {{
-            const btnTextRe = /^(分享|已分享|发送|已发送)$/;
+            const btnTextRe = /^(分享|捎句话|已分享|发送|已发送)$/;
             const isVis = (el, minW, minH) => {{
                 if (!el) return false;
                 const cs = getComputedStyle(el);
@@ -1990,6 +2021,8 @@ def tag_and_prepare_recipient_share_button(
         }}
         const txt = String(btn.innerText || '').replace(/\\s+/g, ' ').trim();
         const cs = getComputedStyle(btn);
+        const cls = String(btn.className || '');
+        const dataUserId = String(btn.getAttribute('data-userid') || '').trim();
         return {{
             rect: {{
                 x: Math.round(r.x * 10) / 10,
@@ -2006,7 +2039,8 @@ def tag_and_prepare_recipient_share_button(
                 y: Math.round((r.y + r.height / 2) * 10) / 10,
             }},
             button_text: txt,
-            already_shared: (txt === '已分享' || txt === '已发送'),
+            data_userid: dataUserId,
+            already_shared: (txt === '捎句话' || txt === '已分享' || txt === '已发送' || /hasShared/i.test(cls)),
             disabled: Boolean(btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true' || cs.pointerEvents === 'none'),
             scrolled_inner: scrolledInner,
         }};
@@ -2023,12 +2057,19 @@ def tag_and_prepare_recipient_share_button(
     occ = cdpmod.check_strict_occlusion_at_point(
         cdp, pt["x"], pt["y"], nonce=nonce,
     )
+    resolved_uid = str(
+        btn_info.get("data_userid")
+        or matched_row.get("data_userid")
+        or matched_row.get("uid")
+        or ""
+    ).strip()
     return {
         "found": True,
         "target_nonce": nonce,
         "rect": btn_info["rect"],
         "click_point": pt,
         "button_text": btn_info["button_text"],
+        "data_userid": resolved_uid,
         "already_shared": bool(btn_info["already_shared"]),
         "disabled": bool(btn_info["disabled"]),
         "scrolled_inner": bool(btn_info["scrolled_inner"]),
@@ -2036,29 +2077,173 @@ def tag_and_prepare_recipient_share_button(
     }
 
 
-def read_share_button_post_state(cdp: cdpmod.CDPClient, btn_nonce: str) -> Dict[str, Any]:
-    """Read whether the tagged share button flipped to '已分享' / disabled after clicking."""
+def read_share_button_post_state(
+    cdp: cdpmod.CDPClient,
+    btn_nonce: str,
+    data_userid: str = "",
+    recipient_name: str = "",
+) -> Dict[str, Any]:
+    """
+    Read whether the recipient's share button flipped after clicking.
+    Live-verified on Douyin Web (ImShare): clicking '分享' flips button text to '捎句话'
+    (remaining clickable with CSS module class *hasShared*) rather than disabling it.
+    Falls back to [data-userid] and recipient-row matching inside the popover if React
+    replaces the DOM node and drops the temporary nonce attribute.
+    """
+    norm_uid = str(data_userid or "").strip()
+    norm_name = normalize_recipient_name(recipient_name or "")
     try:
         res = cdp.eval_js(f"""(() => {{
-            const btn = document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]');
-            if (!btn) return {{exists: false, flipped: false, button_text: ''}};
+            const btnTextRe = /^(分享|捎句话|已分享|发送|已发送)$/;
+            let btn = {json.dumps(btn_nonce or "")}
+                ? document.querySelector('[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]')
+                : null;
+            let foundVia = btn ? 'nonce' : '';
+
+            const findPanel = () => {{
+                const containers = [...document.querySelectorAll('[data-e2e="video-share-container"]')];
+                for (const c of containers) {{
+                    for (const ch of [...c.children]) {{
+                        const cs = getComputedStyle(ch);
+                        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                        const r = ch.getBoundingClientRect();
+                        if (r.width >= {POPOVER_MIN_WIDTH} && r.height >= {POPOVER_MIN_HEIGHT}) return ch;
+                    }}
+                }}
+                return null;
+            }};
+
+            const uidTarget = {json.dumps(norm_uid)};
+            const nameTarget = {json.dumps(norm_name)};
+            if (!btn && (uidTarget || nameTarget)) {{
+                const panel = findPanel();
+                if (panel) {{
+                    if (uidTarget) {{
+                        const uidMatches = [...panel.querySelectorAll('[data-userid]')].filter(
+                            el => String(el.getAttribute('data-userid') || '').trim() === uidTarget
+                        );
+                        if (uidMatches.length === 1) {{
+                            btn = uidMatches[0];
+                            foundVia = 'data_userid';
+                        }}
+                    }}
+                    if (!btn && nameTarget) {{
+                        const rawBtns = [...panel.querySelectorAll('div, button, span')].filter(el => {{
+                            const cs = getComputedStyle(el);
+                            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 32 || r.height < 18 || r.width > 120 || r.height > 48) return false;
+                            const txt = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+                            if (!btnTextRe.test(txt)) return false;
+                            return ![...el.children].some(ch => btnTextRe.test(String(ch.innerText || '').replace(/\\s+/g, ' ').trim()));
+                        }});
+                        const matchedBtns = [];
+                        for (const cand of rawBtns) {{
+                            let row = cand.parentElement;
+                            let bestRow = null;
+                            for (let d = 0; d < 5 && row && row !== panel; d++, row = row.parentElement) {{
+                                const rr = row.getBoundingClientRect();
+                                if (rr.height >= 36 && rr.height <= 96 && rr.width >= 160 && rawBtns.filter(b => row.contains(b)).length === 1) {{
+                                    bestRow = row;
+                                    if (row.querySelector('img')) break;
+                                }}
+                            }}
+                            if (!bestRow) continue;
+                            const clone = bestRow.cloneNode(true);
+                            for (const cn of [...clone.querySelectorAll('div, button, span')]) {{
+                                const t = String(cn.innerText || '').replace(/\\s+/g, ' ').trim();
+                                if (btnTextRe.test(t) && cn.children.length === 0) cn.remove();
+                            }}
+                            const lines = String(clone.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean)
+                                .filter(s => !btnTextRe.test(s));
+                            const nm = (lines[0] || '').replace(/[\\u200b\\u200c\\u200d\\ufeff]/g, '').replace(/\\s+/g, ' ').trim();
+                            if (nm === nameTarget) matchedBtns.push(cand);
+                        }}
+                        if (matchedBtns.length === 1) {{
+                            btn = matchedBtns[0];
+                            foundVia = 'recipient_name';
+                        }}
+                    }}
+                }}
+            }}
+
+            if (!btn) return {{exists: false, flipped: false, button_text: '', found_via: ''}};
             const txt = String(btn.innerText || '').replace(/\\s+/g, ' ').trim();
             const cs = getComputedStyle(btn);
             const cls = String(btn.className || '');
+            const hasSharedCls = /hasShared/i.test(cls);
             const disabled = Boolean(
                 btn.hasAttribute('disabled')
                 || btn.getAttribute('aria-disabled') === 'true'
                 || /disabled|shared|sent/i.test(cls)
                 || cs.pointerEvents === 'none'
             );
-            const flipped = (txt === '已分享' || txt === '已发送' || (disabled && txt !== '分享'));
-            return {{exists: true, flipped, button_text: txt, disabled}};
+            const flipped = (
+                txt === '捎句话'
+                || txt === '已分享'
+                || txt === '已发送'
+                || hasSharedCls
+                || (disabled && txt !== '分享')
+            );
+            return {{
+                exists: true,
+                flipped,
+                button_text: txt,
+                disabled,
+                has_shared_class: hasSharedCls,
+                found_via: foundVia,
+            }};
         }})()""", timeout=3.0)
         if isinstance(res, dict):
             return res
     except Exception:
         pass
-    return {"exists": False, "flipped": False, "button_text": ""}
+    return {"exists": False, "flipped": False, "button_text": "", "found_via": ""}
+
+
+def capture_share_toast(cdp: cdpmod.CDPClient) -> str:
+    """
+    Capture visible share toast (e.g. '分享成功' / '分享失败').
+    Checks cdpmod.capture_visible_toast first, then falls back to scanning short fixed /
+    high-z-index floating overlays outside [data-e2e='video-share-container'] so CSS-module-hashed
+    custom Douyin toast portals are never missed.
+    """
+    base = cdpmod.capture_visible_toast(cdp)
+    if base:
+        return base
+    try:
+        extra = cdp.eval_js("""(() => {
+            const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+            const toastRe = /分享成功|分享失败|已分享|发送成功|发送失败|无法分享|不能分享|暂不支持分享|操作频繁|操作过于频繁|频繁|太快|手速|稍后再试|限流|隐私设置|拉黑|黑名单|对方设置|安全验证|滑块|请先登录|未登录|登录失效/;
+            const cands = [];
+            const nodes = document.querySelectorAll('div, span, p');
+            for (const el of nodes) {
+                if (el.closest('[data-e2e="video-share-container"]')) continue;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                const pos = cs.position;
+                const zi = parseInt(cs.zIndex || '0', 10) || 0;
+                if (pos !== 'fixed' && zi < 100) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 36 || r.width > 540 || r.height < 16 || r.height > 110) continue;
+                if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+                const txt = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (txt.length < 2 || txt.length > 80) continue;
+                if (!toastRe.test(txt)) continue;
+                // Prefer leaf-most matching floating toast element
+                const childMatch = [...el.children].some(ch => toastRe.test(String(ch.innerText || '').replace(/\\s+/g, ' ').trim()));
+                if (childMatch) continue;
+                cands.push({txt, zi, area: r.width * r.height});
+            }
+            if (!cands.length) return '';
+            cands.sort((a, b) => (b.zi - a.zi) || (a.area - b.area));
+            return cands[0].txt;
+        })()""", timeout=2.5)
+        if isinstance(extra, str) and extra.strip():
+            return str(cdpmod.sanitize_surrogates(extra)).strip()
+    except Exception:
+        pass
+    return ""
 
 
 def maybe_handle_secondary_share_modal(
@@ -2149,6 +2334,449 @@ def maybe_handle_secondary_share_modal(
         "note_reason": note_reason,
         "confirm_clicked": confirm_clicked,
     }
+
+
+def _focus_chat_composer(
+    cdp: cdpmod.CDPClient,
+    click: bool = True,
+    move_caret_end: bool = True,
+) -> Dict[str, Any]:
+    """Locate, focus, and verify DOM focus on the active Douyin /chat composer box."""
+    def _locate_and_focus(do_dom_focus: bool, caret_end: bool) -> Dict[str, Any]:
+        res = cdp.eval_js(f"""(() => {{
+            const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+            const cands = [...document.querySelectorAll('.messageEditorinputArea[contenteditable="true"], [contenteditable="true"], textarea')].filter(e => {{
+                const cs = getComputedStyle(e);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
+                const ph = (e.getAttribute('placeholder') || e.getAttribute('aria-label') || '').trim();
+                if (/搜索/.test(ph)) return false;
+                const r = e.getBoundingClientRect();
+                return r.width > 80 && r.height > 20 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+            }});
+            if (!cands.length) return {{found: false, focused: false}};
+            cands.sort((a, b) => {{
+                const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+                return (rb.bottom - ra.bottom) || (rb.width * rb.height - ra.width * ra.height);
+            }});
+            const box = cands[0];
+            const r = box.getBoundingClientRect();
+            if ({'true' if do_dom_focus else 'false'}) {{
+                try {{ box.focus({{preventScroll: true}}); }} catch (_) {{ try {{ box.focus(); }} catch (__) {{}} }}
+                if ({'true' if caret_end else 'false'}) {{
+                    try {{
+                        if (box.isContentEditable) {{
+                            const range = document.createRange();
+                            range.selectNodeContents(box);
+                            range.collapse(false);
+                            const sel = window.getSelection();
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }} else if (typeof box.selectionStart === 'number') {{
+                            const n = (box.value || '').length;
+                            box.setSelectionRange(n, n);
+                        }}
+                    }} catch (_) {{}}
+                }}
+            }}
+            const ae = document.activeElement;
+            const focused = Boolean(ae && (ae === box || box.contains(ae)));
+            return {{
+                found: true,
+                focused,
+                x: Math.round((r.x + r.width / 2) * 10) / 10,
+                y: Math.round((r.y + r.height / 2) * 10) / 10,
+                tag: box.tagName,
+            }};
+        }})()""", timeout=4.0)
+        return res if isinstance(res, dict) else {"found": False, "focused": False}
+
+    info = _locate_and_focus(do_dom_focus=not click, caret_end=move_caret_end)
+    if not info.get("found"):
+        return info
+    if click:
+        cdp.human_click(info["x"], info["y"])
+        time.sleep(0.12)
+        info = _locate_and_focus(do_dom_focus=True, caret_end=move_caret_end)
+        if not info.get("focused"):
+            cdp.human_click(info["x"], info["y"])
+            time.sleep(0.12)
+            info = _locate_and_focus(do_dom_focus=True, caret_end=move_caret_end)
+    elif not info.get("focused"):
+        info = _locate_and_focus(do_dom_focus=True, caret_end=move_caret_end)
+    return info
+
+
+def send_share_note_via_chat_tab(
+    chat_name: str,
+    note_text: str,
+    aweme_id: str,
+    task_id: str,
+    db_path: Path = STATE_DB,
+    send_env_file: Path = SEND_ENV_FILE,
+) -> Dict[str, Any]:
+    """
+    Option A follow-up: after a share card is CONFIRMED on the work Tab, send --note as a
+    follow-up text message to the same whitelisted recipient on the dedicated /chat Tab.
+    Protected by its own 5-state idempotent ledger row (action_type='share_note') and
+    the Phase 2 chat_send write safety guard (cooldown + SEESTARS_FUSE_CHAT_1H).
+    """
+    clean_chat = normalize_recipient_name(chat_name)
+    clean_note = str(note_text or "").strip()
+    note_lkey = resolve_share_ledger_key(aweme_id, clean_chat)
+    if not clean_note or not clean_chat:
+        return {
+            "ok": False,
+            "sent": False,
+            "note_applied": False,
+            "note_via": "chat_followup",
+            "note_reason": "empty_note_or_chat",
+        }
+
+    # 1. Independent 5-state idempotent ledger check for share_note (never double-send)
+    da.init_schema(db_path)
+    existing = da.get_action(task_id, note_lkey, "share_note", db_path=db_path)
+    if existing:
+        st = existing.get("status")
+        if st == da.STATUS_CONFIRMED:
+            return {
+                "ok": True,
+                "already_confirmed": True,
+                "sent": False,
+                "verified": True,
+                "note_applied": True,
+                "note_via": "chat_followup",
+                "note_reason": "already_confirmed_in_ledger",
+                "ledger_target": note_lkey,
+                "ledger_action_type": "share_note",
+                "ledger_status": da.STATUS_CONFIRMED,
+            }
+        if st in (da.STATUS_SENDING, da.STATUS_UNKNOWN_NEED_AUDIT):
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": f"note_ledger_blocked:{st}",
+                "ledger_target": note_lkey,
+                "ledger_action_type": "share_note",
+                "ledger_status": st,
+            }
+
+    # 2. Phase 2 safety guard for chat_send (cooldown + SEESTARS_FUSE_CHAT_1H)
+    guard = cdpmod.evaluate_write_safety_guards(
+        "chat_send",
+        cdp=None,
+        check_account=False,
+        db_path=db_path,
+        send_env_file=send_env_file,
+    )
+    if not guard.get("ok"):
+        return {
+            "ok": False,
+            "sent": False,
+            "verified": False,
+            "note_applied": False,
+            "note_via": "chat_followup",
+            "note_reason": f"chat_followup_blocked:{guard.get('error') or 'guard'}",
+            "blocked_by": guard.get("blocked_by", []),
+            "safety_guards": guard,
+            "ledger_target": note_lkey,
+            "ledger_action_type": "share_note",
+        }
+
+    # 3. Connect to dedicated hydrated /chat Tab (strict dual-tab isolation)
+    claimed_note = False
+    enter_dispatched = False
+    chat_cdp: Optional[cdpmod.CDPClient] = None
+    try:
+        ensure_info = ensure_chat_tab(wait_hydrated=True, timeout=12.0)
+        if not ensure_info.get("ok"):
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": ensure_info.get("error") or "ensure_chat_tab_failed",
+                "ensure_chat": ensure_info,
+            }
+        chat_tab = get_chat_tab(create_if_missing=False)
+        chat_cdp = CDPClient(
+            chat_tab["webSocketDebuggerUrl"],
+            timeout=15.0,
+            role="chat",
+            target_id=chat_tab.get("id", ""),
+            tab_url=chat_tab.get("url", ""),
+        )
+        chat_cdp.bring_to_front()
+        time.sleep(0.10)
+
+        chat_safety = cdpmod.check_safety(chat_cdp)
+        if chat_safety.get("captcha_detected") or chat_safety.get("login_expired"):
+            reason = "chat_captcha_detected" if chat_safety.get("captcha_detected") else "chat_login_expired"
+            dc.log_safety_pause(f"share_note_{reason}", f"aweme={aweme_id} to={clean_chat}", db_path=db_path)
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": reason,
+                "pause_for_human": True,
+                "safety": chat_safety,
+            }
+        cur_chat_url = chat_safety.get("url") or str(chat_cdp.eval_js("location.href") or "")
+        if not is_chat_url(cur_chat_url):
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": f"chat_tab_not_on_chat_url:{cur_chat_url[:80]}",
+            }
+
+        opened = douyin_chat.ensure_conversation_open(chat_cdp, clean_chat)
+        if not opened.get("ok"):
+            diag = {} if "diag_screenshot" in opened else cdpmod.capture_failure_diag(
+                chat_cdp, "share_note_open_chat_failed", hint={"chat": clean_chat, "aweme_id": aweme_id}
+            )
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": opened.get("error") or "chat_open_failed",
+                "chat_open": opened,
+                **diag,
+            }
+
+        focus_pre = _focus_chat_composer(chat_cdp, click=True, move_caret_end=True)
+        if not focus_pre.get("found"):
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": "chat_input_not_found",
+            }
+        if not focus_pre.get("focused"):
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": "chat_input_focus_failed",
+            }
+
+        # 4. Atomic ledger claim -> SENDING right before typing/submitting
+        claim_note = da.claim(
+            task_id,
+            note_lkey,
+            "share_note",
+            detail=f"note_to:{clean_chat[:40]}",
+            allow_retry_failed=True,
+            max_attempts=2,
+            db_path=db_path,
+        )
+        if not claim_note.get("can_send"):
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": "note_ledger_claim_rejected",
+                "claim": claim_note,
+            }
+        claimed_note = True
+
+        time.sleep(random.uniform(0.30, 0.65))
+        chat_cdp.call("Input.insertText", {"text": clean_note})
+        time.sleep(min(1.8, 0.30 + len(clean_note) * 0.025) + random.uniform(0.10, 0.30))
+
+        focus_send = _focus_chat_composer(chat_cdp, click=False, move_caret_end=True)
+        if not focus_send.get("focused"):
+            try:
+                douyin_chat.clear_chat_composer(chat_cdp)
+            except Exception:
+                pass
+            da.mark(
+                task_id, note_lkey, "share_note", da.STATUS_FAILED_DEFINITE,
+                detail="chat_input_lost_focus_before_send", db_path=db_path,
+            )
+            return {
+                "ok": False,
+                "sent": False,
+                "verified": False,
+                "note_applied": False,
+                "note_via": "chat_followup",
+                "note_reason": "chat_input_lost_focus_before_send",
+                "ledger_target": note_lkey,
+                "ledger_action_type": "share_note",
+                "ledger_status": da.STATUS_FAILED_DEFINITE,
+            }
+
+        chat_cdp.call("Network.enable", cdpmod.NETWORK_ENABLE_PARAMS)
+        chat_cdp.events.clear()
+        enter_dispatched = True
+        chat_cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "windowsVirtualKeyCode": 13})
+        time.sleep(0.05)
+        chat_cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "windowsVirtualKeyCode": 13})
+        chat_cdp.pump_events(2.0)
+
+        batch, chat_cdp.events = chat_cdp.events, []
+        send_xhrs: List[Dict[str, Any]] = []
+        for ev in batch:
+            if ev.get("method") == "Network.responseReceived":
+                resp = (ev.get("params") or {}).get("response") or {}
+                u = str(resp.get("url") or "")
+                if any(k in u for k in ("send_message", "message/send", "/im/", "im_api", "imapi.douyin.com", "imapi.snssdk.com")):
+                    send_xhrs.append({"status": resp.get("status"), "url": u.split("?")[0][-70:]})
+
+        probe_text = clean_note[:24]
+        probe_json = json.dumps(probe_text)
+        verify_dom = chat_cdp.eval_js(f"""(() => {{
+            const listEl = document.querySelector('.messageMessageListlist, [class*="messageList"], [class*="MessageList"]');
+            const listText = listEl ? String(listEl.innerText || '') : String((document.body && document.body.innerText) || '');
+            const domPresent = listText.includes({probe_json});
+            const ed = document.querySelector('.messageEditorinputArea[contenteditable="true"], .messageEditorinputArea');
+            const edText = ed ? String(ed.innerText || '').replace(/[\\u200b\\u200c\\u200d\\ufeff]/g, '').trim() : '';
+            return {{dom_present: domPresent, composer_cleared: edText.length === 0}};
+        }})()""", timeout=4.0) or {}
+        dom_present = bool(verify_dom.get("dom_present"))
+        composer_cleared = bool(verify_dom.get("composer_cleared"))
+
+        http_ok = any(x.get("status") == 200 for x in send_xhrs) if send_xhrs else None
+        http_err = any(isinstance(x.get("status"), int) and x["status"] >= 400 for x in send_xhrs)
+        verified = bool(
+            (not http_err)
+            and dom_present
+            and (http_ok is True or (http_ok is None and composer_cleared))
+        )
+
+        # Keep composer clean & focused like `say` / `reply`
+        try:
+            _focus_chat_composer(chat_cdp, click=True, move_caret_end=True)
+        except Exception:
+            pass
+
+        # Record send_log + Phase 2 chat_send write fuse
+        try:
+            with cdpmod.open_db(db_path) as con:
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS send_log ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, chat_name TEXT, "
+                    "sent_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+                )
+                con.execute("INSERT INTO send_log(chat_name) VALUES(?)", (clean_chat,))
+        except Exception:
+            pass
+        try:
+            cdpmod.record_write_fuse_event("chat_send", target_key=clean_chat, db_path=db_path)
+        except Exception:
+            pass
+
+        rate_limited = False
+        cooldown_info = None
+        if verified:
+            da.mark(
+                task_id, note_lkey, "share_note", da.STATUS_CONFIRMED,
+                detail="sent_via_chat_followup", db_path=db_path,
+            )
+            cdpmod.reset_cooldown_streak_on_success(db_path=db_path)
+            dc.log_info_event(
+                "share_note_confirmed",
+                f"task={task_id} target={note_lkey} xhr={len(send_xhrs)}",
+                db_path=db_path,
+            )
+            return {
+                "ok": True,
+                "sent": True,
+                "verified": True,
+                "note_applied": True,
+                "note_via": "chat_followup",
+                "note_reason": "sent_via_chat_followup",
+                "ledger_target": note_lkey,
+                "ledger_action_type": "share_note",
+                "ledger_status": da.STATUS_CONFIRMED,
+                "chat": clean_chat,
+                "found_via": opened.get("found_via"),
+                "chat_tab_created": bool(ensure_info.get("created", False)),
+                "dom_present": dom_present,
+                "composer_cleared": composer_cleared,
+                "send_xhrs": send_xhrs[:8],
+            }
+
+        toast = capture_share_toast(chat_cdp)
+        if toast and cdpmod.RATE_LIMIT_MSG_RE.search(toast):
+            rate_limited = True
+            try:
+                cooldown_info = cdpmod.record_rate_limit_cooldown(f"share_note:{toast}", db_path=db_path)
+            except Exception:
+                pass
+        da.mark(
+            task_id, note_lkey, "share_note", da.STATUS_UNKNOWN_NEED_AUDIT,
+            detail="chat_followup_unverified", db_path=db_path,
+        )
+        dc.log_info_event(
+            "share_note_unknown_need_audit",
+            f"task={task_id} target={note_lkey} dom={dom_present} xhr={len(send_xhrs)}",
+            db_path=db_path,
+        )
+        return {
+            "ok": False,
+            "sent": True,
+            "verified": False,
+            "note_applied": False,
+            "note_via": "chat_followup",
+            "note_reason": "chat_followup_unverified",
+            "ledger_target": note_lkey,
+            "ledger_action_type": "share_note",
+            "ledger_status": da.STATUS_UNKNOWN_NEED_AUDIT,
+            "chat": clean_chat,
+            "found_via": opened.get("found_via"),
+            "dom_present": dom_present,
+            "composer_cleared": composer_cleared,
+            "send_xhrs": send_xhrs[:8],
+            "toast_text": toast,
+            "rate_limited": rate_limited,
+            **({"cooldown": cooldown_info} if cooldown_info else {}),
+        }
+    except Exception as exc:
+        if claimed_note:
+            try:
+                da.mark(
+                    task_id,
+                    note_lkey,
+                    "share_note",
+                    da.STATUS_UNKNOWN_NEED_AUDIT if enter_dispatched else da.STATUS_FAILED_DEFINITE,
+                    detail=f"exception:{repr(exc)[:180]}",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "sent": enter_dispatched,
+            "verified": False,
+            "note_applied": False,
+            "note_via": "chat_followup",
+            "note_reason": f"chat_followup_exception:{repr(exc)[:140]}",
+            "error": repr(exc)[:200],
+            "ledger_target": note_lkey,
+            "ledger_action_type": "share_note",
+            "ledger_status": (
+                da.STATUS_UNKNOWN_NEED_AUDIT if enter_dispatched else da.STATUS_FAILED_DEFINITE
+            ) if claimed_note else None,
+        }
+    finally:
+        if chat_cdp is not None:
+            chat_cdp.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2368,6 +2996,9 @@ def run_share(
     park_info: Dict[str, Any] = {"parked": False, "skipped": bool(getattr(args, "no_park", False))}
     popover_opened = False
     popover_closed_already = False
+    tags_cleared = False
+    work_parked_already = False
+    work_cdp_closed = False
     claimed_row = False
     click_dispatched = False
     trigger_nonce: Optional[str] = None
@@ -2897,11 +3528,15 @@ def run_share(
             close_info = close_share_popover(cdp)
             popover_closed_already = True
             has_note_input = bool(popover_snap.get("has_note_input"))
-            note_reason = (
-                "no_note_provided"
-                if not note_text
-                else ("dry_run_not_sent" if has_note_input else "popover_has_no_note_input")
-            )
+            if not note_text:
+                note_via = None
+                note_reason = "no_note_provided"
+            elif has_note_input:
+                note_via = "share_modal"
+                note_reason = "dry_run_not_sent"
+            else:
+                note_via = "chat_followup"
+                note_reason = "dry_run_would_send_via_chat_followup"
             cur_url_end = str(cdp.eval_js("location.href") or "")
             _set_result({
                 "ok": True,
@@ -2935,6 +3570,7 @@ def run_share(
                 "button_locate": {k: v for k, v in btn_loc.items() if k != "target_nonce"},
                 "note_requested": note_text or None,
                 "note_applied": False,
+                "note_via": note_via,
                 "note_reason": note_reason,
                 "screenshot": shot_info,
             }, EXIT_OK)
@@ -3058,15 +3694,24 @@ def run_share(
         time.sleep(0.05)
         click_dispatched = True
         bpt = btn_loc["click_point"]
+        btn_data_userid = str(
+            btn_loc.get("data_userid")
+            or matched_row.get("data_userid")
+            or matched_row.get("uid")
+            or ""
+        ).strip()
+        matched_name = str(matched_row.get("name") or to_norm)
+        click_ts = time.time()
         cdp.human_click(bpt["x"], bpt["y"])
 
-        # Check if a secondary confirm/note modal appeared; handle --note honestly (NEVER fake it!)
-        time.sleep(0.35)
-        cdp.pump_events(0.20)
-        net.collect(cdp)
-        modal_info = maybe_handle_secondary_share_modal(cdp, note=note_text)
-
-        # 13E. Double-verification wait loop (passive XHR + DOM button flip + visible toast)
+        # 13E. Double-verification wait loop (starts immediately so transient '分享成功' toast is caught!)
+        modal_checked = False
+        modal_info: Dict[str, Any] = {
+            "modal_found": False,
+            "note_applied": False,
+            "note_reason": "popover_has_no_note_input" if note_text else "no_note_provided",
+            "confirm_clicked": False,
+        }
         send_res: Optional[Dict[str, Any]] = None
         toast_text = ""
         dom_flipped = False
@@ -3075,7 +3720,7 @@ def run_share(
         got_xhr_ts: Optional[float] = None
 
         while time.time() < wait_dl:
-            cdp.pump_events(0.25)
+            cdp.pump_events(0.15)
             net.collect(cdp, include_unfinished_send=(time.time() > wait_dl - 1.0))
             latest = net.pick_best_send_response()
             if latest is not None:
@@ -3087,23 +3732,30 @@ def run_share(
                     or (isinstance(http_st, int) and 400 <= http_st < 500)
                 )
                 if is_reject:
-                    time.sleep(0.35)
-                    toast_text = cdpmod.capture_visible_toast(cdp) or toast_text
+                    time.sleep(0.30)
+                    toast_text = capture_share_toast(cdp) or toast_text
                     break
                 if http_st == 200 and (eff_code == 0 or send_res.get("binary_ok")):
                     if got_xhr_ts is None:
                         got_xhr_ts = time.time()
 
-            btn_post_state = read_share_button_post_state(cdp, btn_nonce)
+            btn_post_state = read_share_button_post_state(
+                cdp, btn_nonce, data_userid=btn_data_userid, recipient_name=matched_name,
+            )
             if btn_post_state.get("flipped"):
                 dom_flipped = True
 
-            cur_toast = cdpmod.capture_visible_toast(cdp)
+            cur_toast = capture_share_toast(cdp)
             if cur_toast:
                 toast_text = cur_toast
 
             pos_toast = bool(toast_text and POSITIVE_SHARE_TOAST_RE.search(toast_text) and not NEGATIVE_SHARE_TOAST_RE.search(toast_text))
             neg_toast = bool(toast_text and NEGATIVE_SHARE_TOAST_RE.search(toast_text))
+
+            # Lazily probe for a secondary confirm/note modal only if no immediate send signal appeared
+            if not modal_checked and not dom_flipped and not pos_toast and send_res is None and (time.time() - click_ts) >= 0.35:
+                modal_checked = True
+                modal_info = maybe_handle_secondary_share_modal(cdp, note=note_text)
 
             if send_res and send_res.get("http_status") == 200 and (
                 send_res.get("effective_status_code") == 0 or send_res.get("binary_ok")
@@ -3122,10 +3774,12 @@ def run_share(
         if best_final is not None:
             send_res = best_final
         if not dom_flipped:
-            btn_post_state = read_share_button_post_state(cdp, btn_nonce)
+            btn_post_state = read_share_button_post_state(
+                cdp, btn_nonce, data_userid=btn_data_userid, recipient_name=matched_name,
+            )
             dom_flipped = bool(btn_post_state.get("flipped"))
         if not toast_text:
-            toast_text = cdpmod.capture_visible_toast(cdp)
+            toast_text = capture_share_toast(cdp)
 
         post_safety = cdpmod.check_safety(cdp)
         post_url = post_safety["url"] or str(cdp.eval_js("location.href") or "")
@@ -3192,8 +3846,55 @@ def run_share(
         close_info = close_share_popover(cdp)
         popover_closed_already = True
 
+        # Option A: if share card is CONFIRMED and --note was requested (not already applied in modal),
+        # park & close work Tab FIRST to preserve strict dual-tab isolation & Pi RAM, then follow up
+        # on the dedicated /chat Tab.
+        note_applied = bool(modal_info.get("note_applied", False))
+        note_via: Optional[str] = "share_modal" if note_applied else None
+        note_reason: Optional[str] = modal_info.get("note_reason") if note_applied else ("no_note_provided" if not note_text else None)
+        note_followup: Optional[Dict[str, Any]] = None
+        final_ok = bool(outcome["ok"])
+        final_exit_code = int(outcome["exit_code"])
+        final_warning = outcome.get("warning")
+
+        if note_text and not note_applied:
+            if outcome["ledger_status"] == da.STATUS_CONFIRMED and not outcome["pause_for_human"]:
+                for _nonce in (btn_nonce, trigger_nonce):
+                    if _nonce:
+                        cdpmod.clear_element_tag(cdp, _nonce)
+                tags_cleared = True
+                if not getattr(args, "no_park", False):
+                    try:
+                        park_info = park_work_and_refocus_chat(cdp, cdp.target_id, db_path=db_path)
+                    except Exception as pe:
+                        park_info = {"parked": False, "error": repr(pe)[:160]}
+                    work_parked_already = True
+                cdp.close()
+                work_cdp_closed = True
+
+                note_followup = send_share_note_via_chat_tab(
+                    chat_name=to_norm,
+                    note_text=note_text,
+                    aweme_id=aweme_id,
+                    task_id=task_id,
+                    db_path=db_path,
+                    send_env_file=send_env_file,
+                )
+                note_applied = bool(note_followup.get("note_applied"))
+                note_via = note_followup.get("note_via") or "chat_followup"
+                note_reason = note_followup.get("note_reason")
+                if note_followup.get("pause_for_human"):
+                    final_ok = False
+                    final_exit_code = EXIT_CAPTCHA_OR_AUTH
+                    final_warning = "share_card_confirmed_but_chat_note_paused_for_human"
+                elif not note_applied:
+                    final_warning = "share_card_confirmed_but_note_failed"
+            else:
+                note_via = None
+                note_reason = "skipped_share_card_not_confirmed"
+
         _set_result({
-            "ok": outcome["ok"],
+            "ok": final_ok,
             "dry_run": False,
             "status": "shared" if outcome["ledger_status"] == da.STATUS_CONFIRMED else outcome["ledger_status"].lower(),
             "clicked": True,
@@ -3214,6 +3915,7 @@ def run_share(
             "dual_verified": outcome["dual_verified"],
             "rate_limited": bool(outcome.get("rate_limited", False)),
             **({"cooldown": cooldown_info} if cooldown_info else {}),
+            **({"warning": final_warning} if final_warning else {}),
             "reason": outcome["reason"],
             "error_code": outcome.get("error_code"),
             "error_category": outcome.get("error_category"),
@@ -3221,8 +3923,10 @@ def run_share(
             "retryable": bool(outcome.get("retryable", False)),
             "toast_text": outcome.get("toast_text", ""),
             "note_requested": note_text or None,
-            "note_applied": bool(modal_info.get("note_applied", False)),
-            "note_reason": modal_info.get("note_reason"),
+            "note_applied": note_applied,
+            "note_via": note_via,
+            "note_reason": note_reason,
+            **({"note_followup": note_followup} if note_followup is not None else {}),
             "secondary_modal": modal_info,
             "recipient": recipient_summary,
             "button_post_state": btn_post_state,
@@ -3233,7 +3937,7 @@ def run_share(
             "send_failures": net.send_failures,
             "safety_after": post_safety,
             "screenshot": shot_info,
-        }, outcome["exit_code"])
+        }, final_exit_code)
         return result_payload, result_code
 
     except Exception as e:
@@ -3265,22 +3969,24 @@ def run_share(
         return result_payload, result_code
 
     finally:
-        if popover_opened and not popover_closed_already:
+        if popover_opened and not popover_closed_already and not work_cdp_closed:
             try:
                 close_info = close_share_popover(cdp, timeout=1.5)
                 result_payload["popover_closed"] = bool(close_info.get("closed"))
             except Exception:
                 result_payload["popover_closed"] = False
-        for _nonce in (btn_nonce, trigger_nonce):
-            if _nonce:
-                cdpmod.clear_element_tag(cdp, _nonce)
-        if not getattr(args, "no_park", False):
+        if not tags_cleared and not work_cdp_closed:
+            for _nonce in (btn_nonce, trigger_nonce):
+                if _nonce:
+                    cdpmod.clear_element_tag(cdp, _nonce)
+        if not work_parked_already and not getattr(args, "no_park", False) and not work_cdp_closed:
             try:
                 park_info = park_work_and_refocus_chat(cdp, cdp.target_id, db_path=db_path)
             except Exception as pe:
                 park_info = {"parked": False, "error": repr(pe)[:160]}
         result_payload["park"] = park_info
-        cdp.close()
+        if not work_cdp_closed:
+            cdp.close()
 
 
 # ---------------------------------------------------------------------------
@@ -3291,7 +3997,7 @@ def add_share_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("target_pos", nargs="?", default=None, help="目标作品 aweme_id 或 /video/ /note/ /article/ URL（也可使用 --target）")
     parser.add_argument("--target", dest="target_opt", default=None, help="目标作品 aweme_id 或 URL")
     parser.add_argument("--to", default="", help="目标好友或群聊名称（--send 时必须在 allowed_chats 白名单内）")
-    parser.add_argument("--note", default="", help="可选附言（前置敏感词检查；若抖音浮层无附言框将诚实返回 note_applied=false）")
+    parser.add_argument("--note", default="", help="可选附言（前置敏感词检查；若抖音分享浮层无附言框，卡片 CONFIRMED 后自动切至 /chat Tab 补发附言）")
     parser.add_argument("--task-id", default="", help="幂等账本 task_id（action_type=share；--send 时必填，dry-run 仅只读预检）")
     parser.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto", help="作品页类型提示（默认 auto）")
 

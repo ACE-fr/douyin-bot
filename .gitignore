@@ -57,9 +57,10 @@ last_refs*.json
 *.zip
 tmp/
 
-# Local sync & PII blocklist configs (NEVER commit!)
+# Local sync, test targets & PII blocklist configs (NEVER commit!)
 .sync.env.local
 .pii-blocklist.local
+*.local.md
 
 # OS & editor files
 .DS_Store

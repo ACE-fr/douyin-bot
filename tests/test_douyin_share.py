@@ -794,7 +794,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertTrue(res["popover_closed"])
         self.assertTrue(shot_path.exists())
         self.assertFalse(res["note_applied"])
-        self.assertEqual(res["note_reason"], "popover_has_no_note_input")
+        self.assertEqual(res["note_via"], "chat_followup")
+        self.assertEqual(res["note_reason"], "dry_run_would_send_via_chat_followup")
         self.assertIsNone(da.get_action("dry", "7000000000000000001:非白名单好友", "share", db_path=self.db_path))
         m_park.assert_called_once()
         self.assertTrue(fake_cdp.closed)
@@ -824,6 +825,29 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
             screenshot="none",
             no_lock=True,
         )
+        call_order: List[str] = []
+
+        def _park_side_effect(*_a, **_kw):
+            call_order.append("park_work")
+            return {"parked": True, "chat_refocused": True}
+
+        def _note_followup_side_effect(**kwargs):
+            call_order.append("chat_followup")
+            self.assertTrue(fake_cdp.closed)  # work CDP MUST close before chat Tab opens!
+            self.assertEqual(kwargs["chat_name"], "测试好友")
+            self.assertEqual(kwargs["note_text"], "看看这个")
+            self.assertEqual(kwargs["aweme_id"], "7000000000000000001")
+            self.assertEqual(kwargs["task_id"], "task_live_1")
+            return {
+                "ok": True,
+                "sent": True,
+                "verified": True,
+                "note_applied": True,
+                "note_via": "chat_followup",
+                "note_reason": "sent_via_chat_followup",
+                "ledger_status": da.STATUS_CONFIRMED,
+            }
+
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
@@ -834,10 +858,11 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows)),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "popover_has_no_note_input", "confirm_clicked": False}),
-            mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "已分享", "disabled": True}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value="已分享"),
+            mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False}),
+            mock.patch.object(cdpmod, "capture_visible_toast", return_value="分享成功"),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
-            mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
+            mock.patch.object(ds, "park_work_and_refocus_chat", side_effect=_park_side_effect) as m_park,
+            mock.patch.object(ds, "send_share_note_via_chat_tab", side_effect=_note_followup_side_effect) as m_note,
             mock.patch("douyin_share.time.sleep", return_value=None),
         ):
             res, code = ds.run_share(args, db_path=self.db_path, send_env_file=self.env_path)
@@ -846,8 +871,12 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertTrue(res["ok"] and res["sent"] and res["dual_verified"])
         self.assertEqual(res["ledger_status"], da.STATUS_CONFIRMED)
         self.assertEqual(res["msg_id"], "7000000000000008888")
-        self.assertFalse(res["note_applied"])
-        self.assertEqual(res["note_reason"], "popover_has_no_note_input")
+        self.assertTrue(res["note_applied"])
+        self.assertEqual(res["note_via"], "chat_followup")
+        self.assertEqual(res["note_reason"], "sent_via_chat_followup")
+        self.assertEqual(call_order, ["park_work", "chat_followup"])
+        m_park.assert_called_once()
+        m_note.assert_called_once()
         self.assertEqual(len(fake_cdp.human_clicks), 1)
         self.assertIn("Escape", fake_cdp.keys)
         self.assertIn((10.0, 10.0), fake_cdp.mouse_moves)
@@ -1241,6 +1270,280 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         src = (BIN_DIR / "douyin_share.py").read_text(encoding="utf-8")
         self.assertNotIn("scrollIntoView({block: 'center'", src)
         self.assertNotIn('scrollIntoView({block: "center"', src)
+
+    def test_imapi_protobuf_200_shaojuhua_flip_and_floating_toast_fallback(self):
+        # 1. imapi.douyin.com HTTP 200 binary protobuf sets binary_ok=True even without literal protobuf Content-Type
+        pb_imapi = ds.parse_share_send_payload(
+            None, 200, raw_body_len=64, raw_body_preview="\x08\x01\x12\x05hello",
+            method="POST", content_type="", url="https://imapi.douyin.com/v1/message/send?aid=6383",
+        )
+        self.assertTrue(pb_imapi["binary_ok"])
+        self.assertFalse(pb_imapi["parse_ok"])
+
+        # HTML error page or empty 200 on imapi MUST NOT set binary_ok=True
+        html_imapi = ds.parse_share_send_payload(
+            None, 200, raw_body_len=200, raw_body_preview="<!DOCTYPE html><html>",
+            method="POST", content_type="text/html", url="https://imapi.douyin.com/v1/message/send",
+        )
+        self.assertFalse(html_imapi["binary_ok"])
+        empty_imapi = ds.parse_share_send_payload(
+            None, 200, raw_body_len=0, raw_body_preview="",
+            method="POST", content_type="application/x-protobuf", url="https://imapi.douyin.com/v1/message/send",
+        )
+        self.assertFalse(empty_imapi["binary_ok"])
+
+        # 2. Live-verified Douyin Web path: imapi.douyin.com base64 protobuf HTTP 200 + button flip to '捎句话' + '分享成功' toast
+        pb_b64 = base64.b64encode(b"\x08\xc8\x01\x12\x10im_share_ok_pb").decode("ascii")
+        send_events = [
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "req_pb", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send?aid=6383"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "req_pb", "type": "Fetch", "response": {"url": "https://imapi.douyin.com/v1/message/send?aid=6383", "status": 200, "headers": {}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "req_pb"}},
+        ]
+        fake_cdp = FakeShareCDP(
+            send_events_on_click=send_events,
+            response_bodies={"req_pb": {"body": pb_b64, "base64Encoded": True}},
+        )
+        btn_loc = _sample_btn_loc()
+        btn_loc["data_userid"] = "100000000001"
+        args = _make_args(
+            target_pos="7000000000000000001",
+            to="测试好友",
+            send=True,
+            task_id="task_pb_shaojuhua",
+            screenshot="none",
+            no_lock=True,
+        )
+        with (
+            mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
+            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
+            mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
+            mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
+            mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=btn_loc),
+            mock.patch.object(ds, "maybe_handle_secondary_share_modal", side_effect=AssertionError("should not delay for modal when immediately confirmed")),
+            mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False, "has_shared_class": True, "found_via": "data_userid"}) as m_post,
+            mock.patch.object(cdpmod, "capture_visible_toast", return_value=""),
+            mock.patch.object(fake_cdp, "eval_js", side_effect=lambda expr, **kw: (
+                "分享成功" if "toastRe" in expr else (fake_cdp.url if "location.href" in expr and len(expr) < 40 else True)
+            )),
+            mock.patch.object(ds, "is_share_popover_open", return_value=False),
+            mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            res, code = ds.run_share(args, db_path=self.db_path, send_env_file=self.env_path)
+
+        self.assertEqual(code, ds.EXIT_OK)
+        self.assertTrue(res["ok"] and res["xhr_confirmed"] and res["dom_flipped"] and res["toast_confirmed"] and res["dual_verified"])
+        self.assertEqual(res["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(res["button_post_state"]["button_text"], "捎句话")
+        self.assertEqual(res["toast_text"], "分享成功")
+        self.assertTrue(res["send_xhr"]["binary_ok"])
+        m_post.assert_called_with(fake_cdp, btn_loc["target_nonce"], data_userid="100000000001", recipient_name="测试好友")
+
+        # 3. Verify read_share_button_post_state JS checks '捎句话', hasShared, data-userid, and recipient-name fallback
+        cdp_probe = FakeShareCDP()
+        with mock.patch.object(cdp_probe, "eval_js", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False, "has_shared_class": True, "found_via": "data_userid"}) as m_eval:
+            st = ds.read_share_button_post_state(cdp_probe, "tnonce1", data_userid="123456", recipient_name="测试好友")
+        self.assertTrue(st["flipped"])
+        js_expr = m_eval.call_args[0][0]
+        self.assertIn("捎句话", js_expr)
+        self.assertIn("hasShared", js_expr)
+        self.assertIn("data-userid", js_expr)
+        self.assertIn("123456", js_expr)
+
+    def test_option_a_chat_note_followup_success_idempotent_fuse_and_skip_on_unconfirmed(self):
+        # 1. Real send_share_note_via_chat_tab happy path with fake /chat CDP
+        class FakeChatNoteCDP(FakeShareCDP):
+            def __init__(self):
+                super().__init__(url="https://www.douyin.com/chat")
+                self.role = "chat"
+                self.target_id = "fake-chat-tid"
+                self.enter_sent = False
+
+            def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
+                params = params or {}
+                if method == "Input.dispatchKeyEvent" and params.get("type") == "keyDown" and params.get("key") == "Enter":
+                    self.enter_sent = True
+                    self.events.append({
+                        "method": "Network.responseReceived",
+                        "params": {"response": {"url": "https://imapi.douyin.com/v1/message/send", "status": 200}},
+                    })
+                return super().call(method, params, timeout=timeout)
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
+                self.eval_exprs.append(expr)
+                if "location.href" in expr and len(expr) < 40:
+                    return self.url
+                if "messageEditorinputArea" in expr and "activeElement" in expr:
+                    return {"found": True, "focused": True, "x": 600.0, "y": 650.0, "tag": "DIV"}
+                if "dom_present" in expr and "composer_cleared" in expr:
+                    return {"dom_present": self.enter_sent, "composer_cleared": self.enter_sent}
+                return True
+
+        fake_chat = FakeChatNoteCDP()
+        with (
+            mock.patch.object(ds, "ensure_chat_tab", return_value={"ok": True, "created": False, "hydrated": True, "target_id": "fake-chat-tid", "url": "https://www.douyin.com/chat"}),
+            mock.patch.object(ds, "get_chat_tab", return_value={"id": "fake-chat-tid", "url": "https://www.douyin.com/chat", "webSocketDebuggerUrl": "ws://fake-chat"}),
+            mock.patch.object(ds, "CDPClient", return_value=fake_chat) as m_cdp_ctor,
+            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/chat"}),
+            mock.patch.object(ds.douyin_chat, "ensure_conversation_open", return_value={"ok": True, "found_via": "visible_list"}),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            nf = ds.send_share_note_via_chat_tab(
+                chat_name="测试好友",
+                note_text="这条视频超有意思",
+                aweme_id="7000000000000000001",
+                task_id="task_note_1",
+                db_path=self.db_path,
+                send_env_file=self.env_path,
+            )
+
+        self.assertTrue(nf["ok"] and nf["sent"] and nf["verified"] and nf["note_applied"])
+        self.assertEqual(nf["note_via"], "chat_followup")
+        self.assertEqual(nf["note_reason"], "sent_via_chat_followup")
+        self.assertEqual(nf["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(fake_chat.inserted_texts, ["这条视频超有意思"])
+        self.assertTrue(fake_chat.enter_sent)
+        self.assertTrue(fake_chat.closed)
+        self.assertEqual(m_cdp_ctor.call_args.kwargs.get("role"), "chat")
+        note_row = da.get_action("task_note_1", "7000000000000000001:测试好友", "share_note", db_path=self.db_path)
+        self.assertEqual(note_row["status"], da.STATUS_CONFIRMED)
+        self.assertEqual(cdpmod.check_write_fuse("chat_send", db_path=self.db_path, send_env_file=self.env_path)["count"], 1)
+
+        # 2. Re-calling with same task_id is idempotent (zero chat CDP calls)
+        with mock.patch.object(ds, "ensure_chat_tab", side_effect=AssertionError("must skip confirmed share_note")):
+            nf_dup = ds.send_share_note_via_chat_tab(
+                chat_name="测试好友",
+                note_text="这条视频超有意思",
+                aweme_id="7000000000000000001",
+                task_id="task_note_1",
+                db_path=self.db_path,
+                send_env_file=self.env_path,
+            )
+        self.assertTrue(nf_dup["ok"] and nf_dup["already_confirmed"] and nf_dup["note_applied"])
+        self.assertFalse(nf_dup["sent"])
+
+        # 3. chat_send fuse tripped blocks follow-up cleanly WITHOUT downgrading confirmed share card!
+        _write_send_env(self.env_path, allow_send=True, extra="SEESTARS_FUSE_CHAT_1H=1")
+        send_events = [
+            {"method": "Network.requestWillBeSent", "params": {"requestId": "req_cf", "type": "Fetch", "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/im/message/send/"}}},
+            {"method": "Network.responseReceived", "params": {"requestId": "req_cf", "type": "Fetch", "response": {"url": "https://www.douyin.com/aweme/v1/web/im/message/send/", "status": 200, "headers": {"Content-Type": "application/json"}}}},
+            {"method": "Network.loadingFinished", "params": {"requestId": "req_cf"}},
+        ]
+        fake_work = FakeShareCDP(
+            send_events_on_click=send_events,
+            response_bodies={"req_cf": {"body": json.dumps({"status_code": 0}), "base64Encoded": False}},
+        )
+        args_fuse = _make_args(
+            target_pos="7000000000000000002",
+            to="测试好友",
+            note="会被聊天熔断拦截的附言",
+            send=True,
+            task_id="task_card_ok_note_fuse",
+            screenshot="none",
+            no_lock=True,
+        )
+        with (
+            mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(ds, "CDPClient", return_value=fake_work),
+            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000002"}),
+            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
+            mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
+            mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
+            mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
+            mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False}),
+            mock.patch.object(cdpmod, "capture_visible_toast", return_value="分享成功"),
+            mock.patch.object(ds, "is_share_popover_open", return_value=False),
+            mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
+            mock.patch.object(ds, "ensure_chat_tab", side_effect=AssertionError("fuse must block before opening chat tab")),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            res_f, code_f = ds.run_share(args_fuse, db_path=self.db_path, send_env_file=self.env_path)
+        self.assertEqual(code_f, ds.EXIT_OK)
+        self.assertTrue(res_f["ok"])
+        self.assertEqual(res_f["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertFalse(res_f["note_applied"])
+        self.assertEqual(res_f["note_via"], "chat_followup")
+        self.assertEqual(res_f["note_reason"], "chat_followup_blocked:write_fuse_tripped")
+        self.assertEqual(res_f["warning"], "share_card_confirmed_but_note_failed")
+
+        # 4. Unconfirmed share card (UNKNOWN_NEED_AUDIT) MUST NEVER send follow-up note!
+        _write_send_env(self.env_path, allow_send=True)
+        fake_unk = FakeShareCDP(url="https://www.douyin.com/video/7000000000000000003")
+        args_unk = _make_args(
+            target_pos="7000000000000000003",
+            to="测试好友",
+            note="卡片未确认时不该发",
+            send=True,
+            task_id="task_unk_no_note",
+            screenshot="none",
+            no_lock=True,
+        )
+        with (
+            mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(ds, "CDPClient", return_value=fake_unk),
+            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_unk.url}),
+            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
+            mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
+            mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
+            mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
+            mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "popover_has_no_note_input", "confirm_clicked": False}),
+            mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": False, "button_text": "分享", "disabled": False}),
+            mock.patch.object(ds, "capture_share_toast", return_value=""),
+            mock.patch.object(ds, "is_share_popover_open", return_value=False),
+            mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
+            mock.patch.object(ds, "send_share_note_via_chat_tab", side_effect=AssertionError("must never send note when card unconfirmed")),
+            mock.patch.object(ds.dc.ActionBudget, "cap_timeout", return_value=0.01),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            res_u, code_u = ds.run_share(args_unk, db_path=self.db_path, send_env_file=self.env_path)
+        self.assertEqual(code_u, ds.EXIT_UNKNOWN_AUDIT)
+        self.assertFalse(res_u["note_applied"])
+        self.assertEqual(res_u["note_reason"], "skipped_share_card_not_confirmed")
+
+        # 5. Chat captcha during follow-up escalates exit 3 while keeping share card CONFIRMED
+        fake_work_cap = FakeShareCDP(
+            url="https://www.douyin.com/video/7000000000000000004",
+            send_events_on_click=send_events,
+            response_bodies={"req_cf": {"body": json.dumps({"status_code": 0}), "base64Encoded": False}},
+        )
+        args_cap = _make_args(
+            target_pos="7000000000000000004",
+            to="测试好友",
+            note="附言遇验证码测试",
+            send=True,
+            task_id="task_card_ok_chat_cap",
+            screenshot="none",
+            no_lock=True,
+        )
+        with (
+            mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
+            mock.patch.object(ds, "CDPClient", return_value=fake_work_cap),
+            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_work_cap.url}),
+            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
+            mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
+            mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
+            mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
+            mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False}),
+            mock.patch.object(cdpmod, "capture_visible_toast", return_value="分享成功"),
+            mock.patch.object(ds, "is_share_popover_open", return_value=False),
+            mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
+            mock.patch.object(ds, "send_share_note_via_chat_tab", return_value={
+                "ok": False, "sent": False, "note_applied": False, "note_via": "chat_followup",
+                "note_reason": "chat_captcha_detected", "pause_for_human": True,
+            }),
+            mock.patch("douyin_share.time.sleep", return_value=None),
+        ):
+            res_c, code_c = ds.run_share(args_cap, db_path=self.db_path, send_env_file=self.env_path)
+        self.assertEqual(code_c, ds.EXIT_CAPTCHA_OR_AUTH)
+        self.assertFalse(res_c["ok"])
+        self.assertEqual(res_c["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(res_c["warning"], "share_card_confirmed_but_chat_note_paused_for_human")
 
 
 # ---------------------------------------------------------------------------
