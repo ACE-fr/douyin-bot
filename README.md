@@ -1,39 +1,33 @@
 # douyin-bot
 
-超轻量、零常驻内存的抖音网页版原生 CDP 自动化运行时与 AI Agent 控制工具箱（支持 **macOS / Linux 桌面开箱即用** 与 **Raspberry Pi 5 Wayland 边缘低耗部署**，基于 Apache-2.0 协议开源）。
+超轻量、零后台常驻的抖音网页版原生 CDP 自动化运行时与 AI Agent 控制工具箱 —— 原生支持 **Linux / macOS / Windows (WSL2)**，无需 Playwright 或 Node.js 常驻驱动，基于 Apache-2.0 协议开源。
 
 > **合规与安全红线提示**：本项目仅面向**个人单账号无障碍辅助浏览与人机协同（Human-in-the-Loop）个人 AI Agent 效率场景**。所有写操作默认 `dry-run` 禁发，遇到验证码或掉登录立即暂停交由人工处理（退出码 `3`）。项目**永久不提供、亦不接受**任何验证码识别绕过、私有协议签名逆向、多账号群控或批量刷量爬虫功能（详见文末[法务免责与反滥用声明](#法务免责与反滥用声明四不接红线)及 [`SECURITY.md`](SECURITY.md)）。
 
 ---
 
-## 核心特性
+## 为什么选择 `douyin-bot`？
 
-- **分层包架构与标准 CLI 安装（`douyin_bot/` + `pyproject.toml`）**：
-  - **单轻量依赖**：核心仅依赖 `websocket-client>=1.6.0` 与 Python 3.11+ 标准库，不引入 Playwright / Selenium / Node.js 常驻驱动（状态体检 `<70 ms`）。
-  - `douyin_bot/runtime/`：零常驻 `CDPClient` 直连本地回环 `127.0.0.1:9222`（默认拦截非回环远端暴露端口），内置 7 合 1 `CDPNetworkTap`、12 步统一 `WriteWorkflowRunner`、跨平台互斥锁（Linux `flock` + macOS `fcntl.flock` 自动回退）与 `--wrap-untrusted` 抗间接提示词注入包裹护栏。
-  - `douyin_bot/adapters/douyin/` & `douyin_bot/js/`：声明式选择器注册表、双域名端点解析器、四级证据仲裁器（`XHR > data-e2e/ARIA > Fiber > 视觉辅助`）与 7 份独立无痕匿名 JS 探针（**零 `Runtime.enable`、零 `window.__` 注入、零 `eval_js(f"...")` 拼接**）。
-  - `douyin_bot/features/`：按 `read` / `browse` / `react` / `comment` / `chat` / `share` / `canary` 七大业务域高内聚拆解；支持 `pip install -e .` 直接使用 `douyin-ctl` 命令，同时保留 `./bin/douyin-ctl.py` 与 `bin/douyin_*.py` 兼容入口。
-- **双 Tab 硬隔离与 `/chat` 自愈**：
-  - `chat` Tab 专守 `/chat`，协议层拦截任何偏航跳转，支持 `ensure-chat` 水合恢复；
-  - `work` Tab 专职刷流、热榜、搜索、通知、深度看作品与互动，任务结束自动停播静音并停泊至 `about:blank` 释放内存。
-- **5 态 SQLite 幂等账本与私信三模态防假阳性验真**：
-  - `PENDING` / `SENDING` / `CONFIRMED` / `UNKNOWN_NEED_AUDIT` / `FAILED_DEFINITE` 全覆盖 8 条写路径；
-  - 私信按 `text` / `image` / `image_text` 三模态结合输入框清空、IM 二进制 Protobuf HTTP 200、末尾新增气泡、失败红叹号与拒收 Toast 综合仲裁，未决严格返回退出码 `6`（严禁盲目重发），明确拒发返回退出码 `4`。
-- **三层写操作安全护栏（账号锁 + 阶梯退避 + 6 桶写熔断）**：
-  - **账号 SHA-256 指纹锁（`account bind|status|reset`）**：仅保存哈希与脱敏预览，防误登串号（退出码 `5`）；
-  - **风控自动退避冷却**：命中频率限制自动进入 `15m -> 1h -> 6h` 阶梯退避；
-  - **防失控滚动写熔断（`DOUYIN_BOT_FUSE_*`）**：赞 `80/24h`、藏 `40/24h`、评 `20/24h`、关 `15/24h`、分享 `30/24h`、聊天 `60/1h`，可在本地 `send.env` 调整或设 `0` 关闭单桶，绝不阻断 `dry-run`。
-- **极速多模态作品阅读与只读金丝雀探针（`canary`）**：
-  - 单次加载自动识别视频 `/video/`、图文 `/note/` 与长文 `/article/`（直解 Markdown 正文）；优先提取 XHR 原生软字幕与 AI 章节摘要，按需 `ffmpeg` 合成 `<120KB` 网格拼图与低码率单声道音轨；
-  - 内置 `douyin-ctl canary` 只读检测前端改版漂移，支持 `--dump-sanitized-fixture` 一键导出通过 `pii-check` 门禁的离线脱敏测试夹具。
+- **零常驻极速内核（单依赖 `websocket-client`）**：
+  - 不启动沉重的 Playwright / Selenium / Node.js 后台守护进程，CLI 每次调用直连浏览器原生 CDP WebSocket，用完即退（状态体检 `<70 ms`；低至 4GB 内存的轻量 Linux 小主机亦可 7×24 小时零泄漏常驻）。
+  - 纯 POSIX 原生架构：**Linux、macOS 与 Windows WSL2** 共享同一套纯粹的 UNIX 工具链（不做脆弱的 Win32 硬适配）。
+- **无痕前端探针与四级抗改版契约（`douyin_bot/js/` + `adapters/douyin/`）**：
+  - **零 `Runtime.enable`、零 `window.__` 全局注入、零 `eval_js(f"...")` 字符串拼接**：7 份浏览器探针均为独立匿名纯函数，经懒缓存 `globalThis` `objectId` 调用 `Runtime.callFunctionOn` 结构化传参。
+  - 确立 `被动 XHR JSON > data-e2e / ARIA > 受控 React Fiber 内存态 > 相对几何辅助` 四级证据仲裁，内建 `douyin-ctl canary` 只读契约巡检与一键离线脱敏夹具导出。
+- **双 Tab 物理隔离与资源自动停泊**：
+  - `chat` Tab 常驻专守 `/chat`（协议层拦截任何偏航跳转，断线或关闭自动水合自愈）；
+  - `work` Tab 专职刷流、热榜、搜索、通知、深度看作品与互动，任务结束自动停播静音并停泊至 `about:blank` 释放渲染器内存。
+- **5 态 SQLite 幂等账本 + 三层写安全护栏（AI Agent 可放心托管）**：
+  - 全部 8 条写路径默认 `dry-run`，统一接入 12 步 `WriteWorkflowRunner` 与 `douyin_actions` 5 态幂等账本（私信支持纯文本/纯图/图文三模态防乐观假阳性验真，未决严格返退出码 `6` 防重发）；
+  - 内置 **账号 SHA-256 指纹锁**（防串号）、**风控阶梯退避冷却**（`15m -> 1h -> 6h`）、**6 桶滚动写熔断**、**会话白名单**、**本地回环 CDP 强制校验**以及 **`--wrap-untrusted` 抗间接提示词注入边界包裹**。
+- **多模态作品深度阅读**：
+  - 单次加载自动识别视频 `/video/`、图文 `/note/` 与长文 `/article/`（直解 Markdown 正文）；优先提取原生软字幕与 AI 章节摘要，无字幕时可按需调用 `ffmpeg` 合成 `<120KB` 网格拼图与 16kHz 单声道低码率音轨供多模态大模型理解。
 
 ---
 
-## 3 分钟桌面快速开始（macOS / Linux）
+## 3 分钟快速开始（Linux / macOS / Windows WSL2）
 
-无需树莓派，在你的日常开发机上即可直接体验全部只读与演练能力：
-
-### 1. 安装包与 CLI
+### 1. 安装包与 CLI（在终端或 WSL2 Ubuntu 内执行）
 
 ```bash
 python3 -m venv venv
@@ -44,25 +38,30 @@ python3 -m venv venv
 
 ### 2. 以独立 Profile 启动本地 Chrome / Chromium（强制绑 `127.0.0.1:9222`）
 
-切勿使用 `--remote-debugging-address=0.0.0.0`！使用独立 `--user-data-dir` 启动浏览器并手动扫码登录抖音网页版：
+切勿绑定 `0.0.0.0`！使用独立 `--user-data-dir` 启动浏览器并手动扫码登录抖音网页版：
 
 ```bash
+# Linux 桌面 & Windows WSL2（推荐：利用 WSLg 直接在 WSL2 内运行 Linux 版 Chrome/Chromium）
+google-chrome \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/.local/share/douyin-bot/chrome-profile" \
+  "https://www.douyin.com/chat"
+# （若安装的是 Chromium，将首行命令换为 chromium 或 chromium-browser 即可）
+
 # macOS (Google Chrome)
 /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
   --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port=9222 \
   --user-data-dir="$HOME/.local/share/douyin-bot/chrome-profile" \
   "https://www.douyin.com/chat"
-
-# Linux 桌面 (Chromium / Google Chrome)
-chromium \
-  --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.local/share/douyin-bot/chrome-profile" \
-  "https://www.douyin.com/chat"
 ```
 
-### 3. 初始化私密运行配置与账号指纹锁（本地隔离，不入库）
+> **Windows 用户原生 WSL2 使用说明（零硬适配）**：
+> - **方案 A（最省心 · 纯 WSLg 闭环）**：Windows 11 / 新版 WSL2 原生自带 WSLg 图形界面。直接在 WSL2 Ubuntu 中安装 Linux 版 Chrome/Chromium 与 `ffmpeg`，执行上方 Linux 命令即可在 Windows 桌面弹出浏览器窗口扫码；网络回环（`127.0.0.1:9222`）、`flock` 文件锁与本地文件路径 100% 原生闭环。
+> - **方案 B（复用宿主机 Windows Chrome）**：Windows 11 `23H2+` 在 `%UserProfile%\.wslconfig` 开启 `[wsl2]` `networkingMode=mirrored` 后，WSL2 与宿主机原生共享 `127.0.0.1`。在 Windows 启动带 `--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir=...` 的 `chrome.exe`，WSL2 内的 `douyin-ctl` 即可直连（仅注意 `say --image` 发图时用 `$(wslpath -w ./demo.png)` 传入宿主机可见路径）。
+
+### 3. 初始化私密运行配置与体验命令（本地隔离，不入库）
 
 ```bash
 mkdir -p ~/.local/share/douyin-bot && chmod 700 ~/.local/share/douyin-bot
@@ -74,12 +73,12 @@ chmod 600 ~/.local/share/douyin-bot/send.env
 ./venv/bin/douyin-ctl status --ensure-chat
 ./venv/bin/douyin-ctl account bind
 
-# 只读巡检热榜与私信收件箱（AI Agent 调用建议加 --wrap-untrusted 包裹外部不可信文本）
+# 只读巡检热榜与私信收件箱（接入 AI Agent 时建议加 --wrap-untrusted 包裹外部不可信文本）
 ./venv/bin/douyin-ctl --wrap-untrusted hotboard --limit 10
 ./venv/bin/douyin-ctl --wrap-untrusted check-inbox
 ```
 
-> **树莓派 5 / Linux Wayland 边缘无头部署**：推荐启动参数见 `config/chromium-flags.rpi5.txt`（通用 Linux 见 `config/chromium-flags.linux.txt`），双向脱敏同步与旧版状态目录零停机迁移见 [`docs/SYNC.md`](docs/SYNC.md)。
+> **进阶：7×24 常驻 Linux 主机部署（Mini-PC / 云主机 / NAS / ARM 开发板）**：Wayland/X11 低耗浏览器参数见 `config/chromium-flags.linux.txt`（ARM/树莓派 V3D 硬件加速参数见 `config/chromium-flags.rpi5.txt`），远程 AI Agent SSH 协同与双向脱敏同步规范见 [`docs/MUSE_SKILL.md`](docs/MUSE_SKILL.md) 与 [`docs/SYNC.md`](docs/SYNC.md)。
 
 ---
 
@@ -95,33 +94,32 @@ douyin-bot/
 ├── SKILL.md                       # 通用 AI Agent 操控技能说明（Claude Code / OpenClaw / Cursor）
 ├── douyin_bot/                    # 分层核心 Python 包
 │   ├── cli.py / __main__.py       # 统一 CLI 路由主入口（douyin-ctl / python -m douyin_bot）
-│   ├── runtime/                   # CDP 底座、网络监听、SQLite WAL 账本、三层护栏、跨平台锁与写工作流引擎
+│   ├── runtime/                   # CDP 底座、网络监听、SQLite WAL 账本、三层护栏、POSIX 锁与写工作流引擎
 │   ├── adapters/douyin/           # 抖音站点契约唯一真源（选择器、端点、错误码、分级证据仲裁、金丝雀规格）
 │   ├── js/                        # 7 份独立无痕浏览器匿名 JS 探针（零 Runtime.enable / 零 window.__）
 │   └── features/                  # 业务域模块（read / browse / react / comment / chat / share / canary）
 ├── bin/
 │   ├── douyin-ctl.py              # 向后兼容 CLI 脚本门面（转发至 douyin_bot.cli）
 │   ├── douyin_{cdp,actions,chat,browse,read,comment,react,share}.py  # 向后兼容重导出门面
-│   ├── run-with-lock.sh           # 跨平台防并发互斥锁包装器（Linux flock + macOS fcntl.flock 回退）
+│   ├── run-with-lock.sh           # POSIX 防并发互斥锁包装器（Linux flock + macOS fcntl.flock）
 │   ├── healthcheck.py             # 纯 CDP 极速综合体检（<0.2s）
-│   ├── watchdog.sh / backup.sh    # 本地巡检自愈与脱敏状态归档脚本（含 seestars-* 兼容薄包装）
+│   ├── watchdog.sh / backup.sh    # 常驻主机巡检自愈与脱敏状态归档脚本
 │   ├── video-digest.py            # 轻量视频文案/热评与抽帧摘要
-│   ├── vnc-qr-helper.sh           # 按需一次性密码临时 wayvnc（仅绑 127.0.0.1:5900）
+│   ├── vnc-qr-helper.sh           # 无头 Linux 一次性密码临时 wayvnc（仅绑 127.0.0.1:5900）
 │   └── xdg-open                   # 外部自定义协议探测拦截 shim
 ├── config/
-│   ├── chromium-flags.linux.txt   # 通用 Linux Wayland/X11 Chromium 推荐参数
-│   ├── chromium-flags.rpi5.txt    # 树莓派 5 V3D GPU 专用 Chromium 参数
+│   ├── chromium-flags.linux.txt   # 通用 Linux Wayland/X11 Chromium 低耗运行参数
+│   ├── chromium-flags.rpi5.txt    # ARM / 树莓派 5 GPU 专用可选 Chromium 参数
 │   └── send.env.example           # 本地私密配置模板（默认 DOUYIN_BOT_ALLOW_SEND=0）
 ├── docs/
 │   ├── ARCHITECTURE.md            # 四层架构白皮书、7 条红线与 11 项抖音真机 DOM/Fiber 勘探真值
-│   ├── MUSE_SKILL.md              # 云端 Agent × 树莓派 5 边缘节点 SSH 双轨协同范本
-│   └── SYNC.md                    # 树莓派 ↔ GitHub 双向安全同步与脱敏发布规则
+│   ├── MUSE_SKILL.md              # 远程常驻 Linux 主机 × 云端 AI Agent SSH 协同范本
+│   └── SYNC.md                    # 开发机 ↔ 远程常驻 Linux 主机双向脱敏同步指南
 ├── scripts/
 │   ├── arch-guard.py              # 架构、反爬、安全与依赖红线静态门禁扫描器
 │   ├── pii-check.py               # 隐私、密钥、内网 IP 与真实 19 位作品 ID 静态扫描器
-│   ├── migrate-pi5.sh             # 旧版状态目录零停机平滑迁移脚本（默认 dry-run）
-│   └── sync-{to,from}-pi.sh       # 边缘节点双向安全同步脚本
-└── tests/                         # 350+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
+│   └── sync-{to,from}-pi.sh       # 远程常驻主机双向安全同步脚本（含状态目录迁移辅助）
+└── tests/                         # 360+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
 ```
 
 ---

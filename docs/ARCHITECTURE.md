@@ -64,7 +64,7 @@ flowchart TD
 
 ## 2. 双 Tab 硬隔离与资源停泊契约
 
-为兼顾 `/chat` 实时会话稳定性与 4GB 树莓派等低内存设备的长期零泄漏运行，`CDPClient.call()` 在协议层强制执行双 Tab 物理隔离：
+为兼顾 `/chat` 实时会话稳定性与桌面端、低内存常驻 Linux 主机的长期零泄漏运行，`CDPClient.call()` 在协议层强制执行双 Tab 物理隔离：
 
 - **`chat` Tab**：常驻停留在 `/chat`，任何企图向 `chat` Tab 发送非 `/chat` URL 的 `Page.navigate` 均在客户端层直接抛错阻断；缺失或白屏时通过 `ensure-chat` / `watchdog.sh` 自动自愈水合。
 - **`work` Tab**：承载所有视频/图文/长文阅读、热榜、搜索、主页访问、通知巡检与点赞/收藏/评论/分享；任何企图在 `work` Tab 打开 `/chat` 的调用均被拒绝（退出码 `2`）。每次任务结束后，`finally` 块自动调用 `stop_playback()` 停播静音并停泊至 `about:blank` 释放渲染器内存。

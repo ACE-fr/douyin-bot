@@ -120,16 +120,12 @@ def is_already_under_lock(
 
 
 def _try_lock_file_nonblocking(fh: Any) -> bool:
-    """Acquire an exclusive non-blocking OS file lock on open file object `fh`."""
+    """Acquire an exclusive non-blocking POSIX file lock on open file object `fh` (Linux / macOS / WSL2)."""
     if os.name == "nt":
-        import msvcrt  # type: ignore
-
-        try:
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
+        raise RuntimeError(
+            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
+            "for full native POSIX compatibility."
+        )
 
     import fcntl
 
@@ -147,9 +143,14 @@ def acquire_file_lock(
     wait_sec: Optional[float] = None,
 ) -> Optional[Any]:
     """
-    Acquire an exclusive cross-platform file lock on `lockfile`.
+    Acquire an exclusive POSIX file lock on `lockfile` (Linux / macOS / WSL2).
     Returns the open file handle (caller keeps open until unlock) or None if busy/timed out.
     """
+    if os.name == "nt":
+        raise RuntimeError(
+            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
+            "for full native POSIX compatibility."
+        )
     lockfile.parent.mkdir(parents=True, exist_ok=True)
     fh = open(lockfile, "a+", encoding="utf-8")
     wait_mode = wait_sec is not None
@@ -177,7 +178,12 @@ def ensure_locked(
     entry_script: Optional[str] = None,
     lock_wrapper: Optional[str] = None,
 ) -> None:
-    """Re-exec through run-with-lock.sh (or pure-Python lock module if installed as wheel)."""
+    """Re-exec through run-with-lock.sh (or pure-Python POSIX lock module if installed as wheel)."""
+    if os.name == "nt":
+        raise RuntimeError(
+            "Native Win32 Python is unsupported by design; run douyin-bot inside WSL2 (Ubuntu/Debian) "
+            "for full native POSIX compatibility."
+        )
     if is_already_under_lock(lockfile=lockfile, env_flag=env_flag):
         return
     wrapper = lock_wrapper or config.LOCK_WRAPPER
@@ -195,7 +201,7 @@ def ensure_locked(
     else:
         target_exec = [sys.executable, script_path, *extra_args]
 
-    if os.path.exists(wrapper) and os.name != "nt":
+    if os.path.exists(wrapper):
         cmd = [
             wrapper,
             "--wait",
@@ -209,7 +215,7 @@ def ensure_locked(
         ]
         os.execve(wrapper, cmd, env)
 
-    # Standalone pip/uv wheel or Windows fallback: use built-in Python lock runner
+    # Standalone pip/uv wheel POSIX fallback: use built-in Python lock runner
     py_cmd = [
         sys.executable,
         "-m",

@@ -52,6 +52,8 @@ UNTRUSTED_UGC_KEYS = frozenset(
         "nickname",
         "sender",
         "chapter_abstract",
+        "top_comments",
+        "verified",
     }
 )
 

@@ -7,7 +7,7 @@ description: Control a user's logged-in local Douyin Web browser safely via zero
 
 本手册面向 Claude Code、OpenClaw、Cursor、本地个人助手等通用 AI Agent，定义调用 `douyin-ctl`（或 `./bin/douyin-ctl.py`）操控本地已登录抖音网页版实例的标准安全协议。
 
-> 如需了解“云端 Agent 通过 SSH/SCP 远程协同 4GB 树莓派 5 边缘节点”的完整双轨运行手册，请进一步参阅 [`docs/MUSE_SKILL.md`](docs/MUSE_SKILL.md)。
+> 如需了解“云端 Agent 通过 SSH/SCP 远程协同 7×24 常驻 Linux 主机（Mini-PC / 云主机 / 轻量开发板）”的完整双轨运行手册，请进一步参阅 [`docs/MUSE_SKILL.md`](docs/MUSE_SKILL.md)。
 
 ## 1. 核心调用铁律（Agent Must Follow）
 

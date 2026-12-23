@@ -133,7 +133,7 @@ def main() -> None:
             frame_paths = sorted(str(f) for f in FRAME_DIR.glob("frame_*.jpg"))
 
         meta.pop("videoSrc", None)
-        print(json.dumps(cdpmod.sanitize_surrogates({
+        print(json.dumps(cdpmod.maybe_prepare_json_output({
             "ok": True,
             "tab_role": "work",
             "target_id": work_tid,

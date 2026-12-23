@@ -1,6 +1,6 @@
 # 社区贡献指南（Contributing Guide）
 
-欢迎参与 `douyin-bot` 社区共建！本项目采用**认领 Issue + 夹具驱动（Fixture-Driven）测试**的协作模式——即便你本地没有登录抖音真机或树莓派 5，也能在 macOS / Linux 上基于离线脱敏夹具完成 90% 的开发与回归验收。
+欢迎参与 `douyin-bot` 社区共建！本项目采用**纯 POSIX 原生架构（Linux / macOS / Windows WSL2，不做 Win32 硬适配）**与**认领 Issue + 夹具驱动（Fixture-Driven）测试**的协作模式——即便你本地没有登录抖音真机，也能基于离线脱敏夹具完成 90% 的开发与回归验收。
 
 ## 1. 法务与反滥用红线（“四不接”原则 — 必读）
 

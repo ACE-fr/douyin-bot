@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "douyin-bot"
 version = "2.1.0"
-description = "Zero-daemon pure-CDP Douyin Web automation runtime and CLI for personal AI agents and edge Linux"
+description = "Zero-daemon pure-CDP Douyin Web automation runtime and CLI for AI agents (Linux, macOS, WSL2)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
@@ -17,8 +17,10 @@ keywords = [
     "chrome-devtools-protocol",
     "douyin",
     "ai-agent",
-    "raspberry-pi",
     "browser-automation",
+    "linux",
+    "macos",
+    "wsl2",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
