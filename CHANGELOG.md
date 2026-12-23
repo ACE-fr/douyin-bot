@@ -23,4 +23,4 @@
 - **开源治理与社区认领共建基建**：
   - Apache-2.0 `LICENSE`、`NOTICE` 商标无隶属声明、`SECURITY.md`、`CONTRIBUTING.md`（“四不接”反滥用红线与零真机夹具驱动指南）、`CODE_OF_CONDUCT.md`、`AGENTS.md` / `CLAUDE.md`、`SKILL.md`；
   - Ubuntu + macOS × Python 3.11 / 3.13 双系统 CI 矩阵（`.github/workflows/ci.yml`）；
-  - 零脚本注入风险的 `/claim` 与 `/unclaim` 自动认领及 7 天静默超时释放工作流（`.github/workflows/issue-claim.yml`）、结构化脱敏 Issue Forms、PR 模板与首批 12 个分层可认领种子任务（`docs/SEED_ISSUES.md` + `scripts/bootstrap-github-issues.sh`）。
+  - 零脚本注入风险的 `/claim` 与 `/unclaim` 自动认领及 7 天静默超时释放工作流（`.github/workflows/issue-claim.yml`）、结构化脱敏 Issue Forms、PR 模板与精简高价值可认领种子任务清单（`docs/SEED_ISSUES.md` + `scripts/bootstrap-github-issues.sh`）。

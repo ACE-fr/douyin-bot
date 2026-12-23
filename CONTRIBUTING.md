@@ -26,7 +26,7 @@
 ## 3. Issue 认领与“零真机夹具驱动”开发流程
 
 ### 3.1 认领 Issue（`/claim` 自动认领机制）
-1. 在带有 `good first issue`、`help-wanted` 或 `claimable` 标签的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（首批 12 个纯离线可验收任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
+1. 在带有 `good first issue`、`help-wanted` 或 `claimable` 标签的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（聚焦稳定性与使用体验的 6 个纯离线可验收任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
 2. 为避免任务长期悬空，机器人限制每位贡献者最多同时认领 **2** 个进行中的 Issue；若认领后 **7 天**内无活动更新且未关联开启中的 Pull Request（在 PR 描述写明 `Fixes #<编号>`），系统会自动释放以便其他伙伴接力；中途无法继续也可随时评论 **`/unclaim`** 主动释放。
 3. 改动较大的特性请先开 Draft PR 同步方向，避免走偏返工。
 
@@ -73,5 +73,5 @@ python3 -W error::ResourceWarning -m unittest discover -s tests -v
 
 ## 5. Commit 与许可证约定
 
-- Commit Message 推荐使用 Conventional Commits 风格，例如：`fix(chat): handle empty quote preview on group messages`、`feat(cli): add zsh completion generator`。
+- Commit Message 推荐使用 Conventional Commits 风格，例如：`fix(lock): enforce in-process POSIX file lock across chat subcommands`、`feat(runtime): add WITHOUT ROWID forward-index user profile store`。
 - 提交 Pull Request 即表示你同意按照仓库根目录 [`LICENSE`](LICENSE)（Apache-2.0）授权你的贡献代码。

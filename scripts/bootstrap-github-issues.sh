@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotently bootstrap standard GitHub labels and the 12 claimable seed issues
+# Idempotently bootstrap standard GitHub labels and the 6 claimable seed issues
 # parsed directly from `docs/SEED_ISSUES.md` using the GitHub CLI (`gh`).
 #
 # Defaults to DRY-RUN (zero network mutations, works offline).
@@ -58,6 +58,8 @@ apply_mode = sys.argv[2] == "1"
 target_repo = sys.argv[3].strip()
 
 LABELS = [
+    ("bug", "D73A4A", "Verified bug, race condition, or stability hazard"),
+    ("enhancement", "A2EEEF", "Lightweight high-ROI UX or capability improvement"),
     ("good first issue", "7057FF", "Good for newcomers; offline-testable in 1-2 hours"),
     ("help-wanted", "008672", "Open for community claiming via /claim"),
     ("claimable", "0E8A16", "Triaged and eligible for /claim"),
@@ -67,7 +69,7 @@ LABELS = [
     ("area: runtime", "0052CC", "CDP core, SQLite ledger, POSIX locks, and safety guards"),
     ("area: adapter-js", "5319E7", "Douyin selectors, endpoints, arbitration, and JS probes"),
     ("area: read-media", "006B75", "Video/note/article reading, captions, storyboards, and audio"),
-    ("area: agent-skill", "C2E0C6", "AI Agent skills, MCP bridge, and prompt-injection defense"),
+    ("area: agent-skill", "C2E0C6", "AI Agent skills, user forward-index context, and prompt-injection defense"),
     ("area: testing", "BFD4F2", "Offline fixtures, FakeCDPServer, and CI gates"),
 ]
 
