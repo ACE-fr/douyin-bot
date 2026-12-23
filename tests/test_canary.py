@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -32,6 +33,7 @@ from douyin_bot.adapters.douyin.evidence import (
     arbitrate_chat_send,
     arbitrate_work_react_state,
 )
+from douyin_bot.features.canary import runner as runner_mod
 from douyin_bot.features.canary.runner import (
     CanaryCheckResult,
     dump_canary_fixtures,
@@ -60,6 +62,7 @@ class FakeCDPClient:
         self._xhr_events_queue = list(xhr_events or [])
         self._xhr_bodies = dict(xhr_bodies or {})
         self.methods_called: List[str] = []
+        self.js_calls: List[Any] = []
         self.navigated_urls: List[str] = []
         self.brought_to_front = False
         self.closed = False
@@ -96,6 +99,7 @@ class FakeCDPClient:
         return batch
 
     def call_js_file(self, js_name: str, args: Any = None, **kwargs: Any) -> Any:
+        self.js_calls.append((js_name, dict(args or {})))
         key = f"{js_name}:{(args or {}).get('action') or (args or {}).get('kind') or ''}"
         if key in self.responses:
             val = self.responses[key]
@@ -613,6 +617,139 @@ class TestCanaryStatusAndRun(unittest.TestCase):
         self.assertEqual(arb["state"], "inactive")
         self.assertEqual(arb["winning_tier"], "A")
         self.assertEqual(arb["degraded_warnings"], [])
+
+
+class TestCanaryDomSkeletonManifest(unittest.TestCase):
+    """Issue #7: fail/degraded DOM skeleton capture + manifest.json on the dump path only."""
+
+    def _chat_cdp(self, *, degraded: bool) -> FakeCDPClient:
+        raw_id = "741234" + "5678901234567"
+        skeleton_html = (
+            '<div data-e2e="conversation-item" role="listitem" aria-label="[redacted]">'
+            f'<span data-e2e="conversation-name" data-e2e-aweme-id="{raw_id}"></span>'
+            '<svg viewBox="0 0 24 24"><path></path></svg></div>'
+        )
+        return FakeCDPClient(
+            "chat",
+            responses={
+                "safety.js:safety": {"captcha_detected": False, "visible_login_modal": False},
+                "chat_probe.js:inbox": (
+                    {"ok": True, "anchor_count": 0, "conversations": [{"name": "Peer"}],
+                     "degraded_via": "geometry_fallback"}
+                    if degraded else
+                    {"ok": True, "anchor_count": 2, "conversations": [{"name": "Peer"}]}
+                ),
+                "fiber_reader.js:conversation": (
+                    {"ok": False, "found": False, "reason": "fiber_missing"}
+                    if degraded else
+                    {"ok": True, "found": True, "depth": 1,
+                     "data": {"biz_type": 1, "is_muted": False}}
+                ),
+                "composer.js:probe": (
+                    {"ok": False, "found": False} if degraded
+                    else {"ok": True, "found": True, "engine": "slate", "selector": "x"}
+                ),
+                "chat_probe.js:snapshot_baseline": {
+                    "ok": True, "degraded": False, "total_boxes": 3, "is_column_reverse": True,
+                },
+                "dom_skeleton.js": {
+                    "ok": True, "found": True,
+                    "matched_selector": '[data-e2e="conversation-item"]',
+                    "node_count": 4, "truncated": False, "html": skeleton_html,
+                },
+            },
+        )
+
+    @staticmethod
+    def _skeleton_calls(cdp: FakeCDPClient) -> List[Any]:
+        return [args for name, args in cdp.js_calls if name == "dom_skeleton.js"]
+
+    def test_all_pass_dump_writes_manifest_without_skeleton_probe(self) -> None:
+        chat_cdp = self._chat_cdp(degraded=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = run_canary(
+                suite="chat", dump_sanitized_fixture=tmpdir,
+                connect_chat_fn=lambda: chat_cdp,
+            )
+            self.assertEqual(res["status"], "healthy")
+            # Zero extra cost: skeleton probe never invoked when everything passes.
+            self.assertEqual(self._skeleton_calls(chat_cdp), [])
+            manifest = json.loads((Path(tmpdir) / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema"], "canary-fixture-manifest/v1")
+            self.assertEqual(manifest["suite"], "chat")
+            by_id = {c["check_id"]: c for c in manifest["checks"]}
+            self.assertTrue(all(c["status"] == "pass" for c in by_id.values()))
+            self.assertTrue(all(c["skeleton_file"] is None for c in by_id.values()))
+            self.assertEqual(by_id["chat.conversation_item_anchor"]["evidence_tier"], "B")
+            self.assertEqual(by_id["chat.conversation_fiber_proto"]["evidence_tier"], "C")
+            self.assertFalse(any(Path(tmpdir).glob("*dom_skeleton*")))
+
+    def test_degraded_dump_captures_skeleton_and_manifest(self) -> None:
+        raw_id = "741234" + "5678901234567"
+        chat_cdp = self._chat_cdp(degraded=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = run_canary(
+                suite="chat", dump_sanitized_fixture=tmpdir,
+                connect_chat_fn=lambda: chat_cdp,
+            )
+            self.assertEqual(res["status"], "degraded")
+            # anchor + fiber share chat_conversation_item -> one capture; composer -> second.
+            calls = self._skeleton_calls(chat_cdp)
+            self.assertEqual(len(calls), 2)
+            self.assertIn('[data-e2e="conversation-item"]', calls[0]["selectors"])
+
+            manifest_text = (Path(tmpdir) / "manifest.json").read_text(encoding="utf-8")
+            manifest = json.loads(manifest_text)
+            by_id = {c["check_id"]: c for c in manifest["checks"]}
+            anchor = by_id["chat.conversation_item_anchor"]
+            self.assertEqual(anchor["status"], "degraded")
+            self.assertEqual(anchor["evidence_tier"], "D")  # geometry fallback
+            self.assertEqual(anchor["degraded_via"], "geometry_fallback")
+            self.assertTrue(anchor["skeleton_file"].endswith(".html"))
+            # Shared container: fiber check references the same skeleton file.
+            self.assertEqual(
+                by_id["chat.conversation_fiber_proto"]["skeleton_file"], anchor["skeleton_file"]
+            )
+            self.assertEqual(by_id["chat.conversation_fiber_proto"]["evidence_tier"], "C")
+            self.assertIsNotNone(by_id["chat.msg_input_slate"]["skeleton_file"])
+            self.assertIsNone(by_id["chat.msg_item_content_anchor"]["skeleton_file"])
+            # Synthetic ID summary present, raw ID nowhere in the export.
+            self.assertGreaterEqual(manifest["synthetic_ids"]["count"], 1)
+            self.assertNotIn(raw_id, manifest_text)
+            for path in Path(tmpdir).iterdir():
+                content = path.read_text(encoding="utf-8")
+                self.assertEqual(scan_text_for_pii(content, label=path.name), [])
+                self.assertNotIn(raw_id, content)
+            skeleton_text = (Path(tmpdir) / anchor["skeleton_file"]).read_text(encoding="utf-8")
+            self.assertIn("7000000000000000001", skeleton_text)
+            self.assertIn('viewBox="0 0 24 24"', skeleton_text)
+
+    def test_degraded_without_dump_flag_never_probes_skeleton(self) -> None:
+        chat_cdp = self._chat_cdp(degraded=True)
+        res = run_canary(suite="chat", connect_chat_fn=lambda: chat_cdp)
+        self.assertEqual(res["status"], "degraded")
+        self.assertEqual(self._skeleton_calls(chat_cdp), [])
+        self.assertEqual(res["dumped_fixtures"], [])
+
+    def test_pii_finding_aborts_entire_export_before_any_write(self) -> None:
+        chat_cdp = self._chat_cdp(degraded=True)
+        real_scan = runner_mod.diag_mod.scan_text_for_pii
+
+        def _flag_skeleton(text: str, *, label: str = "<memory>",
+                           include_local_blocklist: bool = True) -> List[str]:
+            if "dom_skeleton" in label:
+                return [f"{label}:1: [local_blocklist] matched local blocklist entry"]
+            return real_scan(text, label=label, include_local_blocklist=include_local_blocklist)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(runner_mod.diag_mod, "scan_text_for_pii", _flag_skeleton):
+                with self.assertRaises(PiiGateError):
+                    run_canary(
+                        suite="chat", dump_sanitized_fixture=tmpdir,
+                        connect_chat_fn=lambda: chat_cdp,
+                    )
+            # Preflight gate: not even the clean fixtures or manifest touched disk.
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
 
 
 if __name__ == "__main__":

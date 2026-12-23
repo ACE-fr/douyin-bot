@@ -11,11 +11,16 @@ Zero-write guarantee:
     `/video/<19-digit>` links, or `/aweme/v1/web/tab/feed/` non-live `aweme_list`.
   - `--dump-sanitized-fixture <dir>` strips personal fields, maps all real 19-digit IDs into
     `7000000000000000001..7000000000000009999`, and runs `scripts/pii-check.py` rules IN MEMORY
-    before writing anything to disk.
+    before writing anything to disk. On that path only, fail/degraded checks also capture a
+    minimal DOM attribute skeleton (`dom_skeleton.js`: tagName/data-e2e*/role/aria-*/viewBox,
+    zero business text) while the tab is still alive, plus a structured `manifest.json`
+    (per-check Tier A/B/C/D, degraded reason, synthetic ID summary). Routine runs without
+    the flag never invoke the skeleton probe (zero extra cost).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -34,6 +39,7 @@ from douyin_bot.adapters.douyin.endpoints import (
 )
 from douyin_bot.adapters.douyin.evidence import arbitrate_work_react_state
 from douyin_bot.adapters.douyin.selectors import get_selector_spec
+from douyin_bot.features.canary.skeleton import build_manifest, capture_dom_skeletons
 from douyin_bot.runtime import cdp as cdp_mod
 from douyin_bot.runtime import diag as diag_mod
 from douyin_bot.runtime import safety as safety_mod
@@ -202,44 +208,86 @@ def dump_canary_fixtures(
     out_dir: Union[Path, str],
     *,
     extra_redactions: Optional[Sequence[str]] = None,
+    checks: Optional[Sequence[CanaryCheckResult]] = None,
+    suite_spec: Optional[Any] = None,
+    skeletons: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Sanitize and write captured canary snapshots into `out_dir`, enforcing the mandatory
     in-memory `scripts/pii-check.py` gate before touching disk.
+
+    Every payload (fixtures + manifest.json) is sanitized and scanned with
+    `scan_text_for_pii(..., include_local_blocklist=True)` in memory first; any finding
+    aborts the whole export with PiiGateError before a single file is written. Actual
+    writes still go through `export_sanitized_fixture`, which re-runs the same gate.
     """
     target_dir = Path(out_dir)
     shared_id_map: Dict[str, str] = {}
-    dumped: List[Dict[str, Any]] = []
-
+    entries: List[Tuple[str, Any, Path]] = []
     for key, payload in sorted(snapshots.items()):
         if payload is None:
             continue
         safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(key)).strip("_") or "snapshot"
+        ext = "html" if isinstance(payload, str) else "json"
+        entries.append((key, payload, target_dir / f"canary_{safe_name}.{ext}"))
+
+    def _sanitized_text(payload: Any) -> str:
         if isinstance(payload, str):
-            out_path = target_dir / f"canary_{safe_name}.html"
-            res = diag_mod.export_sanitized_fixture(
-                payload,
-                out_path,
-                id_map=shared_id_map,
-                extra_redactions=extra_redactions,
+            return diag_mod.sanitize_fixture_text(
+                payload, id_map=shared_id_map, extra_redactions=extra_redactions,
                 include_local_blocklist=True,
+            )[0]
+        scrubbed, _ = sanitize_captured_snapshot(
+            payload, id_map=shared_id_map, extra_redactions=extra_redactions
+        )
+        return json.dumps(scrubbed, ensure_ascii=False, indent=2) + "\n"
+
+    # Preflight: sanitize + PII-scan everything in memory before any disk write.
+    findings: List[str] = []
+    for _key, payload, out_path in entries:
+        findings.extend(
+            diag_mod.scan_text_for_pii(
+                _sanitized_text(payload), label=out_path.name, include_local_blocklist=True
+            )
+        )
+    manifest: Optional[Dict[str, Any]] = None
+    if checks is not None:
+        manifest = build_manifest(
+            checks, suite_spec, skeletons or {},
+            [p.name for _k, _p, p in entries] + ["manifest.json"],
+            sorted(shared_id_map.values()),
+        )
+        findings.extend(
+            diag_mod.scan_text_for_pii(
+                _sanitized_text(manifest), label="manifest.json", include_local_blocklist=True
+            )
+        )
+    if findings:
+        raise diag_mod.PiiGateError(findings)
+
+    dumped: List[Dict[str, Any]] = []
+    for key, payload, out_path in entries:
+        if isinstance(payload, str):
+            res = diag_mod.export_sanitized_fixture(
+                payload, out_path, id_map=shared_id_map,
+                extra_redactions=extra_redactions, include_local_blocklist=True,
             )
         else:
             scrubbed, _ = sanitize_captured_snapshot(
-                payload,
-                id_map=shared_id_map,
-                extra_redactions=extra_redactions,
+                payload, id_map=shared_id_map, extra_redactions=extra_redactions
             )
-            out_path = target_dir / f"canary_{safe_name}.json"
             res = diag_mod.export_sanitized_fixture(
-                scrubbed,
-                out_path,
-                id_map=shared_id_map,
-                extra_redactions=extra_redactions,
-                include_local_blocklist=True,
+                scrubbed, out_path, id_map=shared_id_map,
+                extra_redactions=extra_redactions, include_local_blocklist=True,
                 pretty_json=True,
             )
         dumped.append({"key": key, **res})
+    if manifest is not None:
+        res = diag_mod.export_sanitized_fixture(
+            manifest, target_dir / "manifest.json", id_map=shared_id_map,
+            extra_redactions=extra_redactions, include_local_blocklist=True, pretty_json=True,
+        )
+        dumped.append({"key": "manifest", **res})
     return dumped
 
 
@@ -768,6 +816,8 @@ def run_canary(
     budget = TaskBudget(timeout_s=timeout_s, heartbeat_s=0.0)
     checks: List[CanaryCheckResult] = []
     snapshots: Dict[str, Any] = {}
+    skeletons: Dict[str, Dict[str, Any]] = {}
+    spec_by_id = {c.check_id: c for c in suite_spec.checks}
     safety_hit = False
     discovered_aweme_ids: List[str] = []
 
@@ -780,6 +830,8 @@ def run_canary(
                 cdp_chat, _ = cdp_mod.connect_chat_hydrated(bring_to_front=False)
             chat_results, chat_safety = _probe_chat_domain(cdp_chat, snapshots)
             checks.extend(chat_results)
+            if dump_sanitized_fixture:
+                capture_dom_skeletons(cdp_chat, chat_results, spec_by_id, snapshots, skeletons)
             safety_hit = safety_hit or chat_safety
         except Exception as exc:
             checks.append(
@@ -815,6 +867,9 @@ def run_canary(
                     cdp_work, snapshots, budget=budget
                 )
                 checks.extend(hot_results)
+                if dump_sanitized_fixture:
+                    # Capture before the work probe navigates the tab away from /hot.
+                    capture_dom_skeletons(cdp_work, hot_results, spec_by_id, snapshots, skeletons)
                 safety_hit = safety_hit or hot_safety
                 discovered_aweme_ids.extend(discovered)
 
@@ -826,6 +881,8 @@ def run_canary(
                     cdp_work, effective_sample, snapshots, budget=budget
                 )
                 checks.extend(work_results)
+                if dump_sanitized_fixture:
+                    capture_dom_skeletons(cdp_work, work_results, spec_by_id, snapshots, skeletons)
                 safety_hit = safety_hit or work_safety
         except Exception as exc:
             checks.append(
@@ -853,6 +910,9 @@ def run_canary(
             snapshots,
             dump_sanitized_fixture,
             extra_redactions=extra_redactions,
+            checks=checks,
+            suite_spec=suite_spec,
+            skeletons=skeletons,
         )
 
     return {
