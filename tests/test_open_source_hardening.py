@@ -481,6 +481,7 @@ class TestArchGuardAndOpenSourceGovernanceFiles(unittest.TestCase):
             required_files = (
                 "LICENSE",
                 "NOTICE",
+                "CHANGELOG.md",
                 "SECURITY.md",
                 "CONTRIBUTING.md",
                 "CODE_OF_CONDUCT.md",
@@ -488,12 +489,36 @@ class TestArchGuardAndOpenSourceGovernanceFiles(unittest.TestCase):
                 "CLAUDE.md",
                 "SKILL.md",
                 "docs/ARCHITECTURE.md",
+                "docs/SEED_ISSUES.md",
+                "scripts/bootstrap-github-issues.sh",
                 ".github/workflows/ci.yml",
+                ".github/workflows/issue-claim.yml",
+                ".github/ISSUE_TEMPLATE/config.yml",
+                ".github/ISSUE_TEMPLATE/01-bug-report.yml",
+                ".github/ISSUE_TEMPLATE/02-feature-proposal.yml",
+                ".github/ISSUE_TEMPLATE/03-dom-contract-drift.yml",
+                ".github/PULL_REQUEST_TEMPLATE.md",
             )
             for rel in required_files:
                 p = REPO_ROOT / rel
                 self.assertTrue(p.is_file(), f"Missing required open-source file: {rel}")
-                self.assertGreater(p.stat().st_size, 100, f"Open-source file unexpectedly empty: {rel}")
+                min_bytes = 20 if rel.endswith("config.yml") else 100
+                self.assertGreater(p.stat().st_size, min_bytes, f"Open-source file unexpectedly empty: {rel}")
+
+            # Anti-script-injection invariant: issue-claim.yml must NEVER interpolate ${{ ... }} expressions
+            claim_src = (REPO_ROOT / ".github" / "workflows" / "issue-claim.yml").read_text(encoding="utf-8")
+            self.assertNotIn("${{", claim_src)
+            self.assertIn("context.payload", claim_src)
+
+            # Verify seed issue bootstrapper parses all 12 claimable issues in offline dry-run mode
+            boot_proc = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "bootstrap-github-issues.sh"), "--dry-run"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(boot_proc.returncode, 0, msg=boot_proc.stderr)
+            self.assertIn("12 seed issues", boot_proc.stdout)
 
 
 if __name__ == "__main__":

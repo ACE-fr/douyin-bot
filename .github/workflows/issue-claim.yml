@@ -1,0 +1,261 @@
+name: Issue Claim & Stale Release
+
+on:
+  issue_comment:
+    types: [created]
+  schedule:
+    # Daily stale-claim check at 03:17 UTC (releases inactive claims after 7 days without an open linked PR)
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: read
+  contents: read
+
+jobs:
+  handle-comment:
+    name: Handle /claim and /unclaim commands
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request == null
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process claim or unclaim command safely
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Security invariant: read untrusted comment/issue fields ONLY from context.payload
+            // inside JavaScript (never via YAML expression interpolation).
+            const MAX_ACTIVE_CLAIMS = 2;
+            const STALE_DAYS = 7;
+            const CLAIMED_LABEL = "status: claimed";
+            const CLAIMABLE_LABELS = new Set(["help-wanted", "good first issue", "claimable"]);
+            const MAINTAINER_ASSOC = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            if (!issue || !comment || !comment.user) return;
+            if (comment.user.type === "Bot") return;
+
+            const rawBody = String(comment.body || "").trim();
+            const firstLine = (rawBody.split(/\r?\n/).find((ln) => ln.trim().length > 0) || "").trim();
+            const cmdMatch = /^\/(claim|unclaim|unassign)(?:\s|$)/i.exec(firstLine);
+            if (!cmdMatch) return;
+
+            const command = cmdMatch[1].toLowerCase();
+            const actor = comment.user.login;
+            const isMaintainer = MAINTAINER_ASSOC.has(String(comment.author_association || ""));
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = issue.number;
+
+            async function postReply(markdown) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: markdown,
+              });
+            }
+
+            async function ensureClaimedLabelExists() {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: CLAIMED_LABEL });
+              } catch (err) {
+                if (err && err.status === 404) {
+                  await github.rest.issues.createLabel({
+                    owner,
+                    repo,
+                    name: CLAIMED_LABEL,
+                    color: "0E8A16",
+                    description: "Issue is currently claimed by a community contributor",
+                  });
+                }
+              }
+            }
+
+            if (issue.state !== "open") {
+              await postReply(`@${actor} 该 Issue 已关闭，无法执行 \`/${command}\`。`);
+              return;
+            }
+
+            const currentAssignees = (issue.assignees || []).map((u) => u.login);
+            const issueLabels = new Set((issue.labels || []).map((l) => (typeof l === "string" ? l : l.name)));
+
+            if (command === "unclaim" || command === "unassign") {
+              const isAssignee = currentAssignees.includes(actor);
+              if (!isAssignee && !isMaintainer) {
+                await postReply(
+                  `@${actor} 只有当前认领人（${currentAssignees.length ? currentAssignees.map((u) => `@${u}`).join(", ") : "无"}）或维护者可以释放该 Issue。`
+                );
+                return;
+              }
+              const toRemove = isAssignee ? [actor] : currentAssignees;
+              if (toRemove.length > 0) {
+                await github.rest.issues.removeAssignees({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  assignees: toRemove,
+                });
+              }
+              if (issueLabels.has(CLAIMED_LABEL)) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    name: CLAIMED_LABEL,
+                  });
+                } catch (_) {}
+              }
+              await postReply(
+                `已释放该 Issue 的认领状态，感谢 @${actor} 及时同步！现在其他社区伙伴可以评论 \`/claim\` 接力认领。`
+              );
+              return;
+            }
+
+            // Handle /claim
+            if (currentAssignees.includes(actor)) {
+              await postReply(`@${actor} 你已经认领了该 Issue，无需重复操作，期待你的 PR！`);
+              return;
+            }
+            if (currentAssignees.length > 0) {
+              await postReply(
+                `@${actor} 该 Issue 当前已由 ${currentAssignees.map((u) => `@${u}`).join(", ")} 认领。` +
+                `若 ${STALE_DAYS} 天内无进展且未关联开启中的 PR，系统会自动释放；你也可以先看看其他带 \`good first issue\` 或 \`help-wanted\` 标签的任务。`
+              );
+              return;
+            }
+
+            const hasClaimableLabel = [...issueLabels].some((lb) => CLAIMABLE_LABELS.has(lb));
+            if (!hasClaimableLabel && !isMaintainer) {
+              await postReply(
+                `@${actor} 该 Issue 尚未标记为可认领状态（需包含 \`good first issue\`、\`help-wanted\` 或 \`claimable\` 标签）。` +
+                `请等待维护者完成需求分诊与合规确认后再认领。`
+              );
+              return;
+            }
+
+            if (!isMaintainer) {
+              const assignedResp = await github.paginate(github.rest.issues.listForRepo, {
+                owner,
+                repo,
+                state: "open",
+                assignee: actor,
+                per_page: 100,
+              });
+              const activeIssues = assignedResp.filter((it) => !it.pull_request && it.number !== issueNumber);
+              if (activeIssues.length >= MAX_ACTIVE_CLAIMS) {
+                const refs = activeIssues.map((it) => `#${it.number}`).join(", ");
+                await postReply(
+                  `@${actor} 为保证社区任务流转效率，每位贡献者最多同时认领 **${MAX_ACTIVE_CLAIMS}** 个进行中的 Issue（你当前已认领：${refs}）。` +
+                  `请先完成其中一个或在其评论区发送 \`/unclaim\` 释放后再认领新任务。`
+                );
+                return;
+              }
+            }
+
+            await ensureClaimedLabelExists();
+            await github.rest.issues.addAssignees({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              assignees: [actor],
+            });
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: [CLAIMED_LABEL],
+            });
+
+            await postReply(
+              `已将 #${issueNumber} 分配给 @${actor}，感谢参与共建！\n\n` +
+              `**开发与提交小贴士**：\n` +
+              `- 提交前请在本地跑通 \`CONTRIBUTING.md\` 中的五步门禁（\`arch-guard.py\`、\`pii-check.py\`、\`compileall\`、\`node --check\` 与离线单测）；\n` +
+              `- 开 PR（含 Draft PR）时请在正文中写上 \`Fixes #${issueNumber}\`，关联 PR 后不会触发超时自动释放；\n` +
+              `- 若 **${STALE_DAYS} 天**内无更新且未关联开启中的 PR，系统将自动释放认领以便其他伙伴接力；中途无法继续也可随时评论 \`/unclaim\`。`
+            );
+
+  release-stale-claims:
+    name: Auto-release stale claimed issues
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sweep inactive claimed issues without open PRs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const STALE_DAYS = 7;
+            const CLAIMED_LABEL = "status: claimed";
+            const cutoffMs = Date.now() - STALE_DAYS * 24 * 60 * 60 * 1000;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const claimedIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: "open",
+              labels: CLAIMED_LABEL,
+              per_page: 100,
+            });
+
+            for (const issue of claimedIssues) {
+              if (issue.pull_request) continue;
+              const assignees = (issue.assignees || []).map((u) => u.login);
+              if (assignees.length === 0) continue;
+
+              const updatedMs = Date.parse(issue.updated_at || issue.created_at);
+              if (Number.isFinite(updatedMs) && updatedMs > cutoffMs) {
+                continue;
+              }
+
+              // Check timeline for an open cross-referenced Pull Request
+              let hasOpenLinkedPR = false;
+              try {
+                const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 100,
+                });
+                for (const ev of events) {
+                  const srcIssue = ev && ev.source && ev.source.issue;
+                  if (
+                    ev.event === "cross-referenced" &&
+                    srcIssue &&
+                    srcIssue.pull_request &&
+                    srcIssue.state === "open"
+                  ) {
+                    hasOpenLinkedPR = true;
+                    break;
+                  }
+                }
+              } catch (_) {}
+
+              if (hasOpenLinkedPR) continue;
+
+              await github.rest.issues.removeAssignees({
+                owner,
+                repo,
+                issue_number: issue.number,
+                assignees,
+              });
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  name: CLAIMED_LABEL,
+                });
+              } catch (_) {}
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body:
+                  `由于该 Issue（原认领人：${assignees.map((u) => `@${u}`).join(", ")}）已超过 **${STALE_DAYS} 天**无活动更新且未关联开启中的 Pull Request，系统已自动释放认领状态。\n\n` +
+                  `如原认领人仍在推进，欢迎随时再次评论 \`/claim\` 或直接提交关联 PR；其他社区伙伴现在也可评论 \`/claim\` 接力。`,
+              });
+            }

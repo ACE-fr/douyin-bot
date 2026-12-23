@@ -1,0 +1,45 @@
+name: "前端契约漂移上报 (DOM / Fiber / XHR Contract Drift)"
+description: "抖音网页版改版导致选择器、React Fiber 字段或被动 XHR 解析失效时，附 canary 脱敏夹具上报"
+title: "[Drift] "
+labels: ["contract-drift", "help-wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 如何安全导出零隐私复现夹具
+        请**切勿**直接复制原始网页 HTML！请运行内置脱敏金丝雀命令生成样本：
+        ```bash
+        douyin-ctl canary --suite all --dump-sanitized-fixture /tmp/sanitized-fx
+        python3 scripts/pii-check.py /tmp/sanitized-fx
+        ```
+        该命令会自动将 19 位 ID 映射至合成区间 `7000000000000000001..7000000000000009999` 并拦截敏感信息。
+
+  - type: dropdown
+    id: broken_tier
+    attributes:
+      label: "发生漂移的证据层级或探针"
+      options:
+        - "Tier A — 被动 XHR JSON 路径或字段结构变化 (adapters/douyin/endpoints.py)"
+        - "Tier B — data-e2e / ARIA / Slate 编辑器 DOM 锚点变化 (selectors.py / locator.js / composer.js)"
+        - "Tier C — React Fiber 内存属性或原型链变化 (fiber_reader.js)"
+        - "Tier D / 布局 — 顶栏高度、悬浮窗方向或媒体开关变化 (media_probe.js / page_probe.js)"
+        - "不确定（仅观察到 canary 巡检报错）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: canary_json
+    attributes:
+      label: "douyin-ctl canary 输出与脱敏夹具片段"
+      description: "粘贴 `douyin-ctl canary` 的 stdout JSON 及 `/tmp/sanitized-fx` 中相关的脱敏结构片段。"
+      render: json
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: pii_verified
+    attributes:
+      label: "脱敏校验确认"
+      options:
+        - label: "我已对粘贴的全部内容运行过 `python3 scripts/pii-check.py` 且输出 PASS（0 命中）。"
+          required: true

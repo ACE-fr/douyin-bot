@@ -25,9 +25,9 @@
 
 ## 3. Issue 认领与“零真机夹具驱动”开发流程
 
-### 3.1 认领 Issue
-1. 在带有 `help-wanted` 或 `good first issue` 标签的 Issue 下确认当前无人认领，留言说明你的实现思路（上线自动认领 Action 后可直接评论 `/claim`）。
-2. 为避免任务长期悬空，建议每人同时认领不超过 **2** 个未完成 Issue；若认领后 7 天内无法推进，请主动留言说明或释放，方便其他社区成员接力。
+### 3.1 认领 Issue（`/claim` 自动认领机制）
+1. 在带有 `good first issue`、`help-wanted` 或 `claimable` 标签的未分配 Issue 下直接评论 **`/claim`**，GitHub Actions（[`.github/workflows/issue-claim.yml`](.github/workflows/issue-claim.yml)）会自动将该 Issue 分配给你并添加 `status: claimed` 标签（首批 12 个纯离线可验收任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)）。
+2. 为避免任务长期悬空，机器人限制每位贡献者最多同时认领 **2** 个进行中的 Issue；若认领后 **7 天**内无活动更新且未关联开启中的 Pull Request（在 PR 描述写明 `Fixes #<编号>`），系统会自动释放以便其他伙伴接力；中途无法继续也可随时评论 **`/unclaim`** 主动释放。
 3. 改动较大的特性请先开 Draft PR 同步方向，避免走偏返工。
 
 ### 3.2 本地开发环境搭建（macOS / Linux，耗时 1 分钟）

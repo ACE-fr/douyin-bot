@@ -87,11 +87,12 @@ chmod 600 ~/.local/share/douyin-bot/send.env
 ```text
 douyin-bot/
 ├── pyproject.toml                 # 标准 Python 包元数据与 douyin-ctl CLI 脚本入口
-├── LICENSE / NOTICE               # Apache-2.0 许可证与无隶属商标免责声明
+├── LICENSE / NOTICE / CHANGELOG.md# Apache-2.0 许可证、无隶属商标声明与版本变更记录
 ├── SECURITY.md                    # 安全威胁模型（CDP 回环强制 / 防提示词注入）与漏洞私密上报
-├── CONTRIBUTING.md                # 社区贡献指南、四不接红线与零真机夹具驱动工作流
+├── CONTRIBUTING.md                # 社区贡献指南、/claim 认领规则与零真机夹具驱动工作流
 ├── AGENTS.md / CLAUDE.md          # AI 编程助手强制架构与反爬红线契约
 ├── SKILL.md                       # 通用 AI Agent 操控技能说明（Claude Code / OpenClaw / Cursor）
+├── .github/                       # 双系统 CI 矩阵、/claim 自动认领工作流与脱敏 Issue/PR 模板
 ├── douyin_bot/                    # 分层核心 Python 包
 │   ├── cli.py / __main__.py       # 统一 CLI 路由主入口（douyin-ctl / python -m douyin_bot）
 │   ├── runtime/                   # CDP 底座、网络监听、SQLite WAL 账本、三层护栏、POSIX 锁与写工作流引擎
@@ -113,11 +114,13 @@ douyin-bot/
 │   └── send.env.example           # 本地私密配置模板（默认 DOUYIN_BOT_ALLOW_SEND=0）
 ├── docs/
 │   ├── ARCHITECTURE.md            # 四层架构白皮书、7 条红线与 11 项抖音真机 DOM/Fiber 勘探真值
+│   ├── SEED_ISSUES.md             # 首批 12 个支持纯离线验收的社区可认领种子任务清单
 │   ├── MUSE_SKILL.md              # 远程常驻 Linux 主机 × 云端 AI Agent SSH 协同范本
 │   └── SYNC.md                    # 开发机 ↔ 远程常驻 Linux 主机双向脱敏同步指南
 ├── scripts/
-│   ├── arch-guard.py              # 架构、反爬、安全与依赖红线静态门禁扫描器
+│   ├── arch-guard.py              # 架构、反爬、安全、依赖与脚本 +x 权限静态门禁扫描器
 │   ├── pii-check.py               # 隐私、密钥、内网 IP 与真实 19 位作品 ID 静态扫描器
+│   ├── bootstrap-github-issues.sh # GitHub 标签与首批种子 Issue 幂等初始化脚本（默认 dry-run）
 │   └── sync-{to,from}-pi.sh       # 远程常驻主机双向安全同步脚本（含状态目录迁移辅助）
 └── tests/                         # 360+ 离线单元测试 + tests/fixtures/ 13 份脱敏 DOM/XHR 夹具
 ```
@@ -163,7 +166,7 @@ python3 scripts/pii-check.py
 python3 -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-欢迎通过认领 Issue 参与共建！完整架构契约见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，贡献流程与离线夹具开发指南见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+欢迎在 Issue 下评论 `/claim` 参与社区共建！首批 12 个零真机也可下手的分层任务见 [`docs/SEED_ISSUES.md`](docs/SEED_ISSUES.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)，完整架构契约见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，贡献流程与五步离线门禁见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ---
 

@@ -1,0 +1,90 @@
+name: "Bug 报告 / 运行异常 (Bug Report)"
+description: "报告 CLI 子命令报错、跨平台锁/环境异常或账本状态问题（请勿贴任何真实 Cookie、昵称或私信！）"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 安全与隐私提醒（必读）
+        - **安全漏洞请勿公开提单**：如涉及 CDP 端口暴露、提示词注入绕过或脱敏漏报，请改走仓库顶部 **Security -> Advisories -> Report a vulnerability** 私密上报（详见 `SECURITY.md`）。
+        - **严禁粘贴个人隐私数据**：请勿附上含真实 `sessionid` / `uid_tt` Cookie、`send.env`、`state.db`、真实昵称/群名、内网 IP 或真实 19 位 `aweme_id` 的日志或截图（请统一替换为 `示例群聊` 与 `7000000000000000001`）。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: "运行平台 (POSIX Environment)"
+      options:
+        - "Linux (桌面端 / 常驻主机 / ARM)"
+        - "macOS"
+        - "Windows (WSL2 — WSLg Linux 浏览器)"
+        - "Windows (WSL2 — mirrored 镜像网络连宿主机 Chrome)"
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: "Python 与 Chrome / Chromium 版本"
+      placeholder: "例如：Python 3.12.7, Chromium 131.0 (douyin-ctl 2.1.0)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: subcommand
+    attributes:
+      label: "涉及子命令或模块"
+      options:
+        - "status / ensure-chat / healthcheck / canary"
+        - "account / fsm / guards (指纹锁、冷却、熔断、白名单)"
+        - "check-inbox / read-chat / say / reply / chat-react / chat-recall"
+        - "read / comments / video-digest (视频/图文/长文/字幕/拼图/音轨)"
+        - "feed / hotboard / search / notifications / profile"
+        - "like / favorite / comment-like / comment / follow / engage"
+        - "share / dm-user"
+        - "run-with-lock.sh / CLI 打包安装"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: exit_code
+    attributes:
+      label: "观察到的退出码 (Exit Code)"
+      options:
+        - "0 — 退出码为 0 但返回 JSON 字段不符合预期"
+        - "1 — 未捕获的 Python/Shell 运行时异常"
+        - "2 — 参数校验、/chat 越界或敏感词误拦截"
+        - "3 — 验证码 / 登录态误判 (PAUSED_FOR_HUMAN)"
+        - "4 — 明确失败 (FAILED_DEFINITE / DOM 定位失败)"
+        - "5 — 安全护栏或账本门禁拦截"
+        - "6 — 提交状态未决 (UNKNOWN_NEED_AUDIT)"
+        - "75 / 124 — 互斥锁冲突或命令超时"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: "复现命令与脱敏输出 JSON"
+      description: "请粘贴执行的命令及脱敏后的 stdout JSON / stderr 报错堆栈。"
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "预期行为与补充分析"
+      placeholder: "简述你期望的正常行为；若已定位到具体代码行或愿意评论 /claim 认领修复，欢迎一并说明。"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "提交前确认"
+      options:
+        - label: "我已检查上述内容不含任何真实 Cookie、密钥、内网 IP、个人昵称/群名或真实 19 位作品 ID。"
+          required: true
+        - label: "我确认该问题不涉及验证码自动识别绕过、私有协议签名逆向或多账号群控（详见 CONTRIBUTING.md“四不接”红线）。"
+          required: true

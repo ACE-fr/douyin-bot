@@ -1,0 +1,54 @@
+name: "功能提案 / 社区共建任务 (Feature Proposal)"
+description: "提议符合单账号人机协同定位的新功能、Agent 集成体验优化或离线测试增强"
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 架构与合规边界提示
+        提议前请先确认需求符合 `CONTRIBUTING.md` 与 `docs/ARCHITECTURE.md` 边界：
+        - **永久“四不接”**：不接受验证码识别绕过、`a_bogus`/`X-Bogus` 私有签名逆向、多账号池群控刷量、批量无水印下载爬虫；
+        - **极简架构契约**：纯 POSIX（Linux / macOS / Windows WSL2）、核心运行时单依赖 `websocket-client`、零 `Runtime.enable` 与零 `window.__` 全局注入。
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: "使用场景与痛点"
+      description: "在个人辅助浏览或 AI Agent 协同中遇到了什么不便？解决什么实际问题？"
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: "建议的 CLI / JSON 契约或实现思路"
+      description: "涉及哪些模块（`runtime/`、`adapters/douyin/`、`js/`、`features/`）？预期输入参数、stdout JSON 字段和退出码是什么？"
+    validations:
+      required: true
+
+  - type: textarea
+    id: testing
+    attributes:
+      label: "离线可测试性方案"
+      description: "如何通过离线单元测试或 `tests/fixtures/` 脱敏夹具验证该功能（无需真机登录也可跑通 CI）？"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: claim_intent
+    attributes:
+      label: "认领意愿"
+      options:
+        - "维护者确认方案并打上 help-wanted 标签后，我愿意评论 /claim 认领实现"
+        - "我仅提出需求与思路，欢迎社区其他伙伴认领实现"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: "合规与红线确认"
+      options:
+        - label: "我确认本提案严格遵守“四不接”反滥用红线与单依赖纯 CDP 无痕架构。"
+          required: true
