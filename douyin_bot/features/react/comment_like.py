@@ -683,7 +683,7 @@ def _make_cmd_handler(action_type: str) -> Callable[[argparse.Namespace], None]:
         if not getattr(args, "no_lock", False):
             _maybe_reexec_with_lock(lock_wait=float(getattr(args, "lock_wait", 60.0)), lock_timeout=float(getattr(args, "lock_timeout", 180.0)), owner=action_type)
         result, exit_code = run_react(action_type, args)
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(cdpmod.maybe_prepare_json_output(result), ensure_ascii=False))
         sys.exit(exit_code)
     return _handler
 

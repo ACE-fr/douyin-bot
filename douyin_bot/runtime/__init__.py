@@ -59,6 +59,7 @@ from .config import (
     TMP_DIR,
     WORK_PARK_URL,
     get_default_self_author,
+    is_loopback_cdp_host,
     is_send_allowed,
     load_send_env,
     probe_chromium_status,
@@ -67,6 +68,7 @@ from .config import (
     probe_temperature,
     probe_throttled,
     read_config_value,
+    validate_cdp_http_endpoint,
 )
 from .db import (
     REQUIRED_TABLES,
@@ -150,11 +152,17 @@ from .io_contract import (
     EXIT_OK,
     EXIT_RUNTIME_ERR,
     EXIT_UNKNOWN_AUDIT,
+    UNTRUSTED_BOUNDARY_TAG,
+    UNTRUSTED_UGC_KEYS,
     TaskBudget,
     emit_heartbeat,
     human_pause,
+    is_wrap_untrusted_enabled,
+    maybe_prepare_json_output,
     out_json,
     sanitize_surrogates,
+    wrap_untrusted_payload,
+    wrap_untrusted_text,
 )
 from .ledger import (
     AUTO_TASK_ID_PREFIX,
@@ -177,7 +185,7 @@ from .ledger import (
     release_for_retry_after_audit,
     resolve_task_id,
 )
-from .lock import ensure_locked, get_ancestor_pids, is_already_under_lock
+from .lock import acquire_file_lock, ensure_locked, get_ancestor_pids, is_already_under_lock
 from .network import (
     CDPNetworkTap,
     extract_request_params,

@@ -66,6 +66,7 @@ from douyin_bot.runtime.config import (  # noqa: E402, F401
     _resolve_bin_dir,
     _strip_matching_quotes,
     get_default_self_author,
+    is_loopback_cdp_host,
     is_send_allowed,
     load_send_env,
     probe_chromium_status,
@@ -75,6 +76,7 @@ from douyin_bot.runtime.config import (  # noqa: E402, F401
     probe_throttled,
     read_config_value,
     reset_deprecation_warnings,
+    validate_cdp_http_endpoint,
 )
 from douyin_bot.runtime.io_contract import (  # noqa: E402, F401
     EXIT_BLOCKED_GATE,
@@ -85,11 +87,17 @@ from douyin_bot.runtime.io_contract import (  # noqa: E402, F401
     EXIT_OK,
     EXIT_RUNTIME_ERR,
     EXIT_UNKNOWN_AUDIT,
+    UNTRUSTED_BOUNDARY_TAG,
+    UNTRUSTED_UGC_KEYS,
     TaskBudget,
     emit_heartbeat,
     human_pause,
+    is_wrap_untrusted_enabled,
+    maybe_prepare_json_output,
     out_json,
     sanitize_surrogates,
+    wrap_untrusted_payload,
+    wrap_untrusted_text,
 )
 from douyin_bot.runtime.db import (  # noqa: E402, F401
     REQUIRED_TABLES,
@@ -106,6 +114,7 @@ from douyin_bot.runtime.db import (  # noqa: E402, F401
     open_db,
 )
 from douyin_bot.runtime.lock import (  # noqa: E402, F401
+    acquire_file_lock,
     ensure_locked,
     get_ancestor_pids,
     is_already_under_lock,

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 按需临时 wayvnc（适配 macOS「屏幕共享」：一次性随机密码，仅绑 127.0.0.1:5900，最长 15 分钟自动退出）
-# 在 Mac 运行：ssh -i ~/.ssh/id_rsa -L 127.0.0.1:15900:127.0.0.1:5900 <user>@<host> <app-dir>/bin/vnc-qr-helper.sh
+# 按需临时 wayvnc（适配桌面 VNC / macOS「屏幕共享」：一次性随机密码，仅绑 127.0.0.1:5900，最长 15 分钟自动退出）
+# 在本地电脑运行：ssh -L 127.0.0.1:15900:127.0.0.1:5900 <user>@<host> <app-dir>/bin/vnc-qr-helper.sh
 # 再打开：open vnc://127.0.0.1:15900
 set -euo pipefail
 
@@ -26,10 +26,20 @@ echo "=========================================="
 echo "临时 wayvnc 已就绪（仅 127.0.0.1:5900，最长 15 分钟）"
 echo "用户名: ${VNC_USER}"
 echo "本次一次性密码: ${ONETIME_PW}"
-echo "请在 Mac 运行：open vnc://127.0.0.1:15900"
+echo "请在本地运行：open vnc://127.0.0.1:15900"
 echo "完成后关掉屏幕共享窗口，按 Ctrl+C 退出。"
 echo "=========================================="
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/seestars-labwc}"
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+  if [[ -d "/run/user/$(id -u)" ]]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  elif [[ -d "/run/douyin-bot-labwc" ]]; then
+    export XDG_RUNTIME_DIR="/run/douyin-bot-labwc"
+  elif [[ -d "/run/seestars-labwc" ]]; then
+    export XDG_RUNTIME_DIR="/run/seestars-labwc"
+  else
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  fi
+fi
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 exec timeout 900 /usr/bin/wayvnc -C "${CFGFILE}" -g

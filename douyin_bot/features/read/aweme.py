@@ -323,7 +323,7 @@ def cmd_read_subcommand(args: argparse.Namespace) -> None:
             "missing": ["runtime_error"],
         }
         code = 1
-    print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
+    print(json.dumps(cdpmod.maybe_prepare_json_output(res), ensure_ascii=False))
     sys.exit(code)
 
 
@@ -362,7 +362,7 @@ def cmd_comments_subcommand(args: argparse.Namespace) -> None:
             "missing": ["runtime_error"],
         }
         code = 1
-    print(json.dumps(cdpmod.sanitize_surrogates(res), ensure_ascii=False))
+    print(json.dumps(cdpmod.maybe_prepare_json_output(res), ensure_ascii=False))
     sys.exit(code)
 
 
@@ -506,7 +506,7 @@ def main() -> None:
         else:
             result, rc = run_read_auto(args)
         result["parked"] = not args.keep_page
-        print(json.dumps(cdpmod.sanitize_surrogates(result), ensure_ascii=False, indent=2))
+        print(json.dumps(cdpmod.maybe_prepare_json_output(result), ensure_ascii=False, indent=2))
         sys.exit(rc)
     except Exception as e:
         print(json.dumps({

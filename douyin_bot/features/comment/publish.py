@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from douyin_bot.runtime import cdp as cdp_mod
 from douyin_bot.runtime import config, db, diag, interact, ledger, safety
-from douyin_bot.runtime.io_contract import sanitize_surrogates
+from douyin_bot.runtime.io_contract import maybe_prepare_json_output, sanitize_surrogates
 from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
 from .helpers import (
     CDP_HTTP,
@@ -1329,7 +1329,7 @@ def cmd_comment(args: argparse.Namespace) -> None:
         )
 
     result, exit_code = run_comment(args)
-    print(json.dumps(sanitize_surrogates(result), ensure_ascii=False))
+    print(json.dumps(maybe_prepare_json_output(result), ensure_ascii=False))
     sys.exit(exit_code)
 
 

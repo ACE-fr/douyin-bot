@@ -1,6 +1,6 @@
-# 可由 seestars 自主调整的 Chromium 参数（每行一个，# 开头为注释）
-# 改完后执行：sudo systemctl restart douyin-chromium.service
-# 注意：安全边界参数（--no-proxy-server / --remote-debugging-* / --user-data-dir）由启动器锁定，在此文件会被自动忽略。
+# 树莓派 5 / Linux Wayland Chromium 运行参数模板（每行一个，# 开头为注释）
+# 改完后按需重启浏览器服务：sudo systemctl restart douyin-chromium.service
+# 注意：安全边界参数（--no-proxy-server / --remote-debugging-address=127.0.0.1 / --user-data-dir）须由启动器锁定，切勿将调试端口绑定到 0.0.0.0。
 --ozone-platform=wayland
 --enable-features=UseOzonePlatform
 --disk-cache-dir=/dev/shm/douyin-chrome-cache

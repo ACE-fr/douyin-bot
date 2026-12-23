@@ -1,0 +1,77 @@
+# 社区贡献指南（Contributing Guide）
+
+欢迎参与 `douyin-bot` 社区共建！本项目采用**认领 Issue + 夹具驱动（Fixture-Driven）测试**的协作模式——即便你本地没有登录抖音真机或树莓派 5，也能在 macOS / Linux 上基于离线脱敏夹具完成 90% 的开发与回归验收。
+
+## 1. 法务与反滥用红线（“四不接”原则 — 必读）
+
+本项目明确定位为**个人单账号无障碍辅助与人机协同（Human-in-the-Loop）AI Agent 本地运行时**。任何触碰以下红线的 Issue 或 Pull Request 将被维护者直接关闭拒收：
+
+1. **拒收验证码绕过**：不接受任何滑块、旋转、点选验证码识别或 `secsdk` 自动破解逻辑（遇验证码必须保持 `PAUSED_FOR_HUMAN` 退出码 `3` 人工接管）。
+2. **拒收私有签名逆向**：不接受任何针对 `a_bogus`、`X-Bogus` 或私有二进制加密签名的逆向伪造代码。
+3. **拒收群控与刷量改造**：不接受多账号池并发群控、Cookie 号池导入、删除或绕过 `douyin_bot/runtime/guards.py`（账号指纹锁、退避冷却、写熔断、白名单、默认 `dry-run`）的改动。
+4. **拒收批量爬虫功能**：不接受绕过权限限制的批量无水印下载器或大规模全网评论/用户资料采集脚本。
+
+## 2. 不可违背的 7 条工程与反爬红线
+
+提交 PR 前请确认你的代码（以及你的 AI 编程助手）严格遵守以下规范（详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 [`AGENTS.md`](AGENTS.md)）：
+
+1. **唯一轻量运行时依赖**：`pyproject.toml` 与 `requirements.txt` 核心依赖仅允许 `websocket-client>=1.6.0` 与 Python 3.11+ 标准库，严禁引入 Playwright / Selenium / Puppeteer / Node 常驻进程。
+2. **零 `Runtime.enable` 与零 `window.__` 注入**：所有浏览器端探针必须写成 `douyin_bot/js/*.js` 纯匿名函数 `(function(args) { ... })`，通过 `CDPClient.call_js_file()` / `call_js_fn()` 结构化传参执行；`douyin_bot/` 包内严禁新增 `eval_js(f"...")` 动态字符串拼接。
+3. **全量写操作走 `WriteWorkflowRunner` 与 5 态幂等账本**：写前定位失败返回退出码 `4` 且不锁死账本；写动作已派发但结果未决必须置 `UNKNOWN_NEED_AUDIT` 并返回退出码 `6`，严禁盲目自动重点。
+4. **分级证据仲裁**：`Tier A 被动 XHR JSON` > `Tier B data-e2e / ARIA` > `Tier C 受控 Fiber 内存 props` > `Tier D 视觉几何辅助`，严禁用 RGB 像素颜色一票否决协议真值。
+5. **零 `shell=True` 与本地回环 CDP**：子进程调用一律 `shell=False`；CDP 默认强制校验本地回环地址（`127.0.0.1` / `localhost` / `::1`）。
+6. **CLI 管道与双 Tab 隔离契约**：`stdout` 恒为单行合法 JSON，心跳与告警仅写 `stderr`；`chat` Tab 专守 `/chat`，`work` Tab 结束必停播静音并停泊回 `about:blank`。
+7. **严禁删减既有真机防御分支**：重构或修 Bug 时，保留短链回填、顶栏二段滚屏补偿、连播双枚举关闭、粘滞搜索态退出、`捎句话`翻转等真机护栏。
+
+## 3. Issue 认领与“零真机夹具驱动”开发流程
+
+### 3.1 认领 Issue
+1. 在带有 `help-wanted` 或 `good first issue` 标签的 Issue 下确认当前无人认领，留言说明你的实现思路（上线自动认领 Action 后可直接评论 `/claim`）。
+2. 为避免任务长期悬空，建议每人同时认领不超过 **2** 个未完成 Issue；若认领后 7 天内无法推进，请主动留言说明或释放，方便其他社区成员接力。
+3. 改动较大的特性请先开 Draft PR 同步方向，避免走偏返工。
+
+### 3.2 本地开发环境搭建（macOS / Linux，耗时 1 分钟）
+
+```bash
+git clone <your-fork-repo-url>
+cd douyin-bot
+python3 -m venv venv
+./venv/bin/pip install -e .
+```
+
+### 3.3 无需登录抖音真机的夹具驱动开发（Fixture-Driven Workflow）
+
+仓库 `tests/fixtures/` 内已沉淀 13 份经严格脱敏的真实 DOM HTML 子树与 XHR JSON 样本：
+- 修改 `douyin_bot/js/*.js` 或 `douyin_bot/adapters/douyin/` 时，可直接补充或更新 `tests/fixtures/` 下的脱敏样本，并在 `tests/test_selectors_and_fixtures.py` / 对应功能单测中验证；
+- 如你在本地浏览器真机复现了前端改版，请**务必使用内置脱敏导出命令**生成夹具，切勿手拷原始页面源码：
+  ```bash
+  douyin-ctl canary --suite all --dump-sanitized-fixture /tmp/sanitized-fx
+  ```
+  该命令会自动把 19 位真实 ID 映射至合成区间 `7000000000000000001..7000000000000009999`，并在落盘前强制运行 `pii-check` 校验。
+
+## 4. 提交 PR 前必跑的五步门禁（与 CI 完全一致）
+
+在本地一键运行以下命令，全部输出 `PASS` / `OK` 后再推送 PR：
+
+```bash
+# 1. 静态架构、反爬、安全与依赖红线门禁
+python3 scripts/arch-guard.py
+
+# 2. 隐私、密钥、内网 IP 与真实 19 位作品 ID 脱敏门禁
+python3 scripts/pii-check.py
+
+# 3. Python 字节码与 Shell 语法静态检查
+python3 -m py_compile bin/*.py douyin_bot/*.py douyin_bot/**/*.py scripts/*.py tests/*.py
+bash -n bin/*.sh bin/xdg-open scripts/*.sh
+
+# 4. 浏览器无痕 JS 探针语法检查（若本机装有 Node.js）
+command -v node >/dev/null && node --check douyin_bot/js/*.js || true
+
+# 5. 全量离线单元测试（严格开启 ResourceWarning 转错误）
+python3 -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
+## 5. Commit 与许可证约定
+
+- Commit Message 推荐使用 Conventional Commits 风格，例如：`fix(chat): handle empty quote preview on group messages`、`feat(cli): add zsh completion generator`。
+- 提交 Pull Request 即表示你同意按照仓库根目录 [`LICENSE`](LICENSE)（Apache-2.0）授权你的贡献代码。

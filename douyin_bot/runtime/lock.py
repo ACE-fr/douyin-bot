@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """
-douyin_bot.runtime.lock — Cross-platform ancestor PID detection and run-with-lock.sh auto-wrap.
+douyin_bot.runtime.lock — Cross-platform ancestor PID detection, run-with-lock.sh auto-wrap,
+and pure-Python file-lock fallback for standalone pip/uv installations.
 
 Linux reads /proc/<pid>/stat with zero subprocess overhead.
 macOS/BSD falls back to `ps -o ppid= -p <pid>` (strictly shell=False).
+When `bin/run-with-lock.sh` is unavailable (e.g. standalone wheel installation),
+`ensure_locked()` falls back to `python3 -m douyin_bot.runtime.lock`.
 """
 from __future__ import annotations
 
+import argparse
+import errno
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Any, List, Optional, Set
 
 from . import config
 
@@ -112,6 +119,54 @@ def is_already_under_lock(
     return holder_pid in ancestors
 
 
+def _try_lock_file_nonblocking(fh: Any) -> bool:
+    """Acquire an exclusive non-blocking OS file lock on open file object `fh`."""
+    if os.name == "nt":
+        import msvcrt  # type: ignore
+
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    import fcntl
+
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        return False
+
+
+def acquire_file_lock(
+    lockfile: Path,
+    wait_sec: Optional[float] = None,
+) -> Optional[Any]:
+    """
+    Acquire an exclusive cross-platform file lock on `lockfile`.
+    Returns the open file handle (caller keeps open until unlock) or None if busy/timed out.
+    """
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lockfile, "a+", encoding="utf-8")
+    wait_mode = wait_sec is not None
+    deadline = time.monotonic() + max(0.0, float(wait_sec or 0.0))
+    while True:
+        if _try_lock_file_nonblocking(fh):
+            return fh
+        if not wait_mode:
+            fh.close()
+            return None
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            fh.close()
+            return None
+        time.sleep(min(0.05, max(0.005, rem)))
+
+
 def ensure_locked(
     owner: str,
     lock_wait: float = 60.0,
@@ -122,20 +177,43 @@ def ensure_locked(
     entry_script: Optional[str] = None,
     lock_wrapper: Optional[str] = None,
 ) -> None:
-    """Re-exec through run-with-lock.sh if not already holding the lock."""
+    """Re-exec through run-with-lock.sh (or pure-Python lock module if installed as wheel)."""
     if is_already_under_lock(lockfile=lockfile, env_flag=env_flag):
         return
     wrapper = lock_wrapper or config.LOCK_WRAPPER
-    if not os.path.exists(wrapper):
-        return
     env = os.environ.copy()
     env[config.LOCK_ENV_FLAG] = "1"
     if env_flag:
         env[env_flag] = "1"
+    if lockfile:
+        env["DOUYIN_BOT_LOCKFILE"] = str(lockfile)
     script_path = os.path.abspath(entry_script or sys.argv[0])
     extra_args = list(sys.argv[1:]) if argv is None else list(argv)
-    cmd = [
-        wrapper,
+    sp = Path(script_path)
+    if entry_script is None and sp.name == "__main__.py" and sp.parent.name == "douyin_bot":
+        target_exec = [sys.executable, "-m", "douyin_bot", *extra_args]
+    else:
+        target_exec = [sys.executable, script_path, *extra_args]
+
+    if os.path.exists(wrapper) and os.name != "nt":
+        cmd = [
+            wrapper,
+            "--wait",
+            str(lock_wait),
+            "--timeout",
+            str(lock_timeout),
+            "--owner",
+            owner,
+            "--",
+            *target_exec,
+        ]
+        os.execve(wrapper, cmd, env)
+
+    # Standalone pip/uv wheel or Windows fallback: use built-in Python lock runner
+    py_cmd = [
+        sys.executable,
+        "-m",
+        "douyin_bot.runtime.lock",
         "--wait",
         str(lock_wait),
         "--timeout",
@@ -143,15 +221,162 @@ def ensure_locked(
         "--owner",
         owner,
         "--",
-        sys.executable,
-        script_path,
-        *extra_args,
+        *target_exec,
     ]
-    os.execve(wrapper, cmd, env)
+    os.execve(sys.executable, py_cmd, env)
+
+
+def _run_python_lock_cli(raw_argv: Optional[List[str]] = None) -> int:
+    """Pure-Python equivalent of run-with-lock.sh for wheel installs and non-bash hosts."""
+    args_in = list(sys.argv[1:] if raw_argv is None else raw_argv)
+    cmd_args: List[str] = []
+    if "--" in args_in:
+        idx = args_in.index("--")
+        opt_part, cmd_args = args_in[:idx], args_in[idx + 1 :]
+    else:
+        opt_part = args_in
+
+    parser = argparse.ArgumentParser(prog="python3 -m douyin_bot.runtime.lock")
+    parser.add_argument("--nonblock", action="store_true", default=False)
+    parser.add_argument("--wait", type=float, default=None)
+    parser.add_argument("--busy-exit", type=int, default=None)
+    parser.add_argument("--timeout", type=float, default=None)
+    parser.add_argument("--owner", default="")
+    ns, rest = parser.parse_known_args(opt_part)
+    target_cmd = cmd_args or rest
+    if not target_cmd:
+        print("[douyin-bot-lock] Missing command to run", file=sys.stderr)
+        return 2
+
+    mode = "wait" if (ns.wait is not None and not ns.nonblock) else "nonblock"
+    busy_exit = ns.busy_exit if ns.busy_exit is not None else (75 if mode == "wait" else 0)
+    owner = ns.owner or os.path.basename(target_cmd[0])
+
+    lf_str = (
+        config._read_env("DOUYIN_BOT_LOCKFILE", legacy="SEESTARS_LOCKFILE", default="")
+        or config.DEFAULT_LOCKFILE
+    )
+    lf_path = Path(lf_str)
+    meta_path = Path(f"{lf_str}.meta")
+
+    fh = acquire_file_lock(lf_path, wait_sec=ns.wait if mode == "wait" else None)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    if fh is None:
+        holder = "unknown"
+        if meta_path.is_file():
+            try:
+                holder = meta_path.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
+            except OSError:
+                holder = "unknown"
+        err_name = "lock_wait_timeout" if mode == "wait" else "lock_busy"
+        msg = (
+            f"[douyin-bot-lock] 等待锁超时 ({ns.wait}s)，放弃执行 (now={now_iso}, holder={holder})"
+            if mode == "wait"
+            else f"[douyin-bot-lock] 上一轮任务仍在运行，跳过本次触发 (now={now_iso}, holder={holder})"
+        )
+        if busy_exit == 0:
+            print(msg)
+        else:
+            print(msg, file=sys.stderr)
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": err_name,
+                        "exit_code": busy_exit,
+                        "owner": owner,
+                        "mode": mode,
+                        "wait_sec": ns.wait,
+                        "holder": holder,
+                        "detail": msg,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return busy_exit
+
+    cmd_summary = target_cmd[0]
+    if len(target_cmd) >= 2 and os.path.basename(target_cmd[0]) in (
+        "python",
+        "python3",
+        "bash",
+        "sh",
+        "douyin-ctl.py",
+        "douyin-ctl",
+    ):
+        cmd_summary = f"{target_cmd[0]} {target_cmd[1]}"
+
+    try:
+        tmp_meta = Path(f"{meta_path}.tmp.{os.getpid()}")
+        meta_payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "owner": owner,
+                "mode": mode,
+                "wait_sec": ns.wait,
+                "timeout_sec": ns.timeout,
+                "started_at": now_iso,
+                "cmd": cmd_summary,
+            },
+            ensure_ascii=False,
+        )
+        fd = os.open(str(tmp_meta), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as mf:
+            mf.write(meta_payload + "\n")
+        tmp_meta.replace(meta_path)
+
+        proc = subprocess.Popen(target_cmd, shell=False)
+        try:
+            rc = proc.wait(timeout=ns.timeout if ns.timeout and ns.timeout > 0 else None)
+            return int(rc)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+            end_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            msg = f"[douyin-bot-lock] 命令执行超时 ({ns.timeout}s)，已终止 (now={end_iso}, owner={owner})"
+            print(msg, file=sys.stderr)
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "command_timeout",
+                        "exit_code": 124,
+                        "owner": owner,
+                        "timeout_sec": ns.timeout,
+                        "detail": msg,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 124
+    finally:
+        try:
+            meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 __all__ = [
     "get_ancestor_pids",
     "is_already_under_lock",
+    "acquire_file_lock",
     "ensure_locked",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_python_lock_cli())

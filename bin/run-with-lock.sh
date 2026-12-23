@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# 巡检与手动任务统一互斥锁包装器（向后兼容多模式）：
-#   默认（无参 / --nonblock）：flock -n，拿不到锁打印持锁信息并安静 exit 0
-#   等待模式（--wait <sec>） ：flock -w <sec>，默认超时 exit 75（可用 --busy-exit 覆盖）
-#   防卡死兜底（--timeout <sec>）：用 timeout -k 10 <sec> 包装目标命令
+# 巡检与手动任务统一互斥锁包装器（跨平台 Linux + macOS，向后兼容多模式）：
+#   默认（无参 / --nonblock）：非阻塞拿锁，拿不到锁打印持锁信息并安静 exit 0
+#   等待模式（--wait <sec>） ：等待最多 <sec> 秒，默认超时 exit 75（可用 --busy-exit 覆盖）
+#   防卡死兜底（--timeout <sec>）：用 timeout -k 10 <sec>（无 timeout 时回退 Python）包装目标命令
 #   持锁元数据（--owner <name>）：拿锁后写入 patrol.lock.meta，退出自动清理
+#   跨平台兜底：系统存在 flock 命令时直调 flock；macOS 等无 flock 环境自动使用 Python fcntl.flock(9, ...)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +18,99 @@ fi
 DEFAULT_STATE_DIR="${DOUYIN_BOT_STATE_DIR:-${SEESTARS_STATE_DIR:-${HOME}/.local/share/douyin-bot}}"
 LOCKFILE="${DOUYIN_BOT_LOCKFILE:-${SEESTARS_LOCKFILE:-${DEFAULT_STATE_DIR}/patrol.lock}}"
 METAFILE="${LOCKFILE}.meta"
+
+resolve_python_bin() {
+  if [[ -x "${APP_DIR}/venv/bin/python3" ]]; then
+    printf '%s' "${APP_DIR}/venv/bin/python3"
+  elif [[ -x "${APP_DIR}/.venv/bin/python3" ]]; then
+    printf '%s' "${APP_DIR}/.venv/bin/python3"
+  elif command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  else
+    printf '%s' "/usr/bin/python3"
+  fi
+}
+
+acquire_fd9_lock() {
+  local mode="$1"
+  local wait_sec="${2:-0}"
+  if command -v flock >/dev/null 2>&1; then
+    if [[ "${mode}" == "wait" ]]; then
+      flock -w "${wait_sec}" 9
+    else
+      flock -n 9
+    fi
+    return $?
+  fi
+
+  local py_bin
+  py_bin="$(resolve_python_bin)"
+  "${py_bin}" - "${mode}" "${wait_sec}" <<'PY'
+import errno
+import fcntl
+import sys
+import time
+
+mode = sys.argv[1]
+wait_sec = float(sys.argv[2] or 0.0) if mode == "wait" else 0.0
+deadline = time.monotonic() + max(0.0, wait_sec)
+
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+            sys.exit(1)
+        if mode != "wait":
+            sys.exit(1)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            sys.exit(1)
+        time.sleep(min(0.05, max(0.005, rem)))
+PY
+}
+
+run_with_optional_timeout() {
+  local timeout_sec="$1"
+  shift
+  if [[ -z "${timeout_sec}" ]]; then
+    "$@"
+    return $?
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 10 "${timeout_sec}" "$@"
+    return $?
+  fi
+
+  local py_bin
+  py_bin="$(resolve_python_bin)"
+  "${py_bin}" - "${timeout_sec}" "$@" <<'PY'
+import signal
+import subprocess
+import sys
+
+timeout_sec = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd)
+try:
+    sys.exit(proc.wait(timeout=timeout_sec))
+except subprocess.TimeoutExpired:
+    try:
+        proc.send_signal(signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+    sys.exit(124)
+PY
+}
 
 MODE="nonblock"
 WAIT_SEC=""
@@ -161,7 +255,7 @@ fi
 CMD_SUMMARY="$1"
 if [[ $# -ge 2 ]]; then
   case "$(basename -- "$1")" in
-    python|python3|bash|sh|douyin-ctl.py)
+    python|python3|bash|sh|douyin-ctl.py|douyin-ctl)
       CMD_SUMMARY="$1 $2"
       ;;
   esac
@@ -179,14 +273,8 @@ mkdir -p "$(dirname -- "${LOCKFILE}")"
 exec 9>>"${LOCKFILE}"
 
 LOCK_OK=0
-if [[ "${MODE}" == "wait" ]]; then
-  if flock -w "${WAIT_SEC}" 9; then
-    LOCK_OK=1
-  fi
-else
-  if flock -n 9; then
-    LOCK_OK=1
-  fi
+if acquire_fd9_lock "${MODE}" "${WAIT_SEC:-0}"; then
+  LOCK_OK=1
 fi
 
 WAIT_JSON="null"
@@ -242,13 +330,8 @@ META_TMP="${METAFILE}.tmp.$$"
 mv -f "${META_TMP}" "${METAFILE}"
 
 set +e
-if [[ -n "${TIMEOUT_SEC}" ]]; then
-  timeout -k 10 "${TIMEOUT_SEC}" "$@"
-  RC=$?
-else
-  "$@"
-  RC=$?
-fi
+run_with_optional_timeout "${TIMEOUT_SEC}" "$@"
+RC=$?
 set -e
 if [[ -n "${TIMEOUT_SEC}" && "${RC}" -eq 124 ]]; then
   NOW="$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z)"

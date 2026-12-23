@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 # Intercept external protocol probes (e.g. bitbrowser://cc/) so Chromium never spawns a second unauthenticated window.
-printf '%s blocked xdg-open: %s\n' "$(date -Iseconds)" "$*" >> /var/log/seestars/blocked-protocols.log 2>/dev/null || true
+STATE_DIR="${DOUYIN_BOT_STATE_DIR:-${SEESTARS_STATE_DIR:-${HOME}/.local/share/douyin-bot}}"
+LOG_DIR="${DOUYIN_BOT_LOG_DIR:-${STATE_DIR}/logs}"
+mkdir -p "${LOG_DIR}" 2>/dev/null || true
+printf '%s blocked xdg-open: %s\n' "$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z)" "$*" >> "${LOG_DIR}/blocked-protocols.log" 2>/dev/null || true
 exit 1

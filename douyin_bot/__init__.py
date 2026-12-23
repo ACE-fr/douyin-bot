@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from ._facades import ensure_facade_imports
+
 __version__ = "2.1.0"
 
 
@@ -36,5 +38,6 @@ def _bootstrap_repo_venv(repo_root: Optional[Path] = None) -> Optional[Path]:
 
 
 _bootstrap_repo_venv()
+ensure_facade_imports()
 
-__all__ = ["__version__", "_bootstrap_repo_venv"]
+__all__ = ["__version__", "_bootstrap_repo_venv", "ensure_facade_imports"]

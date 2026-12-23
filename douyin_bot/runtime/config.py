@@ -105,7 +105,58 @@ def _resolve_bin_dir() -> Path:
     candidate = Path(__file__).resolve().parents[2] / "bin"
     if candidate.exists():
         return candidate
-    return Path("/opt/seestars/bin")
+    opt_new = Path("/opt/douyin-bot/bin")
+    if opt_new.exists():
+        return opt_new
+    opt_legacy = Path("/opt/seestars/bin")
+    if opt_legacy.exists():
+        return opt_legacy
+    return opt_new
+
+
+def is_loopback_cdp_host(host: Optional[str]) -> bool:
+    """Return True iff `host` is a safe local loopback host (never 0.0.0.0 / LAN / public IP)."""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        import ipaddress
+
+        addr = ipaddress.ip_address(h)
+        return bool(addr.is_loopback and not addr.is_unspecified)
+    except ValueError:
+        return False
+
+
+def validate_cdp_http_endpoint(
+    url: str,
+    allow_remote: Optional[bool] = None,
+) -> str:
+    """
+    Enforce local-loopback-only CDP endpoints by default to prevent accidental RCE exposure.
+    Non-loopback endpoints require explicit `DOUYIN_BOT_ALLOW_REMOTE_CDP=1`.
+    """
+    import urllib.parse
+
+    cleaned = (url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https", "ws", "wss"):
+        raise ValueError(f"Invalid CDP endpoint scheme in {url!r}")
+    if is_loopback_cdp_host(parsed.hostname):
+        return cleaned
+    remote_ok = (
+        allow_remote
+        if allow_remote is not None
+        else (_read_env("DOUYIN_BOT_ALLOW_REMOTE_CDP", default="0") == "1")
+    )
+    if not remote_ok:
+        raise ValueError(
+            f"Refused non-loopback CDP endpoint {cleaned!r}: bind Chromium to 127.0.0.1 "
+            "or forward via SSH local tunnel (set DOUYIN_BOT_ALLOW_REMOTE_CDP=1 only on a trusted encrypted mesh)."
+        )
+    return cleaned
 
 
 def _strip_matching_quotes(val: str) -> str:
@@ -145,7 +196,7 @@ LOCK_ENV_FLAG: str = "DOUYIN_BOT_LOCKED"
 CHROMIUM_SERVICE: str = _read_env("DOUYIN_BOT_CHROMIUM_SERVICE", default="")
 
 HEADER_SAFE_TOP: float = 68.0
-TARGET_TAG_ATTR: str = "data-seestars-target"
+TARGET_TAG_ATTR: str = "data-dybot-target"
 
 # Cap DevTools Network response buffer memory on 4GB Pi 5 (64MB total / 8MB per resource).
 NETWORK_ENABLE_PARAMS: Dict[str, int] = {
@@ -355,6 +406,17 @@ def probe_chromium_status(
 
     base = (cdp_http or CDP_HTTP).rstrip("/")
     try:
+        validate_cdp_http_endpoint(base)
+    except ValueError as exc:
+        return {
+            "active": False,
+            "status": "blocked_non_loopback",
+            "source": "cdp_http",
+            "service": svc or None,
+            "browser": None,
+            "error": str(exc),
+        }
+    try:
         with urllib.request.urlopen(f"{base}/json/version", timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         browser = data.get("Browser") if isinstance(data, dict) else None
@@ -411,6 +473,8 @@ __all__ = [
     "_read_env",
     "_env_path",
     "_resolve_bin_dir",
+    "is_loopback_cdp_host",
+    "validate_cdp_http_endpoint",
     "_strip_matching_quotes",
     "reset_deprecation_warnings",
     "load_send_env",

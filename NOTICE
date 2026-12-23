@@ -1,0 +1,21 @@
+douyin-bot
+Copyright 2026 douyin-bot Contributors
+
+This product includes software developed by the douyin-bot contributors
+under the Apache License, Version 2.0.
+
+Non-Affiliation & Trademark Notice:
+"抖音" and "Douyin" are trademarks or registered trademarks of ByteDance Ltd.
+and/or its affiliates. This project is an independent, community-maintained
+personal accessibility and AI-agent browser automation runtime built over
+standard Chrome DevTools Protocol (CDP). It is NOT affiliated with, endorsed
+by, authorized by, or sponsored by ByteDance Ltd. or Douyin.
+
+Acceptable Use Notice:
+This software is provided strictly for personal, single-account assistive
+browsing and human-in-the-loop personal AI agent workflows. Users are solely
+responsible for complying with applicable laws, regulations, and third-party
+platform terms of service. Any use of this software for captcha bypassing,
+private cryptographic signature reverse-engineering, multi-account botnet
+control, automated spam/engagement inflation, or unauthorized bulk scraping is
+strictly outside the intended scope and is disclaimed by the authors.

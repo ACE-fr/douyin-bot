@@ -552,7 +552,7 @@ class CDPClient:
 # ---------------------------------------------------------------------------
 
 def list_page_tabs(cdp_http: Optional[str] = None) -> List[Dict[str, Any]]:
-    base = (cdp_http or config.CDP_HTTP).rstrip("/")
+    base = config.validate_cdp_http_endpoint((cdp_http or config.CDP_HTTP).rstrip("/"))
     with urllib.request.urlopen(f"{base}/json/list", timeout=4) as r:
         tabs = json.loads(r.read().decode())
     return [
@@ -569,7 +569,7 @@ def browser_cdp_call(
     timeout: float = 8.0,
     cdp_http: Optional[str] = None,
 ) -> Dict[str, Any]:
-    base = (cdp_http or config.CDP_HTTP).rstrip("/")
+    base = config.validate_cdp_http_endpoint((cdp_http or config.CDP_HTTP).rstrip("/"))
     with urllib.request.urlopen(f"{base}/json/version", timeout=4) as r:
         ver = json.loads(r.read().decode())
     bclient = CDPClient(ver["webSocketDebuggerUrl"], timeout=timeout, role="browser")

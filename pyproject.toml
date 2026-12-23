@@ -5,12 +5,41 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "douyin-bot"
 version = "2.1.0"
-description = "Lightweight pure-CDP Douyin Web automation runtime and CLI"
+description = "Zero-daemon pure-CDP Douyin Web automation runtime and CLI for personal AI agents and edge Linux"
 readme = "README.md"
+license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
+authors = [
+    {name = "douyin-bot Contributors"},
+]
+keywords = [
+    "cdp",
+    "chrome-devtools-protocol",
+    "douyin",
+    "ai-agent",
+    "raspberry-pi",
+    "browser-automation",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Browsers",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "websocket-client>=1.6.0",
 ]
+
+[project.scripts]
+douyin-ctl = "douyin_bot.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

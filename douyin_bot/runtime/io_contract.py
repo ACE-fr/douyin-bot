@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
-douyin_bot.runtime.io_contract — CLI output contract, exit codes, TaskBudget, and stderr heartbeat.
+douyin_bot.runtime.io_contract — CLI output contract, exit codes, TaskBudget, stderr heartbeat,
+and optional Indirect Prompt Injection boundary wrapping for untrusted user-generated content.
 
 Invariants:
   - stdout is ALWAYS a single clean JSON object (sanitized of lone UTF-16 surrogates).
   - Progress heartbeats and diagnostic warnings go ONLY to stderr.
   - Standard exit codes: 0 / 1 / 2 / 3 / 4 / 5 / 6 / 75.
+  - Optional `DOUYIN_BOT_WRAP_UNTRUSTED=1` wraps untrusted UGC fields in
+    `<untrusted_douyin_content>...</untrusted_douyin_content>` with escaped closing delimiters.
 """
 from __future__ import annotations
 
 import json
+import os
 import random
+import re
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -23,6 +28,35 @@ EXIT_FAILED_DEFINITE = 4
 EXIT_BLOCKED_GATE = 5
 EXIT_UNKNOWN_AUDIT = 6
 EXIT_LOCK_BUSY = 75
+
+UNTRUSTED_BOUNDARY_TAG = "untrusted_douyin_content"
+UNTRUSTED_UGC_KEYS = frozenset(
+    {
+        "text",
+        "title",
+        "desc",
+        "preview",
+        "signature",
+        "quoted",
+        "content",
+        "content_title",
+        "content_name",
+        "markdown",
+        "abstract",
+        "paragraphs",
+        "caption",
+        "transcript",
+        "toast_text",
+        "word",
+        "author",
+        "nickname",
+        "sender",
+        "chapter_abstract",
+    }
+)
+
+_CLOSING_TAG_RE = re.compile(r"</?\s*untrusted_douyin_content\s*>", re.IGNORECASE)
+_ROLE_TOKEN_RE = re.compile(r"<\|(im_start|im_end|endoftext|system|assistant|user)\|>", re.IGNORECASE)
 
 
 def sanitize_surrogates(obj: Any) -> Any:
@@ -38,9 +72,58 @@ def sanitize_surrogates(obj: Any) -> Any:
     return obj
 
 
+def wrap_untrusted_text(value: str) -> str:
+    """Neutralize boundary-escape / special role tokens and wrap non-empty UGC text."""
+    if not value:
+        return value
+    cleaned = _CLOSING_TAG_RE.sub("[escaped_untrusted_tag]", value)
+    cleaned = _ROLE_TOKEN_RE.sub(r"[escaped_token:\1]", cleaned)
+    return f"<{UNTRUSTED_BOUNDARY_TAG}>{cleaned}</{UNTRUSTED_BOUNDARY_TAG}>"
+
+
+def wrap_untrusted_payload(obj: Any, *, _is_root: bool = True) -> Any:
+    """Recursively wrap untrusted Douyin UGC string fields for LLM/Agent prompt-injection safety."""
+    if isinstance(obj, list):
+        return [wrap_untrusted_payload(v, _is_root=False) for v in obj]
+    if isinstance(obj, tuple):
+        return [wrap_untrusted_payload(v, _is_root=False) for v in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and k in UNTRUSTED_UGC_KEYS:
+                if isinstance(v, str) and v:
+                    out[k] = wrap_untrusted_text(v)
+                elif isinstance(v, list):
+                    out[k] = [
+                        wrap_untrusted_text(item)
+                        if isinstance(item, str) and item
+                        else wrap_untrusted_payload(item, _is_root=False)
+                        for item in v
+                    ]
+                else:
+                    out[k] = wrap_untrusted_payload(v, _is_root=False)
+            else:
+                out[k] = wrap_untrusted_payload(v, _is_root=False)
+        if _is_root:
+            out["untrusted_boundary"] = UNTRUSTED_BOUNDARY_TAG
+        return out
+    return obj
+
+
+def is_wrap_untrusted_enabled() -> bool:
+    return (os.environ.get("DOUYIN_BOT_WRAP_UNTRUSTED") or "").strip() == "1"
+
+
+def maybe_prepare_json_output(obj: Any) -> Any:
+    clean = sanitize_surrogates(obj)
+    if is_wrap_untrusted_enabled():
+        return wrap_untrusted_payload(clean)
+    return clean
+
+
 def out_json(obj: Any, code: int = EXIT_OK) -> None:
     """Print single sanitized JSON object to stdout and exit with the specified code."""
-    print(json.dumps(sanitize_surrogates(obj), ensure_ascii=False))
+    print(json.dumps(maybe_prepare_json_output(obj), ensure_ascii=False))
     sys.exit(code)
 
 
@@ -157,7 +240,13 @@ __all__ = [
     "EXIT_BLOCKED_GATE",
     "EXIT_UNKNOWN_AUDIT",
     "EXIT_LOCK_BUSY",
+    "UNTRUSTED_BOUNDARY_TAG",
+    "UNTRUSTED_UGC_KEYS",
     "sanitize_surrogates",
+    "wrap_untrusted_text",
+    "wrap_untrusted_payload",
+    "is_wrap_untrusted_enabled",
+    "maybe_prepare_json_output",
     "out_json",
     "emit_heartbeat",
     "human_pause",

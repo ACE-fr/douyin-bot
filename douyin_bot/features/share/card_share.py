@@ -27,6 +27,7 @@ from douyin_bot.runtime.io_contract import (
     EXIT_OK,
     EXIT_RUNTIME_ERR,
     EXIT_UNKNOWN_AUDIT,
+    maybe_prepare_json_output,
     sanitize_surrogates,
 )
 from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
@@ -886,7 +887,7 @@ def cmd_share(args: argparse.Namespace) -> None:
     if not getattr(args, "no_lock", False):
         _maybe_reexec_with_lock(lock_wait=float(getattr(args, "lock_wait", 60.0)), lock_timeout=float(getattr(args, "lock_timeout", 180.0)), owner="share")
     result, exit_code = run_share(args)
-    print(json.dumps(sanitize_surrogates(result), ensure_ascii=False))
+    print(json.dumps(maybe_prepare_json_output(result), ensure_ascii=False))
     sys.exit(exit_code)
 
 
