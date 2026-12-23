@@ -1,0 +1,27 @@
+# Raspberry Pi 5 (4GB / Wayland / V3D GLES) Chromium 启动参数（每行一个，# 开头为注释）
+# 改完后执行：sudo systemctl restart douyin-chromium.service
+# 注意：安全边界参数（--no-proxy-server / --remote-debugging-* / --user-data-dir）由启动器锁定，在此文件会被自动忽略。
+--ozone-platform=wayland
+--enable-features=UseOzonePlatform
+--disk-cache-dir=/dev/shm/douyin-chrome-cache
+--disk-cache-size=104857600
+--disable-dev-shm-usage
+--use-gl=angle
+--use-angle=gles
+--enable-gpu-rasterization
+--enable-webgl
+--ignore-gpu-blocklist
+--window-size=1280,720
+--no-first-run
+--no-default-browser-check
+--disable-background-networking
+--disable-component-update
+--disable-sync
+--mute-audio
+--autoplay-policy=user-gesture-required
+--renderer-process-limit=3
+--js-flags=--max-old-space-size=768
+--lang=zh-CN
+--accept-lang=zh-CN,zh
+--password-store=basic
+https://www.douyin.com/chat

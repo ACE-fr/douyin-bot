@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """Comprehensive offline unit tests for douyin_read.py (zero network, zero browser writes)."""
 from __future__ import annotations
 
@@ -681,6 +681,7 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.side_effect = lambda m, p=None, timeout=15.0: (
             {"cookies": [{"name": "sessionid"}]} if m == "Network.getCookies" else {}
         )
@@ -871,6 +872,7 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.side_effect = lambda m, p=None, timeout=15.0: (
             {"cookies": [{"name": "sessionid"}]} if m == "Network.getCookies" else {}
         )
@@ -1094,6 +1096,7 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         def fake_scroll(*_a, **_kw):
@@ -1138,6 +1141,7 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             return {}
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         args = argparse.Namespace(target=aid, keep_page=False)
@@ -1226,6 +1230,7 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
         args = argparse.Namespace(target=aid, out_dir=tempfile.gettempdir(), keep_page=False, comments_limit=5, capture_images=False)
 
@@ -1276,6 +1281,7 @@ class TestSingleLoadAndGracefulTimeoutIntegration(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
         args = argparse.Namespace(target=aid, out_dir=tempfile.gettempdir(), keep_page=False, comments_limit=5, capture_images=False)
 
@@ -1333,6 +1339,7 @@ class TestQAMatrixBugFixes(unittest.TestCase):
             return False
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         args = argparse.Namespace(target=aid, limit=20, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
@@ -1432,6 +1439,7 @@ class TestQAMatrixBugFixes(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         args = argparse.Namespace(target=aid, limit=10, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
@@ -1649,6 +1657,7 @@ class TestQAMatrixBugFixes(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         args = argparse.Namespace(target=aid, limit=2, with_replies=True, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
@@ -1729,6 +1738,7 @@ class TestQAMatrixBugFixes(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         args_art = argparse.Namespace(target=aid, out_dir=tempfile.gettempdir(), keep_page=False, comments_limit=5, capture_images=False)
@@ -2349,6 +2359,7 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         def fake_capture(path, quality=82, clip=None):
@@ -2594,6 +2605,7 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2702,6 +2714,7 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         args = argparse.Namespace(target=aid, limit=30, with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False)
@@ -2911,6 +2924,7 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
             return True
 
         fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call_js_fn.side_effect = lambda fn, args=None, **kw: fake_eval(fn, **kw)
         fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
 
         import douyin_browse as _dbrowse

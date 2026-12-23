@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """
 Offline unit tests for douyin_react.py (like & favorite subcommands).
 Zero network calls, zero live browser writes, isolated temporary SQLite DB.
@@ -284,11 +284,13 @@ class TestStateAnchorAndEvaluation(unittest.TestCase):
         res_bad = dr.evaluate_action_state("favorite", bad_attr)
         self.assertEqual(res_bad["state"], "unclear")
 
-        # DOM vs color conflict -> unclear
+        # Tier D RGB mismatch NEVER vetoes Tier B data-e2e-state (v2.1 Redline #4!)
         color_conflict = dict(anchor_fav, svg_fills=["rgb(255, 184, 2)"])
         res_cc = dr.evaluate_action_state("favorite", color_conflict)
-        self.assertEqual(res_cc["state"], "unclear")
-        self.assertIn("dom_color_conflict", res_cc["reason"])
+        self.assertEqual(res_cc["state"], "inactive")
+        self.assertTrue(res_cc["reliable"])
+        self.assertEqual(res_cc["winning_tier"], "B")
+        self.assertTrue(any("tier_d_mismatch" in w for w in res_cc["degraded_warnings"]))
 
         # DOM vs XHR conflict -> unclear
         res_xc = dr.evaluate_action_state("favorite", anchor_fav, detail_xhr={"collect_stat": 1})
@@ -546,6 +548,9 @@ class TestMockedRunReactEndToEnd(unittest.TestCase):
                 if "location.href" in expr:
                     return url
                 return True
+
+            def call_js_fn(self, fn_decl, args=None, **kw):
+                return self.eval_js(fn_decl, **kw)
 
             def human_click(self, x, y):
                 state_box["clicked"] += 1
@@ -977,11 +982,13 @@ class TestErrorTranslationAndCommentLike(unittest.TestCase):
         self.assertEqual(ev_col["state"], "inactive")
         self.assertEqual(ev_col["count"]["value"], 0)
 
-        # DOM vs color conflict -> unclear (zero clicks!)
+        # Tier D RGB mismatch NEVER vetoes Tier B attr/e2e state (v2.1 Redline #4!)
         btn_bad_col = {"active_signal": None, "inactive_signal": True, "svg_fills": ["rgb(254, 44, 85)"], "text": "5"}
         ev_c1 = dr.evaluate_comment_like_state(btn_bad_col)
-        self.assertEqual(ev_c1["state"], "unclear")
-        self.assertIn("dom_color_conflict", ev_c1["reason"])
+        self.assertEqual(ev_c1["state"], "inactive")
+        self.assertTrue(ev_c1["reliable"])
+        self.assertEqual(ev_c1["winning_tier"], "B")
+        self.assertTrue(any("tier_d_mismatch" in w for w in ev_c1["degraded_warnings"]))
 
         # DOM vs XHR conflict -> unclear (zero clicks!)
         ev_c2 = dr.evaluate_comment_like_state(btn_off, xhr_comment={"user_digged": 1})
@@ -1038,6 +1045,9 @@ class TestErrorTranslationAndCommentLike(unittest.TestCase):
                 if "location.href" in expr:
                     return url
                 return True
+
+            def call_js_fn(self, fn_decl, args=None, **kw):
+                return self.eval_js(fn_decl, **kw)
 
             def human_click(self, x, y):
                 state_box["clicked"] += 1
@@ -1348,6 +1358,9 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
                         return url
                     return True
 
+                def call_js_fn(self, fn_decl, args=None, **kw):
+                    return self.eval_js(fn_decl, **kw)
+
                 def human_click(self, x, y):
                     clicked["n"] += 1
 
@@ -1391,9 +1404,11 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
         aweme_id = "7000000000000000009"
         url = f"https://www.douyin.com/article/{aweme_id}"
         captured_hydrate_js = {}
+        captured_hydrate_args = {}
 
         for act in ("like", "favorite"):
             exprs = []
+            call_js_args = []
 
             class FakeCDP:
                 def __init__(self, ws_url, role="work", target_id="T_HYD", **kw):
@@ -1416,6 +1431,10 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
                         return url
                     return True
 
+                def call_js_fn(self, fn_decl, args=None, **kw):
+                    call_js_args.append((fn_decl, dict(args or {})))
+                    return True
+
                 def close(self):
                     pass
 
@@ -1433,11 +1452,12 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
                  mock.patch.object(dr.time, "sleep", return_value=None):
                 dr.run_react(act, _make_args(act, target_opt=url, screenshot="none"), db_path=self.db_path, send_env_file=self.env_file)
             captured_hydrate_js[act] = "\n".join(exprs)
+            captured_hydrate_args[act] = list(call_js_args)
 
         # like MUST NOT take the /article/ hasDetailBar early-exit before video-player-digg mounts!
-        self.assertIn("if (false && p.startsWith('/article/') && hasDetailBar) return true;", captured_hydrate_js["like"])
+        self.assertTrue(any(a.get("allow_article_early") is False for _, a in captured_hydrate_args["like"]))
         # favorite MAY take the /article/ hasDetailBar early-exit (no visible collect button on /article/)
-        self.assertIn("if (true && p.startsWith('/article/') && hasDetailBar) return true;", captured_hydrate_js["favorite"])
+        self.assertTrue(any(a.get("allow_article_early") is True for _, a in captured_hydrate_args["favorite"]))
 
         # read_react_state retries once when initial anchor hasn't mounted yet (fixes /article/ like race)
         empty_snap = {"viewport": {"width": 1280.0, "height": 720.0}, "state_candidates": [], "detail_bar": {"exists": True, "items": []}}
@@ -1610,6 +1630,8 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
                 pass
             def eval_js(self, expr, **kw):
                 return url if "location.href" in expr else True
+            def call_js_fn(self, fn_decl, args=None, **kw):
+                return True
             def human_click(self, x, y):
                 poll_a["clicked"] = True
             def close(self):
@@ -1854,6 +1876,8 @@ class TestArticleAndBugfixRegressions(unittest.TestCase):
                     pass
                 def eval_js(self, expr, **kw):
                     return url if "location.href" in expr else True
+                def call_js_fn(self, fn_decl, args=None, **kw):
+                    return True
                 def human_click(self, x, y):
                     st["clicked"] = True
                 def close(self):

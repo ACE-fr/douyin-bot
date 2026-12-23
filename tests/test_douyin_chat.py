@@ -1,23 +1,62 @@
-#!/opt/seestars/venv/bin/python
-"""Offline unit tests for douyin_chat.py and douyin-ctl.py chat resilience & CLI wiring."""
+#!/usr/bin/env python3
+"""Offline unit tests for douyin_chat.py and douyin-ctl.py chat resilience, 5-state ledger & CLI wiring."""
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import io
 import json
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
-if str(BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(BIN_DIR))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = REPO_ROOT / "bin"
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+for _p in (str(REPO_ROOT), str(BIN_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import douyin_cdp as cdpmod  # noqa: E402
 import douyin_chat as dchat  # noqa: E402
+from douyin_bot.js import JS_DIR  # noqa: E402
+from douyin_bot.runtime import ledger as runtime_ledger  # noqa: E402
+from douyin_bot.runtime import safety as runtime_safety  # noqa: E402
+from douyin_bot.runtime.io_contract import (  # noqa: E402
+    EXIT_CAPTCHA_OR_AUTH,
+    EXIT_FAILED_DEFINITE,
+    EXIT_OK,
+    EXIT_UNKNOWN_AUDIT,
+)
+
+
+def _find_node_binary():
+    found = shutil.which("node")
+    if found:
+        return found
+    candidates = [Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")]
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        candidates.extend(sorted(nvm_dir.glob("*/bin/node"), reverse=True))
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+NODE_BIN = _find_node_binary()
+
+
+def _strip_js_comments(src: str) -> str:
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src = re.sub(r"(?m)//[^\n]*$", "", src)
+    return src
 
 
 def _load_douyin_ctl_module():
@@ -380,16 +419,37 @@ class _FakeCDP:
         self.eval_side_effects = list(eval_side_effects or [])
         self.call_responses = dict(call_responses or {})
         self.calls = []
+        self.js_calls = []
         self.events = []
         self.target_id = "FAKE_CHAT_TID"
         self.role = "chat"
         self.tab_url = "https://www.douyin.com/chat"
 
-    def eval_js(self, expr, **kwargs):
+    def _consume(self, target, args=None):
         if self.eval_side_effects:
             nxt = self.eval_side_effects.pop(0)
-            return nxt(expr) if callable(nxt) else nxt
+            if callable(nxt):
+                try:
+                    sig = inspect.signature(nxt)
+                    if len(sig.parameters) >= 2:
+                        return nxt(target, args)
+                except (TypeError, ValueError):
+                    pass
+                return nxt(target)
+            return nxt
         return None
+
+    def eval_js(self, expr, **kwargs):
+        self.js_calls.append(("eval", expr, None))
+        return self._consume(expr, None)
+
+    def call_js_fn(self, fn_decl, args=None, timeout=15.0):
+        self.js_calls.append(("fn", fn_decl, args))
+        return self._consume(fn_decl, args)
+
+    def call_js_file(self, js_name, args=None, timeout=15.0):
+        self.js_calls.append(("file", js_name, args))
+        return self._consume(js_name, args)
 
     def call(self, method, params=None, **kwargs):
         self.calls.append((method, params or {}))
@@ -426,16 +486,39 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             called_methods = [m for m, _ in cdp.calls]
             self.assertNotIn("DOM.setFileInputFiles", called_methods)
 
+    @mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value="")
     @mock.patch("douyin_chat.time.sleep", return_value=None)
-    def test_send_chat_image_live_uses_dom_set_file_input_files(self, _sleep):
+    def test_send_chat_image_live_uses_dom_set_file_input_files(self, _sleep, _toast):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "demo.jpg"
             img.write_bytes(b"\xff\xd8\xff\xe0" + b"B" * 32)
             cdp = _FakeCDP(
                 eval_side_effects=[
-                    {"found": True, "selector": '.MsgInputFileUploadim-saas-fileUploader input.semi-upload-hidden-input[type="file"]', "accept": "", "disabled": False},
-                    {"ok": True, "boxes": 10, "scroll_top": 0, "scroll_height": 800, "client_height": 500, "is_column_reverse": True, "px": 600, "py": 300, "title": "示例好友"},
-                    {"ok": True, "boxes": 11, "scroll_top": 0, "scroll_height": 960, "client_height": 500, "is_column_reverse": True, "px": 600, "py": 300, "title": "示例好友"},
+                    {"found": True, "selector": '[data-e2e="msg-input"] input[type="file"]', "accept": "image/*", "disabled": False},
+                    {
+                        "ok": True,
+                        "total_boxes": 10,
+                        "baseline_self_count": 2,
+                        "baseline_error_icon_count": 0,
+                        "baseline_tail_msg_key": "7000000000000000800",
+                        "tail_msg": {"server_id": "7000000000000000800", "is_from_me": False, "kind": "text"},
+                    },
+                    {
+                        "ok": True,
+                        "total_boxes": 11,
+                        "baseline_self_count": 3,
+                        "baseline_error_icon_count": 0,
+                        "baseline_tail_msg_key": "7000000000000000901",
+                        "tail_msg": {
+                            "server_id": "7000000000000000901",
+                            "is_from_me": True,
+                            "is_delivered": True,
+                            "flight_status": 4,
+                            "kind": "image",
+                            "msg_type": 27,
+                            "has_failed_icon": False,
+                        },
+                    },
                 ],
                 call_responses={
                     "DOM.getDocument": {"root": {"nodeId": 1}},
@@ -443,18 +526,29 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
                     "DOM.setFileInputFiles": {},
                 },
             )
-            # Simulate an upload XHR event arriving during pump_events to verify incremental drain
+            # Simulate an upload/send XHR event arriving during pump_events to verify incremental drain
             def _pump_with_xhr(duration=0.1):
-                cdp.events.append({
-                    "method": "Network.responseReceived",
-                    "params": {"response": {"status": 200, "url": "https://www.douyin.com/im/send_message?foo=1"}},
-                })
+                cdp.events.extend([
+                    {
+                        "method": "Network.requestWillBeSent",
+                        "params": {"requestId": "req_img_1", "request": {"method": "POST", "url": "https://www.douyin.com/im/send_message?foo=1"}},
+                    },
+                    {
+                        "method": "Network.responseReceived",
+                        "params": {"requestId": "req_img_1", "response": {"status": 200, "url": "https://www.douyin.com/im/send_message?foo=1"}},
+                    },
+                    {
+                        "method": "Network.loadingFinished",
+                        "params": {"requestId": "req_img_1"},
+                    },
+                ])
             cdp.pump_events = _pump_with_xhr
 
             res = dchat.send_chat_image(cdp, str(img), dry_run=False, verify_timeout=2.0)
             self.assertTrue(res["ok"])
             self.assertTrue(res["sent"])
             self.assertTrue(res["verified"])
+            self.assertEqual(res["ledger_status"], "CONFIRMED")
             self.assertTrue(res["dom_grew"])
             # Regression: DOM.getDocument MUST use depth=0 (not depth=-1)
             doc_calls = [p for m, p in cdp.calls if m == "DOM.getDocument"]
@@ -471,37 +565,51 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             self.assertEqual(set_calls[0][1]["nodeId"], 42)
             self.assertEqual(set_calls[0][1]["files"], [str(img.resolve())])
 
-    def test_send_chat_image_clicks_counted_preview_send_button(self):
+    @mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value="")
+    def test_send_chat_image_clicks_counted_preview_send_button(self, _toast):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "demo2.jpg"
             img.write_bytes(b"\xff\xd8\xff\xe0" + b"C" * 32)
             modal_js_seen = []
             clicked_send = [False]
 
-            def _eval_side(expr):
-                if "querySelector(sel)" in expr:
-                    return {"found": True, "selector": 'input[type="file"]', "accept": "", "disabled": False}
-                if "messageMessageBoxmessageBox" in expr:
-                    # Simulate virtualized list cap (boxes stays 12!) where newest msg_id advances after send
+            def _js_side(target, args=None):
+                if target == "chat_probe.js" and isinstance(args, dict) and args.get("action") == "snapshot_baseline":
+                    # Simulate virtualized list cap (total_boxes stays 12!) where newest server_id advances after send
+                    if clicked_send[0]:
+                        return {
+                            "ok": True,
+                            "total_boxes": 12,
+                            "baseline_self_count": 4,
+                            "baseline_error_icon_count": 0,
+                            "baseline_tail_msg_key": "7000000000000000999",
+                            "tail_msg": {
+                                "server_id": "7000000000000000999",
+                                "is_from_me": True,
+                                "is_delivered": True,
+                                "flight_status": 4,
+                                "kind": "image",
+                                "msg_type": 27,
+                                "has_failed_icon": False,
+                            },
+                        }
                     return {
                         "ok": True,
-                        "boxes": 12,
-                        "latest_msg_id": "7000000000000000999" if clicked_send[0] else "7000000000000000888",
-                        "scroll_top": 0,
-                        "scroll_height": 800,
-                        "client_height": 500,
-                        "is_column_reverse": True,
-                        "px": 600,
-                        "py": 300,
-                        "title": "示例好友",
+                        "total_boxes": 12,
+                        "baseline_self_count": 4,
+                        "baseline_error_icon_count": 0,
+                        "baseline_tail_msg_key": "7000000000000000888",
+                        "tail_msg": {"server_id": "7000000000000000888", "is_from_me": False, "kind": "text"},
                     }
-                if "sendRe" in expr:
-                    modal_js_seen.append(expr)
+                if isinstance(target, str) and "querySelector(rel)" in target:
+                    return {"found": True, "selector": '[data-e2e="msg-input"] input[type="file"]', "accept": "image/*", "disabled": False}
+                if isinstance(target, str) and "sendRe" in target:
+                    modal_js_seen.append(target)
                     return {"x": 650.0, "y": 460.0, "label": "发送 (1)"}
                 return None
 
             cdp = _FakeCDP(
-                eval_side_effects=[_eval_side] * 10,
+                eval_side_effects=[_js_side] * 14,
                 call_responses={
                     "DOM.getDocument": {"root": {"nodeId": 1}},
                     "DOM.querySelector": {"nodeId": 55},
@@ -512,10 +620,20 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             def _human_click(x, y):
                 if x == 650.0 and y == 460.0:
                     clicked_send[0] = True
-                    cdp.events.append({
-                        "method": "Network.responseReceived",
-                        "params": {"response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send"}},
-                    })
+                    cdp.events.extend([
+                        {
+                            "method": "Network.requestWillBeSent",
+                            "params": {"requestId": "req_img_2", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}},
+                        },
+                        {
+                            "method": "Network.responseReceived",
+                            "params": {"requestId": "req_img_2", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send"}},
+                        },
+                        {
+                            "method": "Network.loadingFinished",
+                            "params": {"requestId": "req_img_2"},
+                        },
+                    ])
             cdp.human_click = _human_click
 
             fake_t = [0.0]
@@ -533,10 +651,10 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             self.assertTrue(modal_js_seen and "发送" in modal_js_seen[0] and "\\d+" in modal_js_seen[0])
 
     def test_collect_chat_messages_js_never_uses_is_my_message_bug8(self):
-        captured_js = []
+        captured_calls = []
         cdp = _FakeCDP(
             eval_side_effects=[
-                lambda expr: (captured_js.append(expr) or {
+                lambda target, args=None: (captured_calls.append((target, args)) or {
                     "ok": True,
                     "title": "示例群聊",
                     "is_group": True,
@@ -560,11 +678,14 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
         )
         res = dchat.collect_chat_messages(cdp, "示例群聊", limit=5)
         self.assertTrue(res["ok"])
-        self.assertEqual(len(captured_js), 1)
-        # Bug 8 regression: must NEVER read m.isMyMessage (true even on other members' messages on live Douyin Web!)
-        self.assertNotIn("isMyMessage", captured_js[0])
-        self.assertIn("isFromMe", captured_js[0])
-        self.assertIn("s:server_message_create_time", captured_js[0])
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0][0], "chat_probe.js")
+        self.assertEqual(captured_calls[0][1]["action"], "messages")
+        # Bug 8 regression: executable code in chat_probe.js must NEVER read m.isMyMessage!
+        chat_probe_code = _strip_js_comments((JS_DIR / "chat_probe.js").read_text(encoding="utf-8"))
+        self.assertNotIn("isMyMessage", chat_probe_code)
+        self.assertIn("isFromMe", chat_probe_code)
+        self.assertIn("s:server_message_create_time", chat_probe_code)
         self.assertEqual(res["messages"][0]["sender"], "示例成员A")
         self.assertRegex(res["messages"][0]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
@@ -649,7 +770,7 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
 
     @mock.patch("douyin_chat.time.sleep", return_value=None)
     def test_ensure_conversation_open_scrolls_left_list_when_below_fold(self, _sleep):
-        # 1) cur_title='', has_list=False
+        # 1) _PROBE_OPEN_CHAT_JS -> {title: '抖音', has_list: False}
         # 2) exit_chat_search_mode_if_open probe -> not in search mode
         # 3) initial visible lookup -> None
         # 4) _probe_left_conversation_scroller -> scroller rect
@@ -657,11 +778,10 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
         # 6) click & wait open -> has_list=True, title='示例深层会话'
         cdp = _FakeCDP(
             eval_side_effects=[
-                "抖音",
-                False,
-                {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_pt": None},
+                {"title": "抖音", "has_list": False, "msg_count": 0},
+                {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_point": None},
                 None,
-                {"px": 160.0, "py": 320.0, "scroll_top": 0, "scroll_height": 1800, "client_height": 500, "max_top": 1300, "cls": "convList"},
+                {"ok": True, "found": True, "px": 160.0, "py": 320.0, "scroll_top": 0, "scroll_height": 1800, "client_height": 500, "max_top": 1300},
                 {"x": 150.0, "y": 410.0},
                 {"title": "示例深层会话", "has_list": True, "msg_count": 5},
             ]
@@ -825,6 +945,198 @@ class TestDouyinChatMockedFlows(unittest.TestCase):
             res = dchat._try_search_conversation(cdp_miss, "完全不存在的会话")
         self.assertIsNone(res)
         exit_spy.assert_called_once_with(cdp_miss)
+
+    def test_mention_popup_js_role_before_username_and_nested_dedup(self):
+        """
+        Live Pi 5 regression (#34):
+          1) Unrelated visible .semi-popover earlier in DOM must NOT hijack mention popup container.
+          2) Nested MentionMentionItemcontainer -> MentionMentionIteminnerContainer -> avatarWrapper
+             must be ancestor-deduplicated (each member appears exactly once).
+          3) Owner/admin roleTag ('群主'/'管理员') preceding userName in DOM/innerText must NOT be
+             misread as member name (both explicit userName child and pure innerText fallback).
+        """
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+        from douyin_bot.features.chat import composer_ops
+
+        read_js = composer_ops._READ_MENTION_CANDIDATES_JS
+        click_js = composer_ops._CLICK_MENTION_POINT_JS
+        open_js = composer_ops._IS_MENTION_POPUP_OPEN_JS
+
+        harness = f"""
+const vm = require('vm');
+const readSrc = {json.dumps(read_js)};
+const clickSrc = {json.dumps(click_js)};
+const openSrc = {json.dumps(open_js)};
+
+function mk(cfg) {{
+  const el = {{
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    className: cfg.className || '',
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    children: [],
+    parentElement: null,
+    style: cfg.style || {{ display: 'flex', visibility: 'visible', opacity: '1' }},
+    getBoundingClientRect: () => cfg.rect || {{ x: 0, y: 0, width: 63, height: 66, top: 0, bottom: 66, left: 0, right: 63 }},
+    scrollIntoView: () => {{}},
+    querySelector(sel) {{
+      const hit = this.querySelectorAll(sel);
+      return hit.length ? hit[0] : null;
+    }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+      const matchSingle = (node, p) => {{
+        const notMatch = p.match(/:not\\(\\[class\\*="([^"]+)"\\]\\)/);
+        if (notMatch && String(node.className || '').includes(notMatch[1])) return false;
+        const cleanP = p.replace(/:not\\([^)]+\\)/g, '');
+        if (cleanP === '.semi-popover') return String(node.className || '').split(/\\s+/).includes('semi-popover');
+        if (cleanP === '[role="listbox"]' || cleanP === '[role="option"]' || cleanP === 'li') return false;
+        const clsSubs = [...cleanP.matchAll(/\\[class\\*="([^"]+)"\\]/g)].map(m => m[1]);
+        if (!clsSubs.length) return false;
+        return clsSubs.every(sub => String(node.className || '').includes(sub));
+      }};
+      const walk = (node) => {{
+        for (const ch of node.children) {{
+          if (parts.some(p => matchSingle(ch, p))) out.push(ch);
+          walk(ch);
+        }}
+      }};
+      walk(this);
+      return out;
+    }}
+  }};
+  for (const ch of (cfg.children || [])) {{
+    ch.parentElement = el;
+    el.children.push(ch);
+  }}
+  return el;
+}}
+
+// Unrelated earlier .semi-popover (must NOT be chosen ahead of MsgInputMention)
+const unrelatedPopover = mk({{
+  className: 'semi-popover',
+  text: '无关提示',
+  rect: {{ x: 100, y: 100, width: 200, height: 80, top: 100, bottom: 180, left: 100, right: 300 }},
+  children: [mk({{ className: 'MentionItem', text: '无关项', rect: {{ x: 110, y: 110, width: 80, height: 30, top: 110, bottom: 140, left: 110, right: 190 }} }})]
+}});
+
+// Card 0: Group owner with roleTag BEFORE userName, nested container -> innerContainer -> avatarWrapper
+const ownerCard = mk({{
+  className: 'MentionMentionItemcontainer',
+  text: '群主\\n示例群主',
+  rect: {{ x: 340, y: 540, width: 63, height: 66, top: 540, bottom: 606, left: 340, right: 403 }},
+  children: [
+    mk({{
+      className: 'MentionMentionIteminnerContainer',
+      text: '群主\\n示例群主',
+      rect: {{ x: 340, y: 540, width: 63, height: 66, top: 540, bottom: 606, left: 340, right: 403 }},
+      children: [
+        mk({{
+          className: 'MentionMentionItemavatarWrapper',
+          text: '群主',
+          rect: {{ x: 347, y: 544, width: 48, height: 48, top: 544, bottom: 592, left: 347, right: 395 }},
+          children: [mk({{ className: 'MentionMentionItemroleTag', text: '群主', rect: {{ x: 355, y: 576, width: 32, height: 16, top: 576, bottom: 592, left: 355, right: 387 }} }})]
+        }}),
+        mk({{ className: 'MentionMentionItemuserName', text: '示例群主', rect: {{ x: 344, y: 592, width: 55, height: 14, top: 592, bottom: 606, left: 344, right: 399 }} }})
+      ]
+    }})
+  ]
+}});
+
+// Card 1: Admin card WITHOUT userName class (tests innerText line fallback skipping '管理员') + narrow 36x50 width
+const adminFallbackCard = mk({{
+  className: 'MentionMentionItemcontainer',
+  text: '管理员\\n示例管理员',
+  rect: {{ x: 420, y: 540, width: 36, height: 50, top: 540, bottom: 590, left: 420, right: 456 }},
+  children: [
+    mk({{
+      className: 'MentionMentionIteminnerContainer',
+      text: '管理员\\n示例管理员',
+      rect: {{ x: 420, y: 540, width: 36, height: 50, top: 540, bottom: 590, left: 420, right: 456 }}
+    }})
+  ]
+}});
+
+// Card 2: Regular member
+const memberCard = mk({{
+  className: 'MentionMentionItemcontainer',
+  text: '示例成员B',
+  rect: {{ x: 480, y: 540, width: 63, height: 66, top: 540, bottom: 606, left: 480, right: 543 }},
+  children: [
+    mk({{
+      className: 'MentionMentionIteminnerContainer',
+      text: '示例成员B',
+      rect: {{ x: 480, y: 540, width: 63, height: 66, top: 540, bottom: 606, left: 480, right: 543 }},
+      children: [mk({{ className: 'MentionMentionItemuserName', text: '示例成员B', rect: {{ x: 484, y: 592, width: 55, height: 14, top: 592, bottom: 606, left: 484, right: 539 }} }})]
+    }})
+  ]
+}});
+
+const mentionBox = mk({{
+  className: 'MsgInputMentionmentionContainer',
+  text: '群主\\n示例群主\\n管理员\\n示例管理员\\n示例成员B',
+  rect: {{ x: 320, y: 530, width: 944, height: 90, top: 530, bottom: 620, left: 320, right: 1264 }},
+  children: [ownerCard, adminFallbackCard, memberCard]
+}});
+
+const docRoot = mk({{ className: 'root', children: [unrelatedPopover, mentionBox] }});
+const msgInput = mk({{ className: 'msg-input', rect: {{ x: 320, y: 630, width: 944, height: 80, top: 630, bottom: 710, left: 320, right: 1264 }} }});
+
+const sandbox = {{
+  getComputedStyle: (el) => el.style || {{}},
+  document: {{
+    querySelector: (s) => s === '[data-e2e="msg-input"]' ? msgInput : docRoot.querySelector(s),
+    querySelectorAll: (s) => docRoot.querySelectorAll(s)
+  }}
+}};
+
+const readFn = vm.runInNewContext(readSrc, sandbox);
+const clickFn = vm.runInNewContext(clickSrc, sandbox);
+const openFn = vm.runInNewContext(openSrc, sandbox);
+
+const candidates = readFn();
+const clickOwner = clickFn({{ idx: 0 }});
+const clickAdmin = clickFn({{ idx: 1 }});
+const openBefore = openFn();
+
+// Also verify fallback rowTier 2 ancestor deduplication when outer class does not contain 'MentionItemcontainer'
+ownerCard.className = 'MentionItem';
+ownerCard.children[0].className = 'MentionItem';
+adminFallbackCard.className = 'MentionItem';
+adminFallbackCard.children[0].className = 'MentionItem';
+memberCard.className = 'MentionItem';
+memberCard.children[0].className = 'MentionItem';
+const fallbackCandidates = readFn();
+
+console.log(JSON.stringify({{ candidates, clickOwner, clickAdmin, openBefore, fallbackCandidates }}));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node mention harness failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+
+        self.assertTrue(res["openBefore"])
+        cands = res["candidates"]
+        # Exactly 3 deduplicated cards — never 6 or 9 from nested innerContainer / avatarWrapper!
+        self.assertEqual(len(cands), 3)
+        self.assertEqual(cands[0]["name"], "示例群主")
+        self.assertEqual(cands[0]["role"], "群主")
+        self.assertEqual(cands[1]["name"], "示例管理员")
+        self.assertEqual(cands[1]["role"], "管理员")
+        self.assertEqual(cands[2]["name"], "示例成员B")
+        self.assertEqual(cands[2]["role"], "")
+
+        # Python candidate selection now cleanly matches group owner by real nickname!
+        picked = dchat.select_mention_candidate(cands, "示例群主")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["idx"], 0)
+        self.assertEqual(res["clickOwner"], {"x": 371.5, "y": 573.0})
+        self.assertEqual(res["clickAdmin"], {"x": 438.0, "y": 565.0})
+
+        # Tier-2 fallback ALSO deduplicates nested MentionItem ancestors cleanly
+        self.assertEqual(len(res["fallbackCandidates"]), 3)
+        self.assertEqual([c["name"] for c in res["fallbackCandidates"]], ["示例群主", "示例管理员", "示例成员B"])
 
 
 class TestDouyinCtlCliAndResilience(unittest.TestCase):
@@ -1094,7 +1406,7 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
                         "title": "搜索",
                         "hasCaptchaText": False,
                         "visibleCaptchaBoxes": 0,
-                        "loginModal": False,
+                        "visibleLoginModal": False,
                         "videoCount": 0,
                         "playingVideos": 0,
                     }
@@ -1102,14 +1414,14 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
                 call_responses={"Network.getCookies": lambda _p: next(cookie_responses)},
             )
             with mock.patch.object(self.ctl, "STATE_DB", db_path), \
-                 mock.patch.object(cdpmod.time, "sleep", return_value=None):
+                 mock.patch.object(runtime_safety.time, "sleep", return_value=None):
                 health = self.ctl.check_page_health(cdp)
                 self.assertTrue(health["logged_in"])
                 self.assertTrue(health["has_login_cookie"])
                 self.assertFalse(health["captcha_detected"])
                 self.assertEqual(self.ctl.db_get("fsm_state", "IDLE"), "IDLE")
 
-            # Visible blocking loginModal=True pauses FSM even with cookie
+            # Visible blocking visibleLoginModal=True pauses FSM even with cookie
             cdp2 = _FakeCDP(
                 eval_side_effects=[
                     {
@@ -1117,7 +1429,7 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
                         "title": "抖音",
                         "hasCaptchaText": False,
                         "visibleCaptchaBoxes": 0,
-                        "loginModal": True,
+                        "visibleLoginModal": True,
                         "videoCount": 0,
                         "playingVideos": 0,
                     }
@@ -1133,18 +1445,21 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "state.db"
             _init_temp_state_db(db_path)
-            captured_js = []
+            captured_calls = []
             fake_dom = {
-                "headerBadges": [],
+                "ok": True,
+                "degraded": False,
+                "degraded_via": None,
+                "header_badges": [],
                 "conversations": [
-                    {"name": "示例群聊", "unread": "", "muted_unread": False, "heat_days": 146, "is_group": True, "time": "19:20", "preview": "示例成员: 晚安"},
-                    {"name": "示例好友", "unread": "2", "muted_unread": False, "heat_days": None, "is_group": False, "time": "19:21", "preview": "在吗"},
+                    {"name": "示例群聊", "unread": "", "muted_unread": False, "heat_days": 146, "is_group": True, "time": "19:20", "preview": "示例成员: 晚安", "source": "data-e2e+fiber"},
+                    {"name": "示例好友", "unread": "2", "muted_unread": False, "heat_days": None, "is_group": False, "time": "19:21", "preview": "在吗", "source": "data-e2e+fiber"},
                 ],
             }
             fake_cdp = _FakeCDP(
                 eval_side_effects=[
-                    {"in_search_mode": False, "panel_vis": False, "list_hidden": False, "cancel_pt": None},
-                    lambda expr: (captured_js.append(expr) or fake_dom),
+                    {"ok": True, "in_search_mode": False, "list_hidden": False, "cancel_point": None},
+                    lambda target, args=None: (captured_calls.append((target, args)) or fake_dom),
                 ]
             )
             fake_cdp.pause_media = lambda: 0
@@ -1160,20 +1475,10 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     self.ctl.cmd_check_inbox(args)
             self.assertEqual(cm.exception.code, 0)
-            self.assertEqual(len(captured_js), 1)
-            js_src = captured_js[0]
-            # Verify live-verified semantic selectors & absence of detached cloneNode / l[1] / _badgeCount bugs
-            self.assertIn('.conversationConversationItemwrapper[data-e2e="conversation-item"]', js_src)
-            self.assertIn('.conversationConversationItemtitle', js_src)
-            self.assertIn('.ConversationItemTagNextToTitletimeStr', js_src)
-            self.assertIn('.ConversationItemDeschintWrapper', js_src)
-            self.assertIn('.ConversationItemUnReadCountim-saas-unreadCountBadge', js_src)
-            self.assertIn('.ConversationItemUnReadCountmutedUnreadBadge', js_src)
-            self.assertIn('.commonStreaknormalText', js_src)
-            self.assertNotIn('cloneNode', js_src)
-            self.assertNotIn('.ConversationItemTagNextToTitlewrapper', js_src)
-            self.assertNotIn('_badgeCount', js_src)
-            self.assertNotIn('timeIdx === 2', js_src)
+            self.assertEqual(len(captured_calls), 1)
+            # Behavioral contract: check-inbox delegates to chat_probe.js (action="inbox") with ZERO CSS Modules in Python!
+            self.assertEqual(captured_calls[0][0], "chat_probe.js")
+            self.assertEqual(captured_calls[0][1]["action"], "inbox")
 
             out = json.loads(buf.getvalue())
             self.assertTrue(out["ok"])
@@ -1183,6 +1488,197 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
             self.assertEqual(out["conversations"][0]["heat_days"], 146)
             self.assertFalse(out["conversations"][0]["muted_unread"])
             self.assertEqual(out["conversations"][1]["unread"], "2")
+
+    def test_chat_probe_fixture_behavioral_streak_unread_fiber_and_failed_icon(self):
+        """
+        Phase 4 behavioral upgrade: execute real `douyin_bot/js/chat_probe.js` against the sanitized
+        `tests/fixtures/chat_inbox_and_messages.html` DOM + 3-level Object.create Fiber harness.
+        Replaces brittle `.ConversationItem*` JS source literal checks.
+        """
+        fixture_path = FIXTURES_DIR / "chat_inbox_and_messages.html"
+        self.assertTrue(fixture_path.is_file(), "Sanitized chat fixture HTML must exist")
+        fixture_html = fixture_path.read_text(encoding="utf-8")
+        # Verify sanitized fixture anchors exist and contain synthetic names
+        self.assertIn('data-e2e="conversation-item"', fixture_html)
+        self.assertIn('data-e2e="msg-item-content"', fixture_html)
+        self.assertIn('data-e2e="msg-item-reference"', fixture_html)
+        self.assertIn("SamplePeer", fixture_html)
+        self.assertIn("SampleGroupChat", fixture_html)
+        self.assertIn("ContentSideSendStatusretry", fixture_html)
+
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+
+        chat_probe_path = str(JS_DIR / "chat_probe.js")
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(chat_probe_path)}, 'utf8');
+
+function mk(cfg) {{
+  const attrs = cfg.attrs || {{}};
+  const el = {{
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    className: cfg.className || '',
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    children: cfg.children || [],
+    parentElement: null,
+    style: cfg.style || {{ display: 'block', visibility: 'visible', opacity: '1' }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    getBoundingClientRect: () => cfg.rect || {{ x: 0, y: 0, width: 100, height: 40, top: 0, bottom: 40, left: 0, right: 100 }},
+    querySelector: (s) => (cfg.qs && cfg.qs[s]) || null,
+    querySelectorAll: (s) => (cfg.qsa && cfg.qsa[s]) || [],
+    closest: (s) => (cfg.closest && cfg.closest[s]) || null,
+    contains: (n) => n === el || (cfg.children || []).includes(n),
+    cloneNode: () => cfg.clone || null
+  }};
+  if (cfg.fiber) el.__reactFiber$fx = cfg.fiber;
+  return el;
+}}
+
+// Fixture Row 1: SamplePeer with BOTH streak (42) and numeric unread badge (3) + 3-level Object.create Fiber
+const peerProto = {{ get unreadCount() {{ return 3; }}, get isMuted() {{ return false; }}, get type() {{ return 1; }} }};
+const peerInst = Object.create(peerProto);
+peerInst.id = '0:1:70001:70002';
+peerInst.bizType = 1;
+peerInst.coreInfo = {{ name: 'SamplePeer' }};
+const streak42 = mk({{ className: 'commonStreaknormalText', text: '42', rect: {{ left: 90, top: 70, width: 18, height: 14, right: 108, bottom: 84 }} }});
+const badge3 = mk({{ className: 'semi-badge-count', text: '3', rect: {{ left: 265, top: 70, width: 18, height: 18, right: 283, bottom: 88 }} }});
+const convPeer = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  text: 'SamplePeer\\n42\\n14:20\\n最新一条消息预览\\n3',
+  rect: {{ left: 0, top: 60, width: 303, height: 64, right: 303, bottom: 124 }},
+  qs: {{ '[class*="Streak"][class*="Text"], [class*="streakContainer"], [class*="Streak"]': streak42 }},
+  qsa: {{ '.semi-badge-count, [class*="unreadCount"] .semi-badge-count, [class*="unreadCount"], [class*="UnreadCount"]': [badge3] }},
+  fiber: {{ memoizedProps: {{ conversation: Object.create(peerInst) }}, return: null }}
+}});
+
+// Fixture Row 2: SampleGroupChat with muted unread dot, ZERO streak, and group Fiber
+const grpProto = {{ get unreadCount() {{ return 5; }}, get isMuted() {{ return true; }}, get type() {{ return 2; }} }};
+const grpInst = Object.create(grpProto);
+grpInst.id = '0:2:70009';
+grpInst.bizType = 2;
+grpInst.coreInfo = {{ name: 'SampleGroupChat' }};
+const mutedDot = mk({{ className: 'ConversationItemUnReadCountmutedUnreadBadge', text: '', rect: {{ left: 270, top: 140, width: 8, height: 8, right: 278, bottom: 148 }} }});
+const convGroup = mk({{
+  attrs: {{ 'data-e2e': 'conversation-item' }},
+  text: 'SampleGroupChat\\n昨天 21:00\\n群消息摘要',
+  rect: {{ left: 0, top: 128, width: 303, height: 64, right: 303, bottom: 192 }},
+  qs: {{ '[class*="mutedUnread"], [class*="MutedUnread"]': mutedDot }},
+  fiber: {{ memoizedProps: {{ conversation: Object.create(grpInst) }}, return: null }}
+}});
+
+// Fixture Messages (column-reverse): Box 0 failed-self, Box 1 delivered-self w/ nested reference, Box 2 peer w/ Bug 8 trap
+const retryIcon = mk({{ className: 'ContentSideSendStatusretry', attrs: {{ 'aria-label': '发送失败，点击重发' }}, rect: {{ left: 820, top: 530, width: 16, height: 16, right: 836, bottom: 546 }} }});
+const selfAv0 = mk({{ tag: 'IMG', attrs: {{ alt: '我' }}, rect: {{ left: 1210, top: 520, width: 36, height: 36, right: 1246, bottom: 556 }} }});
+const content0 = mk({{
+  attrs: {{ 'data-e2e': 'msg-item-content' }},
+  text: '发送受限测试',
+  rect: {{ left: 950, top: 520, width: 220, height: 36, right: 1170, bottom: 556 }},
+  fiber: {{ memoizedProps: {{ message: Object.assign(Object.create({{ get isFromMe() {{ return true; }} }}), {{ clientId: 'cid-fail-0', type: 7, flightStatus: 2 }}) }}, return: null }}
+}});
+const box0 = mk({{
+  qs: {{ 'img[class*="avatar"], img[class*="Avatar"], .semi-avatar img, img, [role="img"]': selfAv0 }},
+  qsa: {{ ".ContentSideSendStatusretry, .ContentSideSendStatustoRetry, .ContentSideSendStatusicon, [class*='SendStatus'][class*='retry'], [class*='SendStatus'][class*='fail'], [aria-label*='重发'], [title*='重发']": [retryIcon] }}
+}});
+content0.parentElement = box0;
+
+const sended1 = mk({{ className: 'ContentSideSendStatussended', text: '已送达', rect: {{ left: 860, top: 450, width: 36, height: 16, right: 896, bottom: 466 }} }});
+const ref1 = mk({{ attrs: {{ 'data-e2e': 'msg-item-reference' }}, text: 'SamplePeer: 周末一起看展吗', rect: {{ left: 940, top: 430, width: 210, height: 18, right: 1150, bottom: 448 }} }});
+const selfAv1 = mk({{ tag: 'IMG', attrs: {{ alt: '我' }}, rect: {{ left: 1210, top: 430, width: 36, height: 36, right: 1246, bottom: 466 }} }});
+const content1 = mk({{
+  attrs: {{ 'data-e2e': 'msg-item-content' }},
+  text: 'SamplePeer: 周末一起看展吗\\n好的没问题',
+  rect: {{ left: 940, top: 430, width: 230, height: 48, right: 1170, bottom: 478 }},
+  fiber: {{ memoizedProps: {{ message: Object.assign(Object.create({{ get isFromMe() {{ return true; }} }}), {{ serverId: '7000000000000000511', type: 7, flightStatus: 4 }}) }}, return: null }}
+}});
+const box1 = mk({{
+  qs: {{
+    'img[class*="avatar"], img[class*="Avatar"], .semi-avatar img, img, [role="img"]': selfAv1,
+    '[data-e2e="msg-item-reference"]': ref1
+  }},
+  qsa: {{ '.ContentSideSendStatussended': [sended1] }}
+}});
+content1.parentElement = box1;
+
+// Box 2: peer message with Live Bug 8 trap (isMyMessage=true own prop, isFromMe=false prototype getter)
+const peerMsgInst = Object.assign(Object.create({{ get isFromMe() {{ return false; }} }}), {{ serverId: '7000000000000000510', type: 7, sender: '100001', flightStatus: 4 }});
+const peerMsgWrap = Object.create(peerMsgInst);
+peerMsgWrap.isMyMessage = true;
+const peerAv2 = mk({{ tag: 'IMG', attrs: {{ alt: 'SamplePeer' }}, rect: {{ left: 320, top: 360, width: 36, height: 36, right: 356, bottom: 396 }} }});
+const content2 = mk({{
+  attrs: {{ 'data-e2e': 'msg-item-content' }},
+  text: '周末一起看展吗',
+  rect: {{ left: 370, top: 360, width: 160, height: 36, right: 530, bottom: 396 }},
+  fiber: {{ memoizedProps: {{ message: peerMsgWrap }}, return: null }}
+}});
+const box2 = mk({{
+  qs: {{ 'img[class*="avatar"], img[class*="Avatar"], .semi-avatar img, img, [role="img"]': peerAv2 }}
+}});
+content2.parentElement = box2;
+
+const msgList = mk({{
+  style: {{ display: 'flex', flexDirection: 'column-reverse', overflowY: 'auto', visibility: 'visible', opacity: '1' }},
+  rect: {{ left: 304, top: 60, width: 976, height: 584, right: 1280, bottom: 644 }},
+  qsa: {{ '[data-e2e="msg-item-content"]': [content0, content1, content2] }}
+}});
+box0.parentElement = msgList;
+box1.parentElement = msgList;
+box2.parentElement = msgList;
+
+const sandbox = {{
+  window: {{ innerWidth: 1280, innerHeight: 720, location: {{ href: 'https://www.douyin.com/chat', pathname: '/chat' }}, getComputedStyle: (el) => el.style || {{}} }},
+  document: {{
+    title: 'SamplePeer',
+    body: {{ innerText: '' }},
+    querySelector: () => null,
+    querySelectorAll(s) {{
+      if (s === '[data-e2e="conversation-item"]') return [convPeer, convGroup];
+      if (s === '[data-e2e="msg-item-content"]') return [content0, content1, content2];
+      return [];
+    }}
+  }}
+}};
+
+const fn = vm.runInNewContext(src, sandbox);
+console.log(JSON.stringify({{
+  inbox: fn({{ action: 'inbox', limit: 10 }}),
+  baseline: fn({{ action: 'snapshot_baseline' }}),
+  messages: fn({{ action: 'messages', limit: 10 }})
+}}));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node fixture harness failed:\n{proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+
+        # 1. Inbox separates streak heat_days=42 from real numeric unread="3", and detects muted_unread on group
+        convs = res["inbox"]["conversations"]
+        self.assertEqual(len(convs), 2)
+        self.assertEqual(convs[0]["name"], "SamplePeer")
+        self.assertEqual(convs[0]["unread"], "3")
+        self.assertEqual(convs[0]["heat_days"], 42)
+        self.assertFalse(convs[0]["muted_unread"])
+        self.assertEqual(convs[1]["name"], "SampleGroupChat")
+        self.assertEqual(convs[1]["unread"], "")
+        self.assertTrue(convs[1]["muted_unread"])
+        self.assertTrue(convs[1]["is_group"])
+        self.assertIsNone(convs[1]["heat_days"])
+
+        # 2. Baseline captures red failure exclamation count & failed tail bubble
+        self.assertTrue(res["baseline"]["is_column_reverse"])
+        self.assertEqual(res["baseline"]["baseline_error_icon_count"], 1)
+        self.assertTrue(res["baseline"]["tail_msg"]["has_failed_icon"])
+        self.assertFalse(res["baseline"]["tail_msg"]["is_delivered"])
+
+        # 3. Messages strip nested [data-e2e="msg-item-reference"] and defeat Bug 8 isMyMessage trap
+        items = res["messages"]["items"]
+        self.assertEqual(len(items), 3)
+        self.assertTrue(items[0]["is_from_me"] and items[0]["has_failed_icon"])
+        self.assertTrue(items[1]["is_from_me"] and items[1]["is_delivered"])
+        self.assertEqual(items[1]["quoted"], "SamplePeer: 周末一起看展吗")
+        self.assertEqual(items[1]["text"], "好的没问题")
+        self.assertIs(items[2]["is_from_me"], False)  # MUST ignore isMyMessage=true!
 
     def test_cli_parser_registration_smoke(self):
         parser = self.ctl.build_parser()
@@ -1200,15 +1696,24 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
         self.assertEqual(a_rchat.scroll_up, 3)
         self.assertEqual(a_rchat.limit, 40)
 
-        a_reply_img = parser.parse_args(["reply", "--chat", "示例好友", "--image", "/tmp/demo.png"])
+        a_reply_img = parser.parse_args(["reply", "--chat", "示例好友", "--image", "/tmp/demo.png", "--task-id", "t_rep_1", "--audit-retry", "--max-attempts", "3"])
         self.assertEqual(a_reply_img.text, "")
         self.assertEqual(a_reply_img.image, "/tmp/demo.png")
+        self.assertEqual(a_reply_img.task_id, "t_rep_1")
+        self.assertTrue(a_reply_img.audit_retry)
+        self.assertEqual(a_reply_img.max_attempts, 3)
         self.assertFalse(a_reply_img.send)
 
-        a_say_img = parser.parse_args(["say", "示例好友", "--image", "/tmp/demo.png"])
+        a_say_img = parser.parse_args(["say", "示例好友", "--image", "/tmp/demo.png", "--task-id", "t_say_1"])
         self.assertEqual(a_say_img.text, "")
         self.assertEqual(a_say_img.image, "/tmp/demo.png")
+        self.assertEqual(a_say_img.task_id, "t_say_1")
         self.assertTrue(a_say_img.send)
+
+        a_canary = parser.parse_args(["canary", "--suite", "core", "--sample-aweme", "7000000000000000001", "--dump-sanitized-fixture", "/tmp/fx"])
+        self.assertEqual(a_canary.suite, "core")
+        self.assertEqual(a_canary.sample_aweme, "7000000000000000001")
+        self.assertEqual(a_canary.dump_sanitized_fixture, "/tmp/fx")
 
         a_creact = parser.parse_args(["chat-react", "示例群聊", "--target", "last_other", "--emoji", "赞"])
         self.assertEqual(a_creact.target, "last_other")
@@ -1283,13 +1788,429 @@ class TestDouyinCtlCliAndResilience(unittest.TestCase):
         sub_map = subparsers_actions[0].choices
         for required_cmd in (
             "status", "ensure-chat", "check-inbox", "read-chat", "reply", "say",
-            "chat-react", "chat-recall", "dm-user",
+            "chat-react", "chat-recall", "dm-user", "canary",
             "read", "comments", "comment", "like", "favorite", "comment-like",
             "feed", "profile", "search", "notifications", "follow", "engage", "fsm",
         ):
             self.assertIn(required_cmd, sub_map)
             help_txt = sub_map[required_cmd].format_help()
             self.assertTrue(len(help_txt) > 10)
+
+    def test_ctl_connect_get_page_tab_and_cmd_account_real_routing(self):
+        """
+        Regression for P0-A: exercise real ctl.get_page_tab(), ctl.connect(), and ctl.cmd_account(status)
+        WITHOUT mocking ctl.connect or ctl.get_page_tab (only mock cdp_rt.list_page_tabs & cdp_rt.CDPClient).
+        """
+        from douyin_bot.runtime import cdp as cdp_rt
+
+        fake_tab = {
+            "id": "TID_CHAT_ROUTE",
+            "url": "https://www.douyin.com/chat",
+            "title": "抖音",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/TID_CHAT_ROUTE",
+        }
+        fake_cdp = _FakeCDP(
+            call_responses={
+                "Network.getCookies": {
+                    "cookies": [
+                        {"name": "sessionid", "value": "synthetic_session_val"},
+                        {"name": "uid_tt", "value": "synthetic_uid_val"},
+                    ]
+                }
+            }
+        )
+        fake_cdp.target_id = "TID_CHAT_ROUTE"
+        fake_cdp.role = "chat"
+        fake_cdp.tab_url = "https://www.douyin.com/chat"
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            _init_temp_state_db(db_path)
+            list_calls = []
+
+            def _fake_list_tabs(cdp_http=None):
+                list_calls.append(cdp_http)
+                return [fake_tab]
+
+            with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+                 mock.patch.object(cdp_rt, "list_page_tabs", side_effect=_fake_list_tabs), \
+                 mock.patch.object(cdp_rt, "CDPClient", return_value=fake_cdp) as cdp_cls_mock:
+                # 1) Direct real routing through ctl.get_page_tab
+                tab = self.ctl.get_page_tab(role="chat", create_if_missing=False)
+                self.assertEqual(tab["id"], "TID_CHAT_ROUTE")
+
+                # 2) Direct real routing through ctl.connect
+                cli = self.ctl.connect(role="chat", bring_to_front=False, create_if_missing=False)
+                self.assertIs(cli, fake_cdp)
+                self.assertTrue(cdp_cls_mock.called)
+
+                # 3) Real routing through ctl.cmd_account(status) -> zero probe_error
+                parser = self.ctl.build_parser()
+                args = parser.parse_args(["account", "status"])
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        self.ctl.cmd_account(args)
+                self.assertEqual(cm.exception.code, 0)
+                out = json.loads(buf.getvalue())
+                self.assertTrue(out["ok"])
+                self.assertNotIn("probe_error", out)
+                self.assertTrue(out["live_probe_ok"])
+                self.assertTrue(bool(out["current_fingerprint_short"]))
+                self.assertEqual(list_calls[0], self.ctl.CDP_HTTP)
+
+
+class TestChatLedgerAndThreeModalityVerification(unittest.TestCase):
+    """Phase 4 tests: 5-state ledger (--task-id / auto_<uuid>), 3-modality anti-optimistic verifier, exit codes 4/6/3."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctl = _load_douyin_ctl_module()
+
+    def _setup_live_env(self, td: Path, chat_name: str = "示例好友"):
+        db_path = td / "state.db"
+        env_path = td / "send.env"
+        _init_temp_state_db(db_path)
+        runtime_ledger.init_schema(db_path)
+        env_path.write_text("DOUYIN_BOT_ALLOW_SEND=1\nSEESTARS_ALLOW_SEND=1\n", encoding="utf-8")
+        con = sqlite3.connect(str(db_path))
+        try:
+            con.execute("INSERT OR IGNORE INTO allowed_chats(chat_name, note) VALUES(?, 'test')", (chat_name,))
+            con.commit()
+        finally:
+            con.close()
+        return db_path, env_path
+
+    def _make_text_cdp(
+        self,
+        *,
+        after_composer_cleared=True,
+        emit_im_200=True,
+        after_tail=None,
+        after_error_icons=0,
+        after_self_count=2,
+    ):
+        sent_enter = [False]
+        base_snap = {
+            "ok": True,
+            "total_boxes": 5,
+            "baseline_self_count": 1,
+            "baseline_error_icon_count": 0,
+            "baseline_tail_msg_key": "7000000000000000700",
+            "tail_msg": {"server_id": "7000000000000000700", "is_from_me": False, "kind": "text"},
+        }
+        post_tail = after_tail if after_tail is not None else {
+            "server_id": "7000000000000000701",
+            "is_from_me": True,
+            "is_delivered": True,
+            "flight_status": 4,
+            "has_failed_icon": after_error_icons > 0,
+            "kind": "text",
+            "text": "你好",
+        }
+        after_snap = {
+            "ok": True,
+            "total_boxes": 6 if post_tail.get("is_from_me") else 5,
+            "baseline_self_count": after_self_count,
+            "baseline_error_icon_count": after_error_icons,
+            "baseline_tail_msg_key": str(post_tail.get("server_id") or post_tail.get("client_id") or "7000000000000000700"),
+            "tail_msg": post_tail,
+        }
+
+        def _js(target, args=None):
+            if target == "chat_probe.js" and isinstance(args, dict) and args.get("action") == "snapshot_baseline":
+                return after_snap if sent_enter[0] else base_snap
+            if target == "composer.js":
+                cleared = after_composer_cleared if sent_enter[0] else False
+                return {
+                    "ok": True,
+                    "found": True,
+                    "focused": True,
+                    "engine": "slate",
+                    "center": {"x": 500.0, "y": 670.0},
+                    "rect": {"x": 320, "y": 650, "width": 800, "height": 40},
+                    "clean_text": "" if cleared else "你好",
+                    "composer_cleared": cleared,
+                }
+            return None
+
+        cdp = _FakeCDP(eval_side_effects=[_js] * 40)
+        orig_call = cdp.call
+
+        def _call(method, params=None, **kwargs):
+            if method == "Input.dispatchKeyEvent" and (params or {}).get("key") == "Enter" and (params or {}).get("type") == "keyUp":
+                sent_enter[0] = True
+                if emit_im_200:
+                    cdp.events.extend([
+                        {"method": "Network.requestWillBeSent", "params": {"requestId": "im_tx_1", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+                        {"method": "Network.responseReceived", "params": {"requestId": "im_tx_1", "response": {"status": 200, "url": "https://imapi.douyin.com/v1/message/send"}}},
+                        {"method": "Network.loadingFinished", "params": {"requestId": "im_tx_1"}},
+                    ])
+            return orig_call(method, params, **kwargs)
+
+        cdp.call = _call
+        return cdp
+
+    def _run_ctl_reply(self, cli_args, *, db_path, env_path, cdp=None, toast_text=""):
+        parser = self.ctl.build_parser()
+        args = parser.parse_args(cli_args)
+        buf = io.StringIO()
+        fake_health = {"logged_in": True, "captcha_detected": False, "url": "https://www.douyin.com/chat", "title": "示例好友"}
+        connect_mock = mock.MagicMock(return_value=(cdp, {"created": False}))
+        fake_t = [100.0]
+
+        def _tick():
+            fake_t[0] += 1.5
+            return fake_t[0]
+
+        with mock.patch.object(self.ctl, "STATE_DB", db_path), \
+             mock.patch.object(self.ctl, "SEND_ENV_FILE", env_path), \
+             mock.patch.object(self.ctl, "connect_chat_hydrated", connect_mock), \
+             mock.patch.object(self.ctl, "check_page_health", return_value=fake_health), \
+             mock.patch.object(self.ctl.douyin_chat, "ensure_conversation_open", return_value={"ok": True, "already_open": True}), \
+             mock.patch("douyin_bot.runtime.guards.evaluate_write_safety_guards", return_value={"ok": True, "blocked_by": []}), \
+             mock.patch("douyin_bot.runtime.guards.record_write_fuse_event"), \
+             mock.patch("douyin_bot.runtime.safety.capture_visible_toast", return_value=toast_text), \
+             mock.patch("douyin_bot.runtime.diag.capture_failure_diag", return_value={}), \
+             mock.patch("douyin_bot.features.chat.actions.time.sleep", return_value=None), \
+             mock.patch("douyin_bot.features.chat.actions.time.time", side_effect=_tick), \
+             mock.patch("douyin_bot.features.chat.composer_ops.time.sleep", return_value=None), \
+             mock.patch("douyin_bot.features.chat.composer_ops.time.time", side_effect=_tick), \
+             mock.patch("sys.stdout", buf):
+            with self.assertRaises(SystemExit) as cm:
+                self.ctl.cmd_reply(args)
+        return json.loads(buf.getvalue()), cm.exception.code, connect_mock
+
+    def test_explicit_task_id_strict_idempotency_and_unknown_audit_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_live_env(Path(td))
+            cdp1 = self._make_text_cdp()
+            out1, code1, conn1 = self._run_ctl_reply(
+                ["reply", "--chat", "示例好友", "--text", "你好", "--task-id", "t_chat_001", "--send"],
+                db_path=db_path, env_path=env_path, cdp=cdp1,
+            )
+            self.assertEqual(code1, EXIT_OK)
+            self.assertTrue(out1["ok"] and out1["verified"])
+            self.assertEqual(out1["ledger_status"], "CONFIRMED")
+            self.assertEqual(out1["task_id"], "t_chat_001")
+            self.assertFalse(out1["task_id_is_auto"])
+            self.assertEqual(conn1.call_count, 1)
+
+            # Second call with same --task-id MUST skip cleanly without opening CDP!
+            out2, code2, conn2 = self._run_ctl_reply(
+                ["reply", "--chat", "示例好友", "--text", "你好", "--task-id", "t_chat_001", "--send"],
+                db_path=db_path, env_path=env_path, cdp=None,
+            )
+            self.assertEqual(code2, EXIT_OK)
+            self.assertTrue(out2["ok"] and out2["skipped"])
+            self.assertEqual(out2["ledger_status"], "CONFIRMED")
+            conn2.assert_not_called()
+
+            # Pre-existing UNKNOWN_NEED_AUDIT row without --audit-retry MUST block with exit 6!
+            runtime_ledger.claim("t_chat_ambig", "示例好友", "chat_send", db_path=db_path)
+            runtime_ledger.mark("t_chat_ambig", "示例好友", "chat_send", runtime_ledger.STATUS_UNKNOWN_NEED_AUDIT, detail="prior_timeout", db_path=db_path)
+            out3, code3, conn3 = self._run_ctl_reply(
+                ["reply", "--chat", "示例好友", "--text", "你好", "--task-id", "t_chat_ambig", "--send"],
+                db_path=db_path, env_path=env_path, cdp=None,
+            )
+            self.assertEqual(code3, EXIT_UNKNOWN_AUDIT)
+            self.assertFalse(out3["ok"])
+            self.assertEqual(out3["ledger_status"], "UNKNOWN_NEED_AUDIT")
+            conn3.assert_not_called()
+
+    def test_omitted_task_id_generates_distinct_auto_uuid_audit_keys_no_minute_bucket(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_live_env(Path(td))
+            out1, code1, _ = self._run_ctl_reply(
+                ["say", "示例好友", "同一句话"],
+                db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+            )
+            out2, code2, _ = self._run_ctl_reply(
+                ["say", "示例好友", "同一句话"],
+                db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+            )
+            self.assertEqual(code1, EXIT_OK)
+            self.assertEqual(code2, EXIT_OK)
+            self.assertTrue(out1["task_id_is_auto"] and out2["task_id_is_auto"])
+            self.assertTrue(out1["task_id"].startswith("auto_"))
+            self.assertTrue(out2["task_id"].startswith("auto_"))
+            # Distinct single-run audit keys: repeated identical message MUST NOT collide on a minute_bucket!
+            self.assertNotEqual(out1["task_id"], out2["task_id"])
+            row1 = runtime_ledger.get_action(out1["task_id"], "示例好友", "chat_send", db_path=db_path)
+            row2 = runtime_ledger.get_action(out2["task_id"], "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row1["status"], "CONFIRMED")
+            self.assertEqual(row2["status"], "CONFIRMED")
+
+    def test_text_modality_definite_rejection_red_exclamation_toast_and_rate_limit_exit_4(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_live_env(Path(td))
+            # Case A: Red exclamation retry icon appears even though composer cleared -> FAILED_DEFINITE exit 4 (NEVER 3!)
+            cdp_red = self._make_text_cdp(
+                after_composer_cleared=True,
+                emit_im_200=True,
+                after_error_icons=1,
+                after_tail={"client_id": "cid_fail", "is_from_me": True, "is_delivered": False, "has_failed_icon": True, "kind": "text", "text": "受限消息"},
+            )
+            out_a, code_a, _ = self._run_ctl_reply(
+                ["say", "示例好友", "受限消息", "--task-id", "t_fail_red"],
+                db_path=db_path, env_path=env_path, cdp=cdp_red,
+            )
+            self.assertEqual(code_a, EXIT_FAILED_DEFINITE)
+            self.assertNotEqual(code_a, EXIT_CAPTCHA_OR_AUTH)
+            self.assertEqual(out_a["ledger_status"], "FAILED_DEFINITE")
+
+            # Case B: Definite reject Toast ("对方未关注你，回复前最多发送1条消息") -> FAILED_DEFINITE exit 4
+            out_b, code_b, _ = self._run_ctl_reply(
+                ["say", "示例好友", "第二条", "--task-id", "t_fail_toast"],
+                db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                toast_text="对方未关注你，回复前最多发送1条消息",
+            )
+            self.assertEqual(code_b, EXIT_FAILED_DEFINITE)
+            self.assertEqual(out_b["ledger_status"], "FAILED_DEFINITE")
+
+            # Case C: Rate-limit Toast -> FAILED_DEFINITE exit 4 + rate_limited=True + cooldown recorded
+            out_c, code_c, _ = self._run_ctl_reply(
+                ["say", "示例好友", "太快了", "--task-id", "t_fail_rl"],
+                db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                toast_text="发送消息过于频繁，请稍后再试",
+            )
+            self.assertEqual(code_c, EXIT_FAILED_DEFINITE)
+            self.assertTrue(out_c["rate_limited"])
+            self.assertIn("cooldown", out_c)
+
+    def test_text_modality_ambiguous_timeout_unknown_need_audit_exit_6_never_3(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_live_env(Path(td))
+            # Composer does NOT clear & no IM 200 XHR & no new self bubble -> UNKNOWN_NEED_AUDIT exit 6 (NEVER 3!)
+            cdp_ambig = self._make_text_cdp(
+                after_composer_cleared=False,
+                emit_im_200=False,
+                after_self_count=1,
+                after_tail={"server_id": "7000000000000000700", "is_from_me": False, "kind": "text"},
+            )
+            out, code, _ = self._run_ctl_reply(
+                ["say", "示例好友", "超时消息", "--task-id", "t_ambig_1"],
+                db_path=db_path, env_path=env_path, cdp=cdp_ambig,
+            )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertNotEqual(code, EXIT_CAPTCHA_OR_AUTH)
+            self.assertEqual(out["ledger_status"], "UNKNOWN_NEED_AUDIT")
+            row = runtime_ledger.get_action("t_ambig_1", "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row["status"], "UNKNOWN_NEED_AUDIT")
+
+    def test_text_modality_captcha_toast_pauses_fsm_exit_3(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_live_env(Path(td))
+            out, code, _ = self._run_ctl_reply(
+                ["say", "示例好友", "触发验证", "--task-id", "t_cap_1"],
+                db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                toast_text="请完成安全验证后继续",
+            )
+            self.assertEqual(code, EXIT_CAPTCHA_OR_AUTH)
+            self.assertFalse(out["ok"])
+            with mock.patch.object(self.ctl, "STATE_DB", db_path):
+                self.assertEqual(self.ctl.db_get("fsm_state"), "PAUSED_FOR_HUMAN")
+
+    def test_image_modality_confirmed_exit_0_and_unverified_exit_6(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path, env_path = self._setup_live_env(td_path)
+            img = td_path / "photo.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"I" * 32)
+
+            # Confirmed image send -> exit 0
+            confirmed_img_res = {
+                "ok": True,
+                "sent": True,
+                "verified": True,
+                "ledger_status": "CONFIRMED",
+                "exit_code": EXIT_OK,
+                "msg_id": "7000000000000000950",
+                "arbitration": {
+                    "ok": True,
+                    "verified": True,
+                    "ledger_status": "CONFIRMED",
+                    "exit_code": EXIT_OK,
+                    "reason": "image_xhr_200_and_new_self_image_bubble",
+                    "msg_id": "7000000000000000950",
+                },
+            }
+            with mock.patch("douyin_bot.features.chat.actions.send_chat_image", return_value=confirmed_img_res):
+                out_ok, code_ok, _ = self._run_ctl_reply(
+                    ["say", "示例好友", "--image", str(img), "--task-id", "t_img_ok"],
+                    db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                )
+            self.assertEqual(code_ok, EXIT_OK)
+            self.assertEqual(out_ok["ledger_status"], "CONFIRMED")
+            self.assertEqual(out_ok["modality"], "image")
+
+            # Unverified image send -> UNKNOWN_NEED_AUDIT exit 6
+            unverified_img_res = {
+                "ok": False,
+                "sent": True,
+                "verified": False,
+                "ledger_status": "UNKNOWN_NEED_AUDIT",
+                "exit_code": EXIT_UNKNOWN_AUDIT,
+                "reason": "image_delivery_unverified",
+                "arbitration": {
+                    "ok": False,
+                    "verified": False,
+                    "ledger_status": "UNKNOWN_NEED_AUDIT",
+                    "exit_code": EXIT_UNKNOWN_AUDIT,
+                    "reason": "image_delivery_unverified",
+                    "detail": "im_http_200=True,new_self_bubble=False,tail_is_image=False",
+                },
+            }
+            with mock.patch("douyin_bot.features.chat.actions.send_chat_image", return_value=unverified_img_res):
+                out_unv, code_unv, _ = self._run_ctl_reply(
+                    ["say", "示例好友", "--image", str(img), "--task-id", "t_img_unv"],
+                    db_path=db_path, env_path=env_path, cdp=self._make_text_cdp(),
+                )
+            self.assertEqual(code_unv, EXIT_UNKNOWN_AUDIT)
+            self.assertEqual(out_unv["ledger_status"], "UNKNOWN_NEED_AUDIT")
+
+    def test_image_text_partial_delivery_marks_image_confirmed_text_unverified_exit_6(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path, env_path = self._setup_live_env(td_path)
+            img = td_path / "card.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"M" * 32)
+
+            confirmed_img_res = {
+                "ok": True,
+                "sent": True,
+                "verified": True,
+                "ledger_status": "CONFIRMED",
+                "exit_code": EXIT_OK,
+                "msg_id": "7000000000000000960",
+                "arbitration": {
+                    "ok": True,
+                    "verified": True,
+                    "ledger_status": "CONFIRMED",
+                    "exit_code": EXIT_OK,
+                    "reason": "image_xhr_200_and_new_self_image_bubble",
+                    "msg_id": "7000000000000000960",
+                },
+            }
+            # Image confirms, then text stage is unverified -> MUST mark UNKNOWN_NEED_AUDIT with image_confirmed_text_unverified & exit 6!
+            cdp_text_unv = self._make_text_cdp(
+                after_composer_cleared=False,
+                emit_im_200=False,
+                after_self_count=1,
+                after_tail={"server_id": "7000000000000000700", "is_from_me": False, "kind": "text"},
+            )
+            with mock.patch("douyin_bot.features.chat.actions.send_chat_image", return_value=confirmed_img_res):
+                out, code, _ = self._run_ctl_reply(
+                    ["say", "示例好友", "附言文案", "--image", str(img), "--task-id", "t_img_txt_partial"],
+                    db_path=db_path, env_path=env_path, cdp=cdp_text_unv,
+                )
+            self.assertEqual(code, EXIT_UNKNOWN_AUDIT)
+            self.assertEqual(out["modality"], "image_text")
+            self.assertEqual(out["ledger_status"], "UNKNOWN_NEED_AUDIT")
+            self.assertIn("image_confirmed_text_unverified", out["detail"])
+            row = runtime_ledger.get_action("t_img_txt_partial", "示例好友", "chat_send", db_path=db_path)
+            self.assertEqual(row["status"], "UNKNOWN_NEED_AUDIT")
+            self.assertIn("image_confirmed_text_unverified", row["detail"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """Offline unit tests for douyin_cdp.py and douyin_actions.py (zero network, zero browser writes)."""
 import contextlib
 import gc
@@ -77,7 +77,7 @@ class TestDouyinCdpPure(unittest.TestCase):
 
     def test_human_scroll_dispatches_multi_step_and_verifies_delta(self):
         fake = MagicMock()
-        fake.eval_js.side_effect = [
+        fake.call_js_fn.side_effect = [
             {"px": 900, "py": 400, "top": 0, "max_top": 1200, "container": "comment-list", "vid": "", "url": "https://www.douyin.com/video/1"},
             {"px": 900, "py": 400, "top": 420, "max_top": 1200, "container": "comment-list", "vid": "", "url": "https://www.douyin.com/video/1"},
         ]
@@ -93,10 +93,12 @@ class TestDouyinCdpPure(unittest.TestCase):
         ]
         self.assertEqual(len(wheel_calls), len(res["steps"]))
         self.assertEqual(sum(c.args[1]["deltaY"] for c in wheel_calls), 420)
-        # Ensure human_scroll skips 0x0 hidden DOM copies (e.g. duplicate [data-e2e="comment-list"] on /note/)
-        probe_js = fake.eval_js.call_args_list[0].args[0]
-        self.assertIn("document.querySelectorAll(", probe_js)
-        self.assertIn("r.width > 20 && r.height > 20", probe_js)
+        # Ensure human_scroll uses call_js_fn structured args and skips 0x0 hidden DOM copies
+        probe_fn = fake.call_js_fn.call_args_list[0].args[0]
+        probe_args = fake.call_js_fn.call_args_list[0].kwargs.get("args") or {}
+        self.assertIn("document.querySelectorAll(", probe_fn)
+        self.assertIn("r.width > 20 && r.height > 20", probe_fn)
+        self.assertEqual(probe_args.get("target_selector"), "[data-e2e='comment-list']")
 
 
 class TestDouyinErrorTranslator(unittest.TestCase):
@@ -465,11 +467,16 @@ class TestWatchdogAndLockWrapper(unittest.TestCase):
         p.chmod(p.stat().st_mode | stat.S_IXUSR)
 
     def test_watchdog_passes_numeric_busy_exit_75(self):
-        script = (self.BIN_DIR / "seestars-watchdog.sh").read_text(encoding="utf-8")
+        script = (self.BIN_DIR / "watchdog.sh").read_text(encoding="utf-8")
         self.assertIn("--busy-exit 75 --owner watchdog-chat", script)
         self.assertIn("--busy-exit 75 --owner watchdog-park", script)
+        # Parameterized SQLite writes (zero shell SQL interpolation)
+        self.assertIn("VALUES(?, ?, ?)", script)
         # Ensure no bare `--busy-exit --<flag>` invocation remains anywhere
         self.assertIsNone(re.search(r"--busy-exit\s+--", script))
+        # Legacy seestars-watchdog.sh is a thin exec wrapper forwarding to watchdog.sh
+        wrapper = (self.BIN_DIR / "seestars-watchdog.sh").read_text(encoding="utf-8")
+        self.assertIn('exec "${SCRIPT_DIR}/watchdog.sh" "$@"', wrapper)
 
     def test_run_with_lock_wait_timeout_emits_json_stdout_and_exits_75(self):
         lock_script = self.BIN_DIR / "run-with-lock.sh"
@@ -494,7 +501,7 @@ class TestWatchdogAndLockWrapper(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 75)
-            self.assertIn("[seestars-lock]", proc.stderr)
+            self.assertIn("[douyin-bot-lock]", proc.stderr)
             lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
             self.assertEqual(len(lines), 1)
             payload = json.loads(lines[0])
@@ -526,7 +533,7 @@ class TestWatchdogAndLockWrapper(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 75)
-            self.assertIn("[seestars-lock]", proc.stderr)
+            self.assertIn("[douyin-bot-lock]", proc.stderr)
             payload = json.loads(proc.stdout.strip())
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["error"], "lock_busy")
@@ -555,7 +562,7 @@ class TestWatchdogAndLockWrapper(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 124)
-            self.assertIn("[seestars-lock]", proc.stderr)
+            self.assertIn("[douyin-bot-lock]", proc.stderr)
             payload = json.loads(proc.stdout.strip())
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["error"], "command_timeout")

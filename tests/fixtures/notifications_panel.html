@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Notifications Panel Fixture</title></head>
+<body>
+  <header id="douyin-header">
+    <button data-e2e="douyin-header-notice" aria-label="互动消息">通知</button>
+  </header>
+  <section role="dialog" aria-label="互动消息面板">
+    <div data-e2e="cur-filter">全部消息</div>
+    <ul role="listbox">
+      <li role="option">全部消息</li>
+      <li role="option">赞和收藏</li>
+      <li role="option">评论</li>
+      <li role="option">@我的</li>
+      <li role="option">新增粉丝</li>
+    </ul>
+    <div data-e2e="notice-list">
+      <div class="notice-row">
+        <span>SampleFollower</span>
+        <span>赞了你的作品</span>
+        <span>10分钟前</span>
+      </div>
+    </div>
+  </section>
+</body>
+</html>

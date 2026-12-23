@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Multi-Engine Rich-Text Composer Fixture</title></head>
+<body>
+  <!-- Search input that composer.js MUST exclude -->
+  <input type="text" class="semi-input" placeholder="搜索" value="" />
+
+  <!-- 1. Live /chat Slate / ByteDance editor-kit composer (no role="textbox", no DOM placeholder) -->
+  <div data-e2e="msg-input">
+    <div class="zone-container editor-kit-container messageEditorinputArea"
+         contenteditable="true"
+         spellcheck="false"
+         data-slate-editor="true">
+      <div class="ace-line" data-node="true" dir="auto"><span>你好，测试消息</span></div>
+    </div>
+    <input type="file" accept="image/*" style="display:none;" />
+  </div>
+
+  <!-- 2. Lexical comment composer sample -->
+  <div id="lexical-comment-wrap" class="comment-input-container comment-input-container-focus">
+    <div class="comment-input-inner-container">
+      <div role="textbox" contenteditable="true" data-lexical-editor="true">Lexical 评论草稿</div>
+    </div>
+  </div>
+
+  <!-- 3. Legacy Draft.js comment composer sample (backward compatibility only) -->
+  <div id="draft-comment-wrap" class="comment-input-container comment-input-container-focus">
+    <div class="DraftEditor-root">
+      <div class="public-DraftEditor-content" contenteditable="true">Draft 评论草稿</div>
+    </div>
+  </div>
+
+  <!-- 4. Lazy unmounted comment trigger (Live Deviation 1: zero contenteditable before click) -->
+  <div id="lazy-comment-wrap" class="comment-input-container">
+    <div class="comment-input-inner-container">
+      <span>留下你的精彩评论吧</span>
+      <div class="commentInput-right-ct"><span>@</span></div>
+    </div>
+  </div>
+</body>
+</html>

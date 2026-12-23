@@ -1,0 +1,63 @@
+{
+  "ok": true,
+  "degraded": false,
+  "degraded_via": null,
+  "anchor_count": 10,
+  "header_badges": [],
+  "conversations": [
+    {
+      "name": "SampleConversation",
+      "unread": "",
+      "unread_count_fiber": 0,
+      "muted_unread": false,
+      "is_muted": false,
+      "heat_days": null,
+      "is_group": false,
+      "conversation_id": "0:1:10000001:10000002",
+      "has_fail_icon": false,
+      "time": "昨天 21:29",
+      "preview": "[sanitized preview]",
+      "source": "data-e2e+fiber",
+      "center": {
+        "x": 146.5,
+        "y": 93.5
+      }
+    },
+    {
+      "name": "SampleConversation",
+      "unread": "",
+      "unread_count_fiber": 0,
+      "muted_unread": false,
+      "is_muted": false,
+      "heat_days": 147,
+      "is_group": true,
+      "conversation_id": "0:1:10000001:10000002",
+      "has_fail_icon": false,
+      "time": "昨天 16:00",
+      "preview": "[sanitized preview]",
+      "source": "data-e2e+fiber",
+      "center": {
+        "x": 146.5,
+        "y": 160.5
+      }
+    },
+    {
+      "name": "SampleConversation",
+      "unread": "",
+      "unread_count_fiber": 0,
+      "muted_unread": false,
+      "is_muted": false,
+      "heat_days": null,
+      "is_group": false,
+      "conversation_id": "0:1:10000001:10000002",
+      "has_fail_icon": false,
+      "time": "昨天 10:59",
+      "preview": "[sanitized preview]",
+      "source": "data-e2e+fiber",
+      "center": {
+        "x": 146.5,
+        "y": 227.5
+      }
+    }
+  ]
+}

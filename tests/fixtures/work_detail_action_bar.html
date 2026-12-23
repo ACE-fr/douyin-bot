@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Sample Video Detail Fixture</title></head>
+<body>
+  <header id="douyin-header" style="position:fixed;top:0;left:160px;width:1120px;height:56px;z-index:502;">
+    <a data-e2e="douyin-header-notice" aria-label="通知">通知</a>
+  </header>
+  <nav data-e2e="douyin-navigation" style="position:fixed;top:0;left:0;width:160px;height:720px;"></nav>
+
+  <!-- Player area: standalone /video/<id> mounts video-player-digg/collect at 0x0 (hidden, valid Tier B/C state) -->
+  <div class="xgplayer xgplayer-pause" data-e2e="player-container">
+    <video src="about:blank"></video>
+    <xg-icon class="xgplayer-play" data-state="pause"></xg-icon>
+    <!-- Live Deviation 6: button.xg-switch statically has aria-checked="true" EVEN WHEN AUTOPLAY IS OFF! -->
+    <div class="xgplayer-icon" data-e2e="video-player-auto-play" data-e2e-state="video-player-no-auto-play">
+      <button class="xg-switch" type="button" aria-checked="true"></button>
+    </div>
+    <div data-e2e="video-player-digg" data-e2e-state="video-player-no-digged" style="width:0;height:0;">
+      <svg viewBox="0 0 36 36"><path d="M1 1"></path></svg>
+      <span>128</span>
+    </div>
+    <div data-e2e="video-player-collect" data-e2e-state="video-player-no-collect" style="width:0;height:0;">
+      <svg viewBox="0 0 36 36"><path d="M1 1"></path></svg>
+      <span>35</span>
+    </div>
+  </div>
+
+  <!-- Live Deviation 5: visible clickable bar under detail-video-info with 31/29-path Lottie SVGs -->
+  <section data-e2e="detail-video-info" data-e2e-aweme-id="7000000000000000001">
+    <div class="action-bar">
+      <div class="action-item">
+        <svg viewBox="0 0 90 94"><path></path><path></path><path></path></svg>
+        <span>128</span>
+      </div>
+      <div class="action-item">
+        <svg viewBox="0 0 99 99"><path></path></svg>
+        <span>12</span>
+      </div>
+      <div class="action-item">
+        <svg viewBox="0 0 100 100"><path></path><path></path><path></path></svg>
+        <span>35</span>
+      </div>
+      <div class="action-item" data-e2e="video-share-icon-container">
+        <div data-e2e="video-share-container">
+          <svg viewBox="0 0 99 99"><path></path></svg>
+          <span>9</span>
+        </div>
+      </div>
+    </div>
+    <div data-e2e="user-info">
+      <span data-e2e="user-info-nickname">SampleAuthor</span>
+      <button class="semi-button" type="button">关注</button>
+    </div>
+  </section>
+
+  <section id="merge-all-comment-container">
+    <div id="comment-input-container" class="comment-input-container">
+      <div class="comment-input-inner-container">
+        <span>留下你的精彩评论吧</span>
+        <div class="commentInput-right-ct"><span>@</span><span>😊</span></div>
+      </div>
+    </div>
+    <div data-e2e="comment-list">
+      <div data-e2e="comment-item">
+        <a href="/user/sample_commenter">SampleCommenter</a>
+        <div>这条视频拍得真好</div>
+        <p class="like-p"><svg viewBox="0 0 20 20"><path d="M7.646 4.168"></path></svg><span>12</span></p>
+        <p class="dislike-p"><svg viewBox="0 0 20 20"><path d="M15.58 8.58"></path></svg></p>
+      </div>
+    </div>
+  </section>
+</body>
+</html>

@@ -1,0 +1,47 @@
+{
+  "status_code": 0,
+  "data": {
+    "active_time": "2026-12-23 03:57:13",
+    "word_list": [
+      {
+        "position": null,
+        "word": "示例置顶热榜词条",
+        "hot_value": 0,
+        "label": 0,
+        "group_id": null,
+        "sentence_id": "2827330",
+        "video_count": null,
+        "discuss_video_count": 1,
+        "view_count": 0,
+        "word_type": 14,
+        "can_extend_detail": false
+      },
+      {
+        "position": 1,
+        "word": "示例热榜词条一",
+        "hot_value": 11396360,
+        "label": 3,
+        "group_id": "7000000000000000007",
+        "sentence_id": "2827334",
+        "video_count": 2,
+        "discuss_video_count": 1,
+        "view_count": 64832537,
+        "word_type": 1,
+        "can_extend_detail": false
+      },
+      {
+        "position": 2,
+        "word": "示例热榜词条二",
+        "hot_value": 11358465,
+        "label": 3,
+        "group_id": "7000000000000000008",
+        "sentence_id": "2825404",
+        "video_count": 5,
+        "discuss_video_count": 1,
+        "view_count": 64085775,
+        "word_type": 1,
+        "can_extend_detail": false
+      }
+    ]
+  }
+}

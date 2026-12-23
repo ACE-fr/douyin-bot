@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """
 Offline unit tests for douyin_comment.py (zero network, zero real browser writes).
 
@@ -1133,11 +1133,11 @@ class TestQABugfixRegressions(unittest.TestCase):
         self.assertEqual(hint_id, "article")
 
         fake_cdp = mock.MagicMock()
-        fake_cdp.eval_js.return_value = "video"
+        fake_cdp.call_js_fn.return_value = "video"
         # aweme_type == 163 overrides URL fallback
         self.assertEqual(dc.detect_page_type(fake_cdp, detail_info={"aweme_type": 163}), "article")
         # /article/ URL detected via JS
-        fake_cdp.eval_js.return_value = "article"
+        fake_cdp.call_js_fn.return_value = "article"
         self.assertEqual(dc.detect_page_type(fake_cdp, detail_info=None), "article")
 
         parser = argparse.ArgumentParser()
@@ -1149,11 +1149,13 @@ class TestQABugfixRegressions(unittest.TestCase):
 
     def test_bug1_note_sub_reply_composer_note_main_mode_and_cleanup(self):
         fake_cdp = mock.MagicMock()
-        seen_js = []
+        seen_calls = []
 
-        def _fake_eval(expr, **kw):
-            seen_js.append(expr)
-            if "document.activeElement.blur" in expr:
+        def _fake_call_js_fn(fn_decl, args=None, timeout=15.0):
+            seen_calls.append((fn_decl, args))
+            if "document.activeElement.blur" in fn_decl:
+                return True
+            if "setAttribute" in fn_decl:
                 return True
             return {
                 "mounted": True,
@@ -1169,14 +1171,9 @@ class TestQABugfixRegressions(unittest.TestCase):
                 "right_ct_rect": None,
             }
 
-        fake_cdp.eval_js.side_effect = _fake_eval
-        tagged_exprs = []
+        fake_cdp.call_js_fn.side_effect = _fake_call_js_fn
 
-        def _fake_tag(cdp_obj, expr):
-            tagged_exprs.append(expr)
-            return "tin_note_main_1"
-
-        with mock.patch.object(dc.cdpmod, "tag_element_by_js", side_effect=_fake_tag), \
+        with mock.patch.object(dc.cdpmod, "make_target_nonce", return_value="tin_note_main_1"), \
              mock.patch.object(dc.time, "sleep", return_value=None):
             sig = dc.click_reply_and_wait_composer(
                 fake_cdp,
@@ -1191,12 +1188,14 @@ class TestQABugfixRegressions(unittest.TestCase):
         self.assertEqual(sig["mode"], "note_main")
         self.assertEqual(sig["target_nonce"], "tin_note_main_1")
         # Blurred pre-existing focus before clicking '回复'
-        self.assertTrue(any("document.activeElement.blur" in js for js in seen_js))
-        # Enabled Priority 3 note_main mode on /note/
-        self.assertTrue(any("const allowNoteMain = true;" in js for js in seen_js))
+        self.assertTrue(any("document.activeElement.blur" in fn for fn, _ in seen_calls))
+        # Enabled Priority 3 note_main mode on /note/ via structured JSON args (zero eval_js interpolation)
+        self.assertTrue(any(isinstance(a, dict) and a.get("allow_note_main") is True for _, a in seen_calls))
         # Tagged the exact focused bottom main composer by index (not inline inside item)
-        self.assertEqual(len(tagged_exprs), 1)
-        self.assertIn("[1]", tagged_exprs[0])
+        tag_calls = [a for fn, a in seen_calls if "setAttribute" in fn and isinstance(a, dict)]
+        self.assertEqual(len(tag_calls), 1)
+        self.assertEqual(tag_calls[0].get("idx"), 1)
+        self.assertNotIn("item_nonce", tag_calls[0])
 
         # Cleanup on note_main MUST NOT re-click '回复' button (which would re-enter reply mode!)
         fake_cdp2 = mock.MagicMock()
@@ -1218,38 +1217,38 @@ class TestQABugfixRegressions(unittest.TestCase):
         # 1. expand_comment_section on /note/ polls until right-panel '评论(1.2万)' tab mounts & clicks it
         fake_cdp = mock.MagicMock()
         fake_net = mock.MagicMock()
-        eval_calls = {"n": 0}
-        captured_tab_js = []
+        captured_tab_fns = []
 
-        def _fake_note_eval(expr, **kw):
-            eval_calls["n"] += 1
-            if "has_list" in expr:
+        def _fake_note_call(fn_decl, args=None, timeout=15.0):
+            if isinstance(args, dict) and "count_items" in args:
+                if args["count_items"]:
+                    return 7
                 return {"has_list": False, "has_input": False}
-            if "comment_tab_not_found" in expr:
-                captured_tab_js.append(expr)
-                if len(captured_tab_js) == 1:
+            if "comment_tab_not_found" in fn_decl:
+                captured_tab_fns.append(fn_decl)
+                if len(captured_tab_fns) == 1:
                     return {"clicked": False, "reason": "comment_tab_not_found"}
                 return {"clicked": True, "label": "评论(1.2万)", "rect": [1020, 236, 68, 45]}
             return 7
 
-        fake_cdp.eval_js.side_effect = _fake_note_eval
+        fake_cdp.call_js_fn.side_effect = _fake_note_call
         with mock.patch.object(dc.time, "sleep", return_value=None):
             panel = dc.expand_comment_section(fake_cdp, fake_net, "note")
         self.assertEqual(panel["action"], "note_click_comment_tab")
         self.assertTrue(panel["clicked"])
         self.assertEqual(panel["label"], "评论(1.2万)")
         self.assertEqual(panel["visible_items"], 7)
-        self.assertEqual(len(captured_tab_js), 2)
-        self.assertIn("[万wW]?", captured_tab_js[0])
+        self.assertEqual(len(captured_tab_fns), 2)
+        self.assertIn("[万wW]?", captured_tab_fns[0])
 
         # 2. scroll_visible_comment_list tags exact visible comment-list and clears tag after human_scroll
         scroll_cdp = mock.MagicMock()
-        with mock.patch.object(dc.cdpmod, "tag_element_by_js", return_value="tlist_vis_1") as m_tag, \
+        scroll_cdp.call_js_fn.return_value = True
+        with mock.patch.object(dc.cdpmod, "make_target_nonce", return_value="tlist_vis_1"), \
              mock.patch.object(dc.cdpmod, "human_scroll", return_value={"moved": True, "reached_edge": False}) as m_hs, \
              mock.patch.object(dc.cdpmod, "clear_element_tag") as m_untag:
             sc_res = dc.scroll_visible_comment_list(scroll_cdp, delta_y=480)
         self.assertTrue(sc_res["moved"])
-        m_tag.assert_called_once()
         m_hs.assert_called_once_with(scroll_cdp, delta_y=480, target_selector=f'[{dc.cdpmod.TARGET_TAG_ATTR}="tlist_vis_1"]')
         m_untag.assert_called_once_with(scroll_cdp, "tlist_vis_1")
 
@@ -1269,7 +1268,7 @@ class TestQABugfixRegressions(unittest.TestCase):
         net_mock.reply_lists = []
         with mock.patch.object(dc, "collect_dom_comment_items_with_meta", side_effect=snaps), \
              mock.patch.object(dc, "scroll_visible_comment_list", side_effect=scroll_returns), \
-             mock.patch.object(dc.cdpmod, "tag_element_by_js", return_value="titem_hit_25"):
+             mock.patch.object(dc.cdpmod, "make_target_nonce", return_value="titem_hit_25"):
             hit = dc.scroll_and_find_comment_item(scroll_cdp, net_mock, aweme_id="7000000000000000004", query=target_cid, max_scrolls=10)
         self.assertTrue(hit["found"])
         self.assertEqual(hit["target_comment"]["cid"], target_cid)
@@ -1292,17 +1291,17 @@ class TestQABugfixRegressions(unittest.TestCase):
         # 1. expand_comment_section triggers trusted cdp.human_click fallback when JS pick.click() doesn't open list
         fake_cdp = mock.MagicMock()
         fake_net = mock.MagicMock()
-        vis_polls = {"n": 0}
 
-        def _eval_cdp_fb(expr, **kw):
-            if "has_list" in expr:
+        def _call_cdp_fb(fn_decl, args=None, timeout=15.0):
+            if isinstance(args, dict) and "count_items" in args:
+                if args["count_items"]:
+                    return 7 if fake_cdp.human_click.called else -1
                 return {"has_list": False, "has_input": False}
-            if "comment_tab_not_found" in expr:
+            if "comment_tab_not_found" in fn_decl:
                 return {"clicked": True, "label": "评论(60022)", "rect": [1020, 236, 52, 45]}
-            vis_polls["n"] += 1
             return 7 if fake_cdp.human_click.called else -1
 
-        fake_cdp.eval_js.side_effect = _eval_cdp_fb
+        fake_cdp.call_js_fn.side_effect = _call_cdp_fb
         t_seq = [100.0 + i * 0.25 for i in range(40)]
         real_budget = dc.ActionBudget(timeout_s=30.0, heartbeat_s=0.0)
         with mock.patch.object(dc.time, "time", side_effect=t_seq), \
@@ -1312,25 +1311,28 @@ class TestQABugfixRegressions(unittest.TestCase):
         self.assertTrue(panel.get("cdp_click_fallback"))
         self.assertEqual(panel.get("visible_items"), 7)
         fake_cdp.human_click.assert_called_once_with(1046.0, 258.5)
-        # Also verify unlimited budget (timeout_s=0 -> remaining() == inf) works cleanly
         inf_budget = dc.ActionBudget(timeout_s=0.0, heartbeat_s=0.0)
         self.assertEqual(inf_budget.remaining(), float("inf"))
 
         # 2. scroll_visible_comment_list uses scrollTop + Event('scroll') fallback when wheel returns moved=False
         fb_cdp = mock.MagicMock()
-        fb_cdp.eval_js.return_value = {"moved": True, "top_before": 0, "top": 620, "max_top": 1800, "reached_edge": False, "found": True}
-        with mock.patch.object(dc.cdpmod, "tag_element_by_js", return_value="tlist_fb_1"), \
+        fb_cdp.call_js_fn.side_effect = [
+            True,
+            {"moved": True, "top_before": 0, "top": 620, "max_top": 1800, "reached_edge": False, "found": True},
+        ]
+        with mock.patch.object(dc.cdpmod, "make_target_nonce", return_value="tlist_fb_1"), \
              mock.patch.object(dc.cdpmod, "human_scroll", return_value={"moved": False, "reached_edge": False}), \
              mock.patch.object(dc.cdpmod, "clear_element_tag") as m_untag:
             sc_fb = dc.scroll_visible_comment_list(fb_cdp, delta_y=620)
         self.assertTrue(sc_fb["moved"])
         self.assertEqual(sc_fb.get("fallback"), "scrollTop")
         self.assertEqual(sc_fb.get("scroll_top_after"), 620)
-        self.assertTrue(any("dispatchEvent(new Event('scroll'" in str(c.args[0]) for c in fb_cdp.eval_js.call_args_list))
+        self.assertTrue(any("dispatchEvent(new Event('scroll'" in str(c.args[0]) for c in fb_cdp.call_js_fn.call_args_list))
         m_untag.assert_called_once_with(fb_cdp, "tlist_fb_1")
 
         # 3a. scroll_and_find_comment_item retries expand_comment_section once if list is initially invisible and recovers
         rec_cdp = mock.MagicMock()
+        rec_cdp.call_js_fn.return_value = True
         net_mock = mock.MagicMock()
         net_mock.comment_lists = []
         net_mock.reply_lists = []
@@ -1340,7 +1342,7 @@ class TestQABugfixRegressions(unittest.TestCase):
                  {"found_list": True, "reached_end": False, "items": [{"dom_idx": 0, "cid": target_cid, "author": "测试用户", "text": "恢复命中"}]},
              ]), \
              mock.patch.object(dc, "expand_comment_section", return_value={"action": "note_click_comment_tab", "clicked": True}) as m_exp, \
-             mock.patch.object(dc.cdpmod, "tag_element_by_js", return_value="titem_rec_1"):
+             mock.patch.object(dc.cdpmod, "make_target_nonce", return_value="titem_rec_1"):
             hit = dc.scroll_and_find_comment_item(rec_cdp, net_mock, aweme_id="7000000000000000004", query=target_cid, page_type="note")
         self.assertTrue(hit["found"])
         self.assertEqual(hit["target_comment"]["cid"], target_cid)
@@ -1385,6 +1387,76 @@ class TestQABugfixRegressions(unittest.TestCase):
             "draft_mounted": True,
             "active_focused": False,
         }))
+
+    def test_universal_slate_lexical_composer_readiness_and_injected_cdp_client(self):
+        """Phase 4: Slate/editor-kit/Lexical composers pass check_three_signals without Draft.js hard-lock,
+        and injected cdp_client reuses single session without parking or closing."""
+        for engine in ("slate", "slate_editor_kit", "lexical", "aria_textbox", "textarea"):
+            self.assertTrue(
+                dc.check_three_signals({
+                    "focus_class": False,
+                    "draft_mounted": True,
+                    "editor_engine": engine,
+                    "active_focused": True,
+                }),
+                msg=engine,
+            )
+            self.assertFalse(
+                dc.check_three_signals({
+                    "focus_class": False,
+                    "draft_mounted": True,
+                    "editor_engine": engine,
+                    "active_focused": False,
+                }),
+                msg=engine,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_path = tmp / "state.db"
+            _init_temp_state_db(db_path)
+            env_file = tmp / "send.env"
+            env_file.write_text("DOUYIN_BOT_ALLOW_SEND=1\n", encoding="utf-8")
+
+            shared_cdp = mock.MagicMock()
+            shared_cdp.target_id = "SHARED_WORK_1"
+            shared_cdp.events = []
+            shared_cdp.eval_js.return_value = "https://www.douyin.com/video/7000000000000000003"
+            shared_cdp.call_js_fn.return_value = True
+
+            loc = {
+                "found": True, "idx": 0, "tier": 3, "tier_label": "#comment-input-container",
+                "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+                "occlusion": {"ok": True, "inside": True, "in_header": False},
+            }
+            snap = {"xhr_total": 1, "dom_item_count": 1, "header_count": 1, "audit_reliable": True, "comments": [], "dom_items": []}
+            with mock.patch.object(dc, "get_work_tab", side_effect=AssertionError("Must not call get_work_tab when cdp_client injected")), \
+                 mock.patch.object(dc, "CDPClient", side_effect=AssertionError("Must not construct CDPClient when cdp_client injected")), \
+                 mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000003"}), \
+                 mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+                 mock.patch.object(dc, "detect_page_type", return_value="video"), \
+                 mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+                 mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+                 mock.patch.object(dc, "read_comments_snapshot", return_value=snap), \
+                 mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+                 mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 110.0, "focus_class": False, "draft_mounted": True, "editor_engine": "slate", "active_focused": True}), \
+                 mock.patch.object(dc, "read_draft_signals", side_effect=[
+                     {"exists": True, "focus_class": False, "draft_mounted": True, "editor_engine": "slate", "active_focused": True, "draft_text": ""},
+                     {"exists": True, "focus_class": False, "draft_mounted": True, "editor_engine": "slate", "active_focused": True, "draft_text": "单会话评论演练"},
+                 ]), \
+                 mock.patch.object(dc, "clear_draft_editor", return_value=True), \
+                 mock.patch.object(dc, "park_work_and_refocus_chat", side_effect=AssertionError("Must not park shared work session")):
+                res, code = dc.run_comment(
+                    _make_args(target_opt="7000000000000000003", text_opt="单会话评论演练", screenshot="none"),
+                    db_path=db_path,
+                    send_env_file=env_file,
+                    cdp_client=shared_cdp,
+                )
+
+            self.assertEqual(code, dc.EXIT_OK)
+            self.assertTrue(res["ok"] and res["dry_run"])
+            self.assertTrue(res["park"]["shared_session"])
+            shared_cdp.close.assert_not_called()
 
 
 if __name__ == "__main__":

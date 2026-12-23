@@ -1,0 +1,17 @@
+# Generic Linux desktop / headless-display Chromium startup flags (one flag per line)
+# Security boundary flags (--no-proxy-server / --remote-debugging-* / --user-data-dir) are locked by the launcher.
+--window-size=1280,720
+--no-first-run
+--no-default-browser-check
+--disable-background-networking
+--disable-component-update
+--disable-sync
+--disable-dev-shm-usage
+--mute-audio
+--autoplay-policy=user-gesture-required
+--renderer-process-limit=3
+--js-flags=--max-old-space-size=768
+--lang=zh-CN
+--accept-lang=zh-CN,zh
+--password-store=basic
+https://www.douyin.com/chat

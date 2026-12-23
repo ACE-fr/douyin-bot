@@ -3,10 +3,19 @@
 #   默认（无参 / --nonblock）：flock -n，拿不到锁打印持锁信息并安静 exit 0
 #   等待模式（--wait <sec>） ：flock -w <sec>，默认超时 exit 75（可用 --busy-exit 覆盖）
 #   防卡死兜底（--timeout <sec>）：用 timeout -k 10 <sec> 包装目标命令
-#   持锁元数据（--owner <name>）：拿锁后写入 /var/lib/seestars/patrol.lock.meta，退出自动清理
+#   持锁元数据（--owner <name>）：拿锁后写入 patrol.lock.meta，退出自动清理
 set -euo pipefail
 
-LOCKFILE="${SEESTARS_LOCKFILE:-/var/lib/seestars/patrol.lock}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -d "${APP_DIR}/venv/bin" && ":${PATH}:" != *":${APP_DIR}/venv/bin:"* ]]; then
+  export PATH="${APP_DIR}/venv/bin:${PATH}"
+elif [[ -d "${APP_DIR}/.venv/bin" && ":${PATH}:" != *":${APP_DIR}/.venv/bin:"* ]]; then
+  export PATH="${APP_DIR}/.venv/bin:${PATH}"
+fi
+
+DEFAULT_STATE_DIR="${DOUYIN_BOT_STATE_DIR:-${SEESTARS_STATE_DIR:-${HOME}/.local/share/douyin-bot}}"
+LOCKFILE="${DOUYIN_BOT_LOCKFILE:-${SEESTARS_LOCKFILE:-${DEFAULT_STATE_DIR}/patrol.lock}}"
 METAFILE="${LOCKFILE}.meta"
 
 MODE="nonblock"
@@ -59,7 +68,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --wait)
-      [[ $# -ge 2 ]] || { echo "[seestars-lock] --wait requires <sec>" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "[douyin-bot-lock] --wait requires <sec>" >&2; exit 2; }
       MODE="wait"
       WAIT_SEC="$2"
       shift 2
@@ -70,7 +79,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --busy-exit)
-      [[ $# -ge 2 ]] || { echo "[seestars-lock] --busy-exit requires <code>" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "[douyin-bot-lock] --busy-exit requires <code>" >&2; exit 2; }
       BUSY_EXIT="$2"
       shift 2
       ;;
@@ -79,7 +88,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --timeout)
-      [[ $# -ge 2 ]] || { echo "[seestars-lock] --timeout requires <sec>" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "[douyin-bot-lock] --timeout requires <sec>" >&2; exit 2; }
       TIMEOUT_SEC="$2"
       shift 2
       ;;
@@ -88,7 +97,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --owner)
-      [[ $# -ge 2 ]] || { echo "[seestars-lock] --owner requires <name>" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "[douyin-bot-lock] --owner requires <name>" >&2; exit 2; }
       OWNER="$2"
       shift 2
       ;;
@@ -105,7 +114,7 @@ while [[ $# -gt 0 ]]; do
       break
       ;;
     -*)
-      echo "[seestars-lock] Unknown option: $1" >&2
+      echo "[douyin-bot-lock] Unknown option: $1" >&2
       usage >&2
       exit 2
       ;;
@@ -116,18 +125,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $# -eq 0 ]]; then
-  echo "[seestars-lock] Missing command to run" >&2
+  echo "[douyin-bot-lock] Missing command to run" >&2
   usage >&2
   exit 2
 fi
 
 if [[ "${MODE}" == "wait" ]] && ! is_nonneg_num "${WAIT_SEC}"; then
-  echo "[seestars-lock] Invalid --wait value: ${WAIT_SEC}" >&2
+  echo "[douyin-bot-lock] Invalid --wait value: ${WAIT_SEC}" >&2
   exit 2
 fi
 
 if [[ -n "${TIMEOUT_SEC}" ]] && ! is_pos_num "${TIMEOUT_SEC}"; then
-  echo "[seestars-lock] Invalid --timeout value: ${TIMEOUT_SEC}" >&2
+  echo "[douyin-bot-lock] Invalid --timeout value: ${TIMEOUT_SEC}" >&2
   exit 2
 fi
 
@@ -140,7 +149,7 @@ if [[ -z "${BUSY_EXIT}" ]]; then
 fi
 
 if ! is_nonneg_int "${BUSY_EXIT}" || (( BUSY_EXIT > 255 )); then
-  echo "[seestars-lock] Invalid --busy-exit code: ${BUSY_EXIT} (must be 0-255)" >&2
+  echo "[douyin-bot-lock] Invalid --busy-exit code: ${BUSY_EXIT} (must be 0-255)" >&2
   exit 2
 fi
 
@@ -191,13 +200,13 @@ if [[ "${LOCK_OK}" -ne 1 ]]; then
     HOLDER="$(tr -d '\r\n' < "${METAFILE}" 2>/dev/null || echo unknown)"
     [[ -n "${HOLDER}" ]] || HOLDER="unknown"
   fi
-  NOW="$(date -Iseconds)"
+  NOW="$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z)"
   if [[ "${MODE}" == "wait" ]]; then
     ERR_NAME="lock_wait_timeout"
-    MSG="[seestars-lock] 等待锁超时 (${WAIT_SEC}s)，放弃执行 (now=${NOW}, holder=${HOLDER})"
+    MSG="[douyin-bot-lock] 等待锁超时 (${WAIT_SEC}s)，放弃执行 (now=${NOW}, holder=${HOLDER})"
   else
     ERR_NAME="lock_busy"
-    MSG="[seestars-lock] 上一轮任务仍在运行，跳过本次触发 (now=${NOW}, holder=${HOLDER})"
+    MSG="[douyin-bot-lock] 上一轮任务仍在运行，跳过本次触发 (now=${NOW}, holder=${HOLDER})"
   fi
   if [[ "${BUSY_EXIT}" -eq 0 ]]; then
     echo "${MSG}"
@@ -216,7 +225,7 @@ if [[ "${LOCK_OK}" -ne 1 ]]; then
 fi
 
 LOCK_HELD=1
-STARTED_AT="$(date -Iseconds)"
+STARTED_AT="$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z)"
 
 META_TMP="${METAFILE}.tmp.$$"
 (
@@ -242,8 +251,8 @@ else
 fi
 set -e
 if [[ -n "${TIMEOUT_SEC}" && "${RC}" -eq 124 ]]; then
-  NOW="$(date -Iseconds)"
-  MSG="[seestars-lock] 命令执行超时 (${TIMEOUT_SEC}s)，已终止 (now=${NOW}, owner=${OWNER})"
+  NOW="$(date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S%z)"
+  MSG="[douyin-bot-lock] 命令执行超时 (${TIMEOUT_SEC}s)，已终止 (now=${NOW}, owner=${OWNER})"
   echo "${MSG}" >&2
   printf '{"ok":false,"error":"command_timeout","exit_code":%s,"owner":"%s","timeout_sec":%s,"detail":"%s"}\n' \
     "${RC}" \

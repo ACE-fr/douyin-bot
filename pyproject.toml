@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "douyin-bot"
+version = "2.1.0"
+description = "Lightweight pure-CDP Douyin Web automation runtime and CLI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "websocket-client>=1.6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["douyin_bot*"]
+
+[tool.setuptools.package-data]
+douyin_bot = ["js/*.js"]

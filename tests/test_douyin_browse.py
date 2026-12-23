@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """Offline unit tests for douyin_browse.py (feed/hotboard/profile/search/notifications/follow/engage)."""
 import argparse
 import contextlib
@@ -758,6 +758,9 @@ class _FakeCDPClient:
             return self.url
         return None
 
+    def call_js_fn(self, fn_declaration, args=None, object_id=None, timeout=15.0):
+        return self.eval_js(fn_declaration, await_promise=True, timeout=timeout)
+
     def human_click(self, x, y, **kwargs):
         self.clicks.append((x, y))
 
@@ -1487,6 +1490,57 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertEqual(comment_calls, [])
         self.assertEqual(res2["aborted_reason"], "like_captcha_or_auth")
 
+    def test_engage_single_cdp_session_reuse(self):
+        """When step handlers accept cdp_client, run_engage opens 1 WS session and parks once."""
+        shared_seen = []
+        closed = []
+        parked = []
+        created = []
+
+        class _FakeSharedCDP:
+            def __init__(self, ws_url, role="work", target_id="T_ENG", **kw):
+                created.append((ws_url, role, target_id))
+                self.target_id = target_id
+                self.role = role
+                self.events = []
+
+            def close(self):
+                closed.append(True)
+
+        def fake_react_shared(act, ns, cdp_client=None):
+            shared_seen.append((act, cdp_client, ns.no_park))
+            return {"ok": True, "status": "would_click", "page_type": "video"}, 0
+
+        def fake_comment_shared(ns, cdp_client=None):
+            shared_seen.append(("comment", cdp_client, ns.no_park))
+            return {"ok": True, "dry_run": True, "page_type": "video"}, 0
+
+        args = argparse.Namespace(
+            target="7000000000000000001",
+            like=True, favorite=True, comment="单会话测试评论",
+            task_id="t_single_ws", type="auto", dedupe="any", author="示例账号",
+            audit_retry=False, max_attempts=2, screenshot="none",
+            reuse_if_loaded=False, no_park=False, send=False, dry_run=True,
+        )
+        with mock.patch.object(dbrowse.cdpmod, "get_work_tab", return_value={"id": "T_ENG", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dbrowse.cdpmod, "CDPClient", _FakeSharedCDP), \
+             mock.patch.object(dbrowse.cdpmod, "park_work_and_refocus_chat", side_effect=lambda c, tid: parked.append(tid) or {"parked": True}), \
+             mock.patch.object(dbrowse.dr, "run_react", side_effect=fake_react_shared), \
+             mock.patch.object(dbrowse.dc, "run_comment", side_effect=fake_comment_shared), \
+             mock.patch.object(dbrowse.cdpmod, "human_pause", return_value=0.0):
+            res, code = dbrowse.run_engage(args)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(created), 1, "engage must open exactly 1 CDPClient session")
+        self.assertEqual(len(closed), 1, "engage must close the shared CDPClient once")
+        self.assertEqual(parked, ["T_ENG"], "engage must park work Tab once at the end")
+        self.assertEqual(len(shared_seen), 3)
+        self.assertIsNotNone(shared_seen[0][1])
+        self.assertIs(shared_seen[0][1], shared_seen[1][1])
+        self.assertIs(shared_seen[1][1], shared_seen[2][1])
+        self.assertTrue(all(np is True for _, _, np in shared_seen))
+
     def test_cli_subparser_registration(self):
         parser = argparse.ArgumentParser()
         sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1726,7 +1780,7 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
 
         def _fake_eval(expr, **kw):
             captured_exprs.append(expr)
-            if "dGX2pCQi" in expr:
+            if "ONLINE_EXACT_RE" in expr:
                 return {"互动用户A": "1小时前在线", "互动用户B": "12分钟前活跃"}
             return True
 
@@ -1777,7 +1831,8 @@ class TestDouyinBrowseWorkflows(unittest.TestCase):
         self.assertEqual(code, cdpmod.EXIT_OK)
         self.assertTrue(res["ok"])
         self.assertIn(0.60, pump_log)
-        self.assertTrue(any("dGX2pCQi" in e and "前(?:在线|活跃)" in e for e in captured_exprs))
+        self.assertTrue(any("前(?:在线|活跃)" in e for e in captured_exprs))
+        self.assertTrue(all("dGX2pCQi" not in e for e in captured_exprs))
         self.assertEqual(res["items"][0]["online_status"], "1小时前在线")
         self.assertEqual(res["items"][1]["online_status"], "12分钟前活跃")
 
@@ -2331,8 +2386,8 @@ class TestFeedBrowseAndHotboard(unittest.TestCase):
         self.assertEqual(body_calls, ["hot_1"])
         self.assertEqual(fake.events, [])
         self.assertTrue(cap.has_full_payload(min_items=10))
-        self.assertEqual(len(cap.records), 1)
-        self.assertTrue(cap.records[0]["is_detail"])
+        self.assertEqual(len(cap.hot_records), 1)
+        self.assertTrue(cap.hot_records[0]["is_detail"])
 
     def test_run_hotboard_xhr_primary_dom_fallback_safety_and_empty_diag(self):
         # 1. Primary XHR flow on https://www.douyin.com/hot (NEVER /discover)

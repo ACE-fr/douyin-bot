@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """
 Offline unit tests for douyin_share.py (`douyin-ctl.py share`).
 Zero network calls, zero live browser writes, isolated temporary SQLite DB & send.env.
@@ -27,6 +27,8 @@ if str(BIN_DIR) not in sys.path:
 import douyin_actions as da  # noqa: E402
 import douyin_cdp as cdpmod  # noqa: E402
 import douyin_share as ds  # noqa: E402
+from douyin_bot.runtime import diag as diag_rt  # noqa: E402
+from douyin_bot.runtime import safety as safety_rt  # noqa: E402
 
 
 def _load_ctl_module():
@@ -158,6 +160,12 @@ class FakeShareCDP:
         if "parent-route-container" in expr:
             return True
         return True
+
+    def call_js_fn(self, fn_decl: str, args: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Any:
+        return self.eval_js(fn_decl, timeout=timeout)
+
+    def call_js_file(self, js_name: str, args: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Any:
+        return self.eval_js(js_name, timeout=timeout)
 
     def human_click(self, x: float, y: float, button: str = "left", click_count: int = 1, jitter: bool = True) -> None:
         self.human_clicks.append((x, y))
@@ -485,6 +493,15 @@ class TestRecipientMatchingAndPositioning(unittest.TestCase):
         )
         self.assertFalse(pos_note["needs_scroll"])
 
+        # Dynamic viewport scaling: on 1920x1080, upward safe top scales dynamically (810.0 = 0.75 * 1080)
+        pos_1080 = ds.evaluate_trigger_position_for_upward_popover(
+            {"x": 401.0, "y": 850.0, "width": 72.0, "height": 46.0, "top": 850.0, "bottom": 896.0, "left": 401.0, "right": 473.0},
+            viewport={"width": 1920.0, "height": 1080.0},
+            page_type="video",
+        )
+        self.assertEqual(pos_1080["effective_min_top"], 810.0)
+        self.assertFalse(pos_1080["needs_scroll"])
+
     def test_select_share_trigger_video_and_note_and_popover_clipping(self):
         # /video/: skips 0x0 video-player-share, selects visible video-share-icon-container
         video_cands = [
@@ -701,7 +718,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch.object(ds, "open_share_popover_via_hover", side_effect=AssertionError("must not hover when account mismatched")),
         ):
@@ -771,8 +788,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": ["media_dom_pause"], "after": {"all_media_paused": True}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": ["media_dom_pause"], "after": {"all_media_paused": True}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows, has_note_input=False)),
@@ -851,15 +868,15 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows)),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "popover_has_no_note_input", "confirm_clicked": False}),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value="分享成功"),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value="分享成功"),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", side_effect=_park_side_effect) as m_park,
             mock.patch.object(ds, "send_share_note_via_chat_tab", side_effect=_note_followup_side_effect) as m_note,
@@ -918,15 +935,15 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows)),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "no_note_provided", "confirm_clicked": False}),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "已分享", "disabled": True}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value=""),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value=""),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch("douyin_share.time.sleep", return_value=None),
@@ -955,15 +972,15 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows)),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "no_note_provided", "confirm_clicked": False}),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": False, "button_text": "分享", "disabled": False}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value="操作过于频繁"),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value="操作过于频繁"),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch("douyin_share.time.sleep", return_value=None),
@@ -985,15 +1002,15 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp_u),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000002"}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000002"}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows)),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "no_note_provided", "confirm_clicked": False}),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": False, "button_text": "分享", "disabled": False}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value=""),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value=""),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch.object(ds.dc.ActionBudget, "cap_timeout", return_value=0.01),
@@ -1013,8 +1030,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(rows_initial)),
@@ -1023,7 +1040,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
                 "snapshot": _sample_popover_open([])["snapshot"],
                 "match": {"found": False, "ambiguous": False, "reason": "recipient_not_found", "candidates": []},
             }),
-            mock.patch.object(cdpmod, "capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag_recipient_not_found.jpg", "diag_bytes": 1234, "diag_hint": {}}) as m_diag,
+            mock.patch.object(diag_rt, "capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag_recipient_not_found.jpg", "diag_bytes": 1234, "diag_hint": {}}) as m_diag,
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch("douyin_share.time.sleep", return_value=None),
@@ -1094,8 +1111,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=cdp_fail),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": cdp_fail.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": cdp_fail.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "路人甲")])),
@@ -1104,7 +1121,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
                 "snapshot": _sample_popover_open([])["snapshot"],
                 "match": {"found": False, "ambiguous": False, "reason": "recipient_not_found", "candidates": []},
             }),
-            mock.patch.object(cdpmod, "capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag_nf.jpg", "diag_bytes": 12000, "diag_hint": {}}),
+            mock.patch.object(diag_rt, "capture_failure_diag", return_value={"diag_screenshot": "/tmp/diag_nf.jpg", "diag_bytes": 12000, "diag_hint": {}}),
             mock.patch.object(ds, "is_share_popover_open", side_effect=_fail_popover_open),
             mock.patch("douyin_share.time.sleep", return_value=None),
         ):
@@ -1132,7 +1149,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": True, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": True, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch("douyin_share.time.sleep", return_value=None),
         ):
@@ -1147,7 +1164,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp_drift),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp_drift.url}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp_drift.url}),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch("douyin_share.time.sleep", return_value=None),
         ):
@@ -1164,7 +1181,7 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch.object(ds, "open_share_popover_via_hover", side_effect=AssertionError("must skip before hover")),
             mock.patch("douyin_share.time.sleep", return_value=None),
@@ -1188,8 +1205,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open(initial_rows)),
@@ -1229,15 +1246,15 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp_r),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp_r.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp_r.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", return_value={"modal_found": False, "note_applied": False, "note_reason": "no_note_provided", "confirm_clicked": False}),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "已分享", "disabled": True}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value="已分享"),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value="已分享"),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch("douyin_share.time.sleep", return_value=None),
@@ -1266,10 +1283,14 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertTrue(modal_res["confirm_clicked"])
         self.assertEqual(fake_cdp.inserted_texts, ["这条很棒"])
 
-        # Regression guard: douyin_share.py must NEVER call scrollIntoView with block:'center'
-        src = (BIN_DIR / "douyin_share.py").read_text(encoding="utf-8")
-        self.assertNotIn("scrollIntoView({block: 'center'", src)
-        self.assertNotIn('scrollIntoView({block: "center"', src)
+        # Regression guard: share modules must NEVER call scrollIntoView with block:'center'
+        share_files = [BIN_DIR / "douyin_share.py"] + sorted((BIN_DIR.parent / "douyin_bot" / "features" / "share").glob("*.py"))
+        for sf in share_files:
+            src = sf.read_text(encoding="utf-8")
+            self.assertNotIn("scrollIntoView({block: 'center'", src, msg=f"forbidden block:'center' in {sf}")
+            self.assertNotIn('scrollIntoView({block: "center"', src, msg=f"forbidden block:\"center\" in {sf}")
+            self.assertNotIn("scrollIntoView({ block: 'center'", src, msg=f"forbidden block:'center' in {sf}")
+            self.assertNotIn('scrollIntoView({ block: "center"', src, msg=f"forbidden block:\"center\" in {sf}")
 
     def test_imapi_protobuf_200_shaojuhua_flip_and_floating_toast_fallback(self):
         # 1. imapi.douyin.com HTTP 200 binary protobuf sets binary_ok=True even without literal protobuf Content-Type
@@ -1316,15 +1337,15 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_cdp),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_cdp.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=btn_loc),
             mock.patch.object(ds, "maybe_handle_secondary_share_modal", side_effect=AssertionError("should not delay for modal when immediately confirmed")),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False, "has_shared_class": True, "found_via": "data_userid"}) as m_post,
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value=""),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value=""),
             mock.patch.object(fake_cdp, "eval_js", side_effect=lambda expr, **kw: (
                 "分享成功" if "toastRe" in expr else (fake_cdp.url if "location.href" in expr and len(expr) < 40 else True)
             )),
@@ -1342,16 +1363,18 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         self.assertTrue(res["send_xhr"]["binary_ok"])
         m_post.assert_called_with(fake_cdp, btn_loc["target_nonce"], data_userid="100000000001", recipient_name="测试好友")
 
-        # 3. Verify read_share_button_post_state JS checks '捎句话', hasShared, data-userid, and recipient-name fallback
+        # 3. Verify read_share_button_post_state JS checks '捎句话', hasShared, data-userid, and structured args
         cdp_probe = FakeShareCDP()
-        with mock.patch.object(cdp_probe, "eval_js", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False, "has_shared_class": True, "found_via": "data_userid"}) as m_eval:
+        with mock.patch.object(cdp_probe, "call_js_fn", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False, "has_shared_class": True, "found_via": "data_userid"}) as m_call_fn:
             st = ds.read_share_button_post_state(cdp_probe, "tnonce1", data_userid="123456", recipient_name="测试好友")
         self.assertTrue(st["flipped"])
-        js_expr = m_eval.call_args[0][0]
+        js_expr = m_call_fn.call_args[0][0]
+        call_args = m_call_fn.call_args.kwargs.get("args") or {}
         self.assertIn("捎句话", js_expr)
         self.assertIn("hasShared", js_expr)
         self.assertIn("data-userid", js_expr)
-        self.assertIn("123456", js_expr)
+        self.assertEqual(call_args.get("data_userid"), "123456")
+        self.assertEqual(call_args.get("recipient_name"), "测试好友")
 
         # 4. Evicted CDP response body on HTTP 200 application/x-protobuf (live group-share regression):
         #    (a) loadingFinished.encodedDataLength > 0 recovers binary_ok=True directly
@@ -1405,20 +1428,53 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
                 params = params or {}
                 if method == "Input.dispatchKeyEvent" and params.get("type") == "keyDown" and params.get("key") == "Enter":
                     self.enter_sent = True
-                    self.events.append({
-                        "method": "Network.responseReceived",
-                        "params": {"response": {"url": "https://imapi.douyin.com/v1/message/send", "status": 200}},
-                    })
+                    self.events.extend([
+                        {"method": "Network.requestWillBeSent", "params": {"requestId": "req_note_1", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}}},
+                        {"method": "Network.responseReceived", "params": {"requestId": "req_note_1", "type": "Fetch", "response": {"url": "https://imapi.douyin.com/v1/message/send", "status": 200, "headers": {"Content-Type": "application/x-protobuf"}}}},
+                        {"method": "Network.loadingFinished", "params": {"requestId": "req_note_1", "encodedDataLength": 42}},
+                    ])
                 return super().call(method, params, timeout=timeout)
+
+            def call_js_file(self, js_name: str, args: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Any:
+                a = args or {}
+                if js_name == "composer.js":
+                    return {
+                        "ok": True,
+                        "found": True,
+                        "focused": True,
+                        "x": 600.0,
+                        "y": 650.0,
+                        "rect": {"x": 500, "y": 630, "width": 200, "height": 40},
+                        "center": {"x": 600.0, "y": 650.0},
+                        "active_tag": "DIV",
+                        "engine": "slate",
+                        "clean_text": "" if self.enter_sent else "这条视频超有意思",
+                        "composer_cleared": self.enter_sent,
+                    }
+                if js_name == "chat_probe.js" and a.get("action") == "snapshot_baseline":
+                    if not self.enter_sent:
+                        return {
+                            "ok": True,
+                            "baseline_tail_msg_key": "7000000000000000100",
+                            "baseline_self_count": 1,
+                            "baseline_error_icon_count": 0,
+                            "tail_msg": {"server_id": "7000000000000000100", "is_from_me": False, "is_delivered": True, "has_failed_icon": False},
+                        }
+                    return {
+                        "ok": True,
+                        "baseline_tail_msg_key": "7000000000000000101",
+                        "baseline_self_count": 2,
+                        "baseline_error_icon_count": 0,
+                        "tail_msg": {"server_id": "7000000000000000101", "is_from_me": True, "is_delivered": True, "is_sending": False, "has_failed_icon": False, "kind": "text", "text": "这条视频超有意思"},
+                    }
+                return super().call_js_file(js_name, args=args, timeout=timeout)
 
             def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
                 self.eval_exprs.append(expr)
                 if "location.href" in expr and len(expr) < 40:
                     return self.url
-                if "messageEditorinputArea" in expr and "activeElement" in expr:
-                    return {"found": True, "focused": True, "x": 600.0, "y": 650.0, "tag": "DIV"}
-                if "dom_present" in expr and "composer_cleared" in expr:
-                    return {"dom_present": self.enter_sent, "composer_cleared": self.enter_sent}
+                if "toastRe" in expr:
+                    return ""
                 return True
 
         fake_chat = FakeChatNoteCDP()
@@ -1426,7 +1482,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
             mock.patch.object(ds, "ensure_chat_tab", return_value={"ok": True, "created": False, "hydrated": True, "target_id": "fake-chat-tid", "url": "https://www.douyin.com/chat"}),
             mock.patch.object(ds, "get_chat_tab", return_value={"id": "fake-chat-tid", "url": "https://www.douyin.com/chat", "webSocketDebuggerUrl": "ws://fake-chat"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_chat) as m_cdp_ctor,
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/chat"}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/chat"}),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value=""),
             mock.patch.object(ds.douyin_chat, "ensure_conversation_open", return_value={"ok": True, "found_via": "visible_list"}),
             mock.patch("douyin_share.time.sleep", return_value=None),
         ):
@@ -1487,14 +1544,14 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_work),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000002"}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000002"}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value="分享成功"),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value="分享成功"),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch.object(ds, "ensure_chat_tab", side_effect=AssertionError("fuse must block before opening chat tab")),
@@ -1524,8 +1581,8 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_unk),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_unk.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_unk.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
@@ -1562,14 +1619,14 @@ class TestShareGatesLedgerAndWorkflow(unittest.TestCase):
         with (
             mock.patch.object(ds, "get_work_tab", return_value={"id": "t1", "url": "about:blank", "webSocketDebuggerUrl": "ws://fake"}),
             mock.patch.object(ds, "CDPClient", return_value=fake_work_cap),
-            mock.patch.object(cdpmod, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_work_cap.url}),
-            mock.patch.object(cdpmod, "read_and_stop_playback", return_value={"actions": [], "after": {}}),
+            mock.patch.object(safety_rt, "check_safety", return_value={"captcha_detected": False, "login_expired": False, "unavailable": False, "url": fake_work_cap.url}),
+            mock.patch.object(safety_rt, "stop_playback", return_value={"actions": [], "after": {}}),
             mock.patch.object(ds.dc, "detect_page_type", return_value="video"),
             mock.patch.object(ds, "locate_and_prepare_share_trigger", return_value=_sample_trigger_loc("video")),
             mock.patch.object(ds, "open_share_popover_via_hover", return_value=_sample_popover_open([_sample_row(0, "测试好友")])),
             mock.patch.object(ds, "tag_and_prepare_recipient_share_button", return_value=_sample_btn_loc()),
             mock.patch.object(ds, "read_share_button_post_state", return_value={"exists": True, "flipped": True, "button_text": "捎句话", "disabled": False}),
-            mock.patch.object(cdpmod, "capture_visible_toast", return_value="分享成功"),
+            mock.patch.object(safety_rt, "capture_visible_toast", return_value="分享成功"),
             mock.patch.object(ds, "is_share_popover_open", return_value=False),
             mock.patch.object(ds, "park_work_and_refocus_chat", return_value={"parked": True, "chat_refocused": True}),
             mock.patch.object(ds, "send_share_note_via_chat_tab", return_value={

@@ -1,0 +1,33 @@
+{
+  "status_code": 0,
+  "status_msg": "",
+  "aweme_detail": {
+    "aweme_id": "7000000000000000001",
+    "aweme_type": 0,
+    "desc": "示例公开短视频文案 #日常",
+    "create_time": 1735000000,
+    "user_digged": 0,
+    "collect_stat": 0,
+    "author": {
+      "uid": "10000001",
+      "sec_uid": "MS4wLjABAAAA_SYNTHETIC_SEC_UID_01",
+      "nickname": "SampleAuthor"
+    },
+    "statistics": {
+      "digg_count": 128,
+      "comment_count": 12,
+      "collect_count": 35,
+      "share_count": 9
+    },
+    "status": {
+      "allow_comment": true
+    },
+    "aweme_control": {
+      "can_comment": true,
+      "can_show_comment": true
+    },
+    "video": {
+      "duration": 18500
+    }
+  }
+}

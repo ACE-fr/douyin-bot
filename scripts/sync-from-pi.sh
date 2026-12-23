@@ -34,7 +34,7 @@ Options:
   --ref <git_ref>      Remote git ref to export (default: HEAD)
   --dry-run            Preview diff against local repo without overwriting (default)
   --apply              Apply pulled files into local working tree and run PII check
-  --with-config        Also pull config/chromium-flags.txt
+  --with-config        Also pull config/chromium-flags*.txt
   -h, --help           Show this help message
 EOF
 }
@@ -74,9 +74,27 @@ run_ssh() {
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/douyin-bot-pull.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-ARCHIVE_PATHS=(bin tests)
+# Probe remote git tree so both post-migration (with douyin_bot & pyproject.toml)
+# and pre-migration snapshots export cleanly without failing on missing paths.
+CANDIDATES=(bin tests douyin_bot pyproject.toml requirements.txt)
 if [[ ${WITH_CONFIG} -eq 1 ]]; then
-  ARCHIVE_PATHS+=(config/chromium-flags.txt)
+  CANDIDATES+=(config/chromium-flags.txt config/chromium-flags.linux.txt config/chromium-flags.rpi5.txt)
+fi
+
+ARCHIVE_PATHS=()
+while IFS= read -r p; do
+  [[ -n "${p}" ]] && ARCHIVE_PATHS+=("${p}")
+done < <(run_ssh "
+  for item in ${CANDIDATES[*]}; do
+    if git -C '${PI_APP_DIR}' cat-file -e '${PI_REF}':\"\${item}\" 2>/dev/null; then
+      echo \"\${item}\"
+    fi
+  done
+")
+
+if [[ ${#ARCHIVE_PATHS[@]} -eq 0 ]]; then
+  echo "[sync-from-pi] ERROR: None of (${CANDIDATES[*]}) found in ${PI_SSH_TARGET}:${PI_APP_DIR} (${PI_REF})." >&2
+  exit 1
 fi
 
 echo "[sync-from-pi] Source: ${PI_SSH_TARGET}:${PI_APP_DIR} (${PI_REF})"
@@ -102,18 +120,31 @@ if [[ ${APPLY} -eq 0 ]]; then
   RSYNC_OPTS+=(--dry-run)
 fi
 
-for sub in bin tests; do
+for sub in douyin_bot bin tests; do
   if [[ -d "${TMP_DIR}/${sub}" ]]; then
     echo
     echo "=== Preview/Copy ${sub}/ ==="
+    mkdir -p "${REPO_ROOT}/${sub}"
     rsync "${RSYNC_OPTS[@]}" "${TMP_DIR}/${sub}/" "${REPO_ROOT}/${sub}/"
   fi
 done
 
-if [[ ${WITH_CONFIG} -eq 1 && -f "${TMP_DIR}/config/chromium-flags.txt" ]]; then
-  echo
-  echo "=== Preview/Copy config/chromium-flags.txt ==="
-  rsync "${RSYNC_OPTS[@]}" "${TMP_DIR}/config/chromium-flags.txt" "${REPO_ROOT}/config/chromium-flags.txt"
+for f in pyproject.toml requirements.txt; do
+  if [[ -f "${TMP_DIR}/${f}" ]]; then
+    echo
+    echo "=== Preview/Copy ${f} ==="
+    rsync "${RSYNC_OPTS[@]}" "${TMP_DIR}/${f}" "${REPO_ROOT}/${f}"
+  fi
+done
+
+if [[ ${WITH_CONFIG} -eq 1 ]]; then
+  for cfg in config/chromium-flags.txt config/chromium-flags.linux.txt config/chromium-flags.rpi5.txt; do
+    if [[ -f "${TMP_DIR}/${cfg}" ]]; then
+      echo
+      echo "=== Preview/Copy ${cfg} ==="
+      rsync "${RSYNC_OPTS[@]}" "${TMP_DIR}/${cfg}" "${REPO_ROOT}/${cfg}"
+    fi
+  done
 fi
 
 if [[ ${APPLY} -eq 0 ]]; then
@@ -138,7 +169,7 @@ git -C "${REPO_ROOT}" diff --stat
 if [[ ${PII_RC} -ne 0 ]]; then
   echo
   echo "[sync-from-pi] ACTION REQUIRED: PII check reported issues above." >&2
-  echo "               Sanitize all flagged lines (e.g. move personal nicknames to DOUYIN_SELF_NICKNAME," >&2
+  echo "               Sanitize all flagged lines (e.g. move personal nicknames to DOUYIN_BOT_SELF_NICKNAME," >&2
   echo "               use synthetic IDs in tests/, keep personal IPs out), then re-run:" >&2
   echo "                 python3 scripts/pii-check.py" >&2
   exit 1
@@ -147,5 +178,5 @@ fi
 echo
 echo "[sync-from-pi] Pull & PII check PASSED. Next steps:"
 echo "  1. Review 'git diff' carefully (ensure zero personal nicknames/group names/real IDs)."
-echo "  2. Run unit tests: python3 -m unittest discover -s tests -v"
+echo "  2. Run unit tests: python3 -W error::ResourceWarning -m unittest discover -s tests -v"
 echo "  3. Commit and push to origin/main."

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>SamplePeer</title></head>
+<body>
+  <!-- Left sidebar: search input + native [data-e2e="conversation-item"] anchors -->
+  <aside id="left-sidebar">
+    <input class="semi-input" placeholder="搜索" />
+    <div class="left-scroll-container" style="overflow-y:scroll;height:660px;width:303px;">
+      <div data-e2e="conversation-item">
+        <div>SamplePeer</div>
+        <div class="commonStreakstreakContainer"><span class="commonStreaknormalText">42</span></div>
+        <div>14:20</div>
+        <div>最新一条消息预览</div>
+        <span class="semi-badge-count">3</span>
+      </div>
+      <div data-e2e="conversation-item">
+        <div>SampleGroupChat</div>
+        <div>昨天 21:00</div>
+        <div>群消息摘要</div>
+        <span class="ConversationItemUnReadCountmutedUnreadBadge"></span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Right message list: column-reverse, index 0 = newest -->
+  <main id="chat-main">
+    <div class="message-list-scroller" style="display:flex;flex-direction:column-reverse;overflow-y:auto;">
+      <!-- Box 0 (newest): Failed self message with red exclamation retry status -->
+      <div class="msg-box" data-box-role="failed-self">
+        <div class="MessageBoxContentSidewrapper">
+          <span class="ContentSideSendStatusretry" aria-label="发送失败，点击重发">!</span>
+        </div>
+        <div data-e2e="msg-item-content">发送受限测试</div>
+        <img class="avatar" alt="我" />
+      </div>
+      <!-- Box 1: Delivered self message -->
+      <div class="msg-box" data-box-role="delivered-self">
+        <div class="MessageBoxContentSidewrapper">
+          <span class="ContentSideSendStatussended">已送达</span>
+        </div>
+        <div data-e2e="msg-item-content">
+          <div data-e2e="msg-item-reference" role="group" aria-label="引用消息，右键定位原文">SamplePeer: 周末一起看展吗</div>
+          <div>好的没问题</div>
+        </div>
+        <img class="avatar" alt="我" />
+      </div>
+      <!-- Box 2 (oldest): Peer message (Live Bug 8: isMyMessage=true on peer, isFromMe=false!) -->
+      <div class="msg-box" data-box-role="peer">
+        <img class="avatar" alt="SamplePeer" />
+        <div data-e2e="msg-item-content">周末一起看展吗</div>
+      </div>
+    </div>
+
+    <div data-e2e="msg-input">
+      <div class="zone-container editor-kit-container messageEditorinputArea"
+           contenteditable="true"
+           data-slate-editor="true"></div>
+      <input type="file" accept="image/*" style="display:none;" />
+    </div>
+  </main>
+
+  <div class="semi-toast" role="alert">对方未关注你，回复前最多发送1条消息</div>
+</body>
+</html>

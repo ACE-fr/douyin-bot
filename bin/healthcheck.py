@@ -1,25 +1,27 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """
 healthcheck.py — 超轻量纯 CDP 综合健康检查（零 Playwright 开销，<300ms）
 优先检查 chat Tab 登录态与页面状态，保持全部 JSON 输出字段向后兼容。
 仅在显式传 --check-ip 时才临时查浏览器出口 IP。
+零 shell=True；跨平台安全探测温度/内存（缺失时回退 /sys/class/thermal 或 null）。
 """
+from __future__ import annotations
+
 import argparse
 import json
-import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
 _BIN_DIR = Path(__file__).resolve().parent
-if str(_BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(_BIN_DIR))
+_REPO_ROOT = _BIN_DIR.parent
+for _p in (str(_REPO_ROOT), str(_BIN_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import douyin_cdp as cdpmod  # noqa: E402
-
-
-def run(cmd: str) -> str:
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+from douyin_bot.runtime import config as runtime_config  # noqa: E402
 
 
 def select_check_tab(pages):
@@ -40,6 +42,7 @@ def main() -> None:
     parser.add_argument("--ensure-chat", action="store_true", default=False, help="缺少 /chat Tab 时自动补建并等待就绪")
     args = parser.parse_args()
 
+    mem_info = runtime_config.probe_memory(human=True)
     result = {
         "ok": False,
         "cdp_version": None,
@@ -54,10 +57,10 @@ def main() -> None:
         "tab_count_after": None,
         "tabs": [],
         "error": None,
-        "temp": run("vcgencmd measure_temp 2>/dev/null || true"),
-        "throttled": run("vcgencmd get_throttled 2>/dev/null || true"),
-        "mem": run("free -h 2>/dev/null | awk 'NR==2{print $3\"/\"$2\" (avail \"$7\")\"}' || true"),
-        "swap": run("free -h 2>/dev/null | awk 'NR==3{print $3\"/\"$2}' || true"),
+        "temp": runtime_config.probe_temperature(),
+        "throttled": runtime_config.probe_throttled(),
+        "mem": mem_info.get("mem"),
+        "swap": mem_info.get("swap"),
     }
 
     try:
@@ -88,11 +91,13 @@ def main() -> None:
                 result["logged_in"] = cdpmod.check_login_cookies(cdp, retry_delay=0.4, fail_open=None)
 
                 try:
-                    info = cdp.eval_js("""(() => ({
-                        url: location.href,
-                        title: Array.from(String(document.title || '')).slice(0, 80).join(''),
-                        webdriver: navigator.webdriver,
-                    }))()""") or {}
+                    info = cdp.eval_js(
+                        """(() => ({
+                            url: location.href,
+                            title: Array.from(String(document.title || '')).slice(0, 80).join(''),
+                            webdriver: navigator.webdriver,
+                        }))()"""
+                    ) or {}
                 except Exception:
                     info = {}
                 result["douyin_url"] = info.get("url") or tab.get("url")
@@ -107,7 +112,6 @@ def main() -> None:
                 res = cdpmod.browser_cdp_call("Target.createTarget", {"url": "https://ipinfo.io/ip"})
                 ip_tid = res.get("targetId")
                 if ip_tid:
-                    import time
                     time.sleep(1.8)
                     for t in cdpmod.list_page_tabs():
                         if t.get("id") == ip_tid and t.get("webSocketDebuggerUrl"):

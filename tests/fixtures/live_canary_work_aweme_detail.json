@@ -1,0 +1,81 @@
+{
+  "status_code": 0,
+  "aweme_detail": {
+    "aweme_id": "7000000000000000069",
+    "group_id": "7000000000000000069",
+    "aweme_type": 0,
+    "desc": "[sanitized desc]",
+    "create_time": 1735000000,
+    "duration": 64667,
+    "user_digged": 0,
+    "collect_stat": 0,
+    "author": {
+      "uid": "10000001",
+      "sec_uid": "MS4wLjABAAAA_SANITIZED",
+      "nickname": "SampleAuthor",
+      "short_id": "10000001",
+      "unique_id": "sample_account",
+      "signature": "Sample bio",
+      "follow_status": 0,
+      "follower_count": 12000,
+      "following_count": 120,
+      "avatar_thumb": {
+        "url_list": [
+          "https://example.invalid/sanitized"
+        ]
+      }
+    },
+    "statistics": {
+      "admire_count": 0,
+      "aweme_id": "7000000000000000069",
+      "collect_count": 230,
+      "comment_count": 90,
+      "digg_count": 1947,
+      "play_count": 0,
+      "recommend_count": 52,
+      "share_count": 119
+    },
+    "status": {
+      "allow_friend_recommend": false,
+      "allow_friend_recommend_guide": true,
+      "allow_self_recommend_to_friend": true,
+      "allow_share": true,
+      "aweme_id": "7000000000000000069",
+      "enable_soft_delete": 0,
+      "in_reviewing": false,
+      "is_delete": false,
+      "is_prohibited": false,
+      "listen_video_status": 2,
+      "part_see": 0,
+      "private_status": 0,
+      "review_result": {
+        "review_status": 0
+      }
+    },
+    "aweme_control": {
+      "can_comment": true,
+      "can_forward": true,
+      "can_share": true,
+      "can_show_comment": true
+    },
+    "comment_permission_info": {
+      "can_comment": true,
+      "comment_permission_status": 0,
+      "item_detail_entry": false,
+      "press_entry": false,
+      "toast_guide": false
+    },
+    "video": {
+      "duration": 64667,
+      "width": 3840,
+      "height": 2160,
+      "play_addr": {
+        "url_list": [
+          "https://example.invalid/sanitized"
+        ]
+      }
+    },
+    "chapter_list": [],
+    "images": []
+  }
+}

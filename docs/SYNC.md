@@ -11,8 +11,8 @@
 
 | 位置 | 角色 | 可包含内容 | 严禁包含 / 严禁操作 |
 | :--- | :--- | :--- | :--- |
-| **公开 GitHub 仓库（`douyin-bot`）** | 脱敏代码唯一主源（Source of Truth） | `bin/`、`tests/`、`config/*.example`、`config/chromium-flags.txt`、`scripts/`、`docs/`、`README.md` | 任何真实 IP、本机用户名、个人昵称/群名、真实 19 位 `aweme_id`、Cookie、密钥、树莓派旧 `.git` 历史 |
-| **树莓派运行目录（`/opt/seestars` + `/var/lib/seestars`）** | 线上生产运行环境 | 代码副本、本地回滚用 `.git`、`venv/`、本地手顺文档；`/var/lib/seestars/` 下保存 `send.env` 与 `state.db` | **严禁**直接在树莓派给 `/opt/seestars` 绑定公开 GitHub remote 并裸 `git push` |
+| **公开 GitHub 仓库（`douyin-bot`）** | 脱敏代码唯一主源（Source of Truth） | `douyin_bot/`、`pyproject.toml`、`bin/`、`tests/`（含 `tests/fixtures/` 脱敏夹具）、`config/*.example`、`config/chromium-flags.*.txt`、`scripts/`、`docs/`、`README.md` | 任何真实 IP、本机用户名、个人昵称/群名、真实 19 位 `aweme_id`、Cookie、密钥、树莓派旧 `.git` 历史 |
+| **树莓派运行目录（`/opt/seestars` + `~/.local/share/douyin-bot`）** | 线上生产运行环境 | 代码副本、本地回滚用 `.git`、`venv/`、本地手顺文档；状态目录（推荐 `~/.local/share/douyin-bot/`，兼容旧 `/var/lib/seestars/`）下保存 `send.env` 与 `state.db` | **严禁**直接在树莓派给 `/opt/seestars` 绑定公开 GitHub remote 并裸 `git push` |
 | **私有本地运维工作区（仓库外独立目录）** | 个人装机笔记、连接信息、操作日志 | Tailscale/局域网 IP、硬件装机日志、个人交接文档（仍不存明文密码/Cookie） | **严禁**合并进 `douyin-bot` 或推送到公开仓库 |
 
 ---
@@ -21,13 +21,15 @@
 
 | 路径 | 本地 `douyin-bot` → 树莓派 (`sync-to-pi.sh`) | 树莓派 → 本地 `douyin-bot` (`sync-from-pi.sh`) | 说明 |
 | :--- | :---: | :---: | :--- |
-| `bin/*.py`, `bin/*.sh`, `bin/xdg-open` | 同步 | 同步（仅 `git archive HEAD`） | 核心工具代码 |
-| `tests/test_*.py` | 同步 | 同步（需复核全部使用合成测试 ID/通用文案） | 离线单测 |
-| `requirements.txt` | 同步 | 手动按需更新 | Python 依赖清单 |
-| `config/chromium-flags.txt` | 默认跳过（加 `--with-config` 才覆盖） | 默认跳过（加 `--with-config` 才拉取） | 保护树莓派针对具体硬件的调优参数 |
+| `douyin_bot/**`（含 `runtime/`、`adapters/`、`js/`、`features/`） | 同步 | 同步（仅 `git archive HEAD`） | 分层核心包与 JS 契约资产 |
+| `pyproject.toml`, `requirements.txt` | 同步 | 手动按需更新 | 包元数据与 Python 依赖清单 |
+| `bin/*.py`, `bin/*.sh`, `bin/xdg-open` | 同步 | 同步（仅 `git archive HEAD`） | 纯路由主 CLI、薄门面与运维脚本 |
+| `tests/test_*.py`, `tests/fixtures/*` | 同步 | 同步（需复核全部使用合成测试 ID/通用文案） | 离线单测与脱敏 DOM/XHR 夹具 |
+| `scripts/migrate-pi5.sh` | 同步 | 手动按需更新 | 树莓派状态目录零停机迁移脚本（默认 dry-run） |
+| `config/chromium-flags.linux.txt`, `config/chromium-flags.rpi5.txt`, `config/chromium-flags.txt` | 默认跳过（加 `--with-config` 才覆盖） | 默认跳过（加 `--with-config` 才拉取） | 通用 Linux 与树莓派 5 专用 Chromium 调优参数 |
 | `config/send.env.example` | 不同步 | 不同步 | 仅作为模板留在仓库 |
-| `/var/lib/seestars/send.env` | **永不同步** | **永不同步** | 含 `SEESTARS_ALLOW_SEND`、`DOUYIN_SELF_NICKNAME` 等私密运行配置 |
-| `/var/lib/seestars/state.db*`, `*.lock`, `backups/` | **永不同步** | **永不同步** | 运行态幂等账本与锁文件 |
+| `~/.local/share/douyin-bot/send.env`（及旧 `/var/lib/seestars/send.env`） | **永不同步** | **永不同步** | 含 `DOUYIN_BOT_ALLOW_SEND`、`DOUYIN_BOT_SELF_NICKNAME` 等私密运行配置 |
+| `~/.local/share/douyin-bot/state.db*`（及旧 `/var/lib/seestars/state.db*`）, `*.lock`, `backups/` | **永不同步** | **永不同步** | 运行态幂等账本与锁文件 |
 | `/var/lib/douyin-browser/profile/` | **永不同步** | **永不同步** | 浏览器登录态与 Cookie |
 | `/opt/seestars/venv/`, `.git/`, `*.bak*`, `README-douyin-ctl.md` | **永不同步** | **永不同步** | 树莓派私有环境与含真实群名示例的本地速查 |
 
@@ -59,21 +61,30 @@ re:your_campus_ip_prefix\.
 
 以后每次执行 `python3 scripts/pii-check.py` 或 `scripts/sync-from-pi.sh --apply` 都会自动按此表拦截。
 
-### 3.3 树莓派运行环境前置项（一次性补齐）
+### 3.3 树莓派运行环境前置项与状态目录迁移（一次性补齐）
 
-公开仓库代码通过环境变量读取默认评论查重昵称（不硬编码在代码中）。在向树莓派部署脱敏代码前，请先在树莓派确认 `/var/lib/seestars/send.env` 包含：
+公开仓库代码通过环境变量读取默认评论查重昵称（不硬编码在代码中），并采用 `DOUYIN_BOT_*` 与 `~/.local/share/douyin-bot/` 作为默认规范（仍只读兼容旧 `SEESTARS_*` / `DOUYIN_SELF_NICKNAME` / `/var/lib/seestars`）。在向树莓派部署脱敏代码前，请先确认 `send.env` 包含：
 
 ```bash
-SEESTARS_ALLOW_SEND=1
-DOUYIN_SELF_NICKNAME=<你的抖音昵称或独特子串>
+DOUYIN_BOT_ALLOW_SEND=1
+DOUYIN_BOT_SELF_NICKNAME=<你的抖音昵称或独特子串>
 # 可选：附加敏感外发拦截正则（如本机出口 IP 前缀）
-# SEESTARS_EXTRA_SENSITIVE_REGEX=
+# DOUYIN_BOT_EXTRA_SENSITIVE_REGEX=
 # 可选：覆盖防失控写操作熔断高阈值（完整列表见 config/send.env.example，设 0 关闭单桶）
-# SEESTARS_FUSE_LIKE_24H=80
-# SEESTARS_FUSE_SHARE_24H=30
+# DOUYIN_BOT_FUSE_LIKE_24H=80
+# DOUYIN_BOT_FUSE_SHARE_24H=30
+# DOUYIN_BOT_FUSE_CHAT_1H=60
 ```
 
-`scripts/sync-to-pi.sh` 会在 `--apply` 前自动检查远端 `send.env` 是否已配置 `DOUYIN_SELF_NICKNAME`（只判断键是否存在，不回显值），未配置时默认拒绝覆盖，防止评论查重静默失效。首次登录抖音后建议在树莓派执行一次 `/opt/seestars/bin/douyin-ctl.py account bind` 绑定账号指纹锁。
+如需将旧树莓派 `/var/lib/seestars/{state.db,send.env}` 零停机迁移至 `~/.local/share/douyin-bot/`（自动做 WAL 一致性备份并将 `SEESTARS_*` 转为 `DOUYIN_BOT_*`），在树莓派执行：
+
+```bash
+# 先 dry-run 预览，确认无误再 --apply
+/opt/seestars/scripts/migrate-pi5.sh
+/opt/seestars/scripts/migrate-pi5.sh --apply
+```
+
+`scripts/sync-to-pi.sh` 会在 `--apply` 前自动检查远端 `send.env` 是否已配置 `DOUYIN_BOT_SELF_NICKNAME`（或兼容旧键 `DOUYIN_SELF_NICKNAME`，仅判断键是否存在，不回显值），未配置时默认拒绝覆盖，防止评论查重静默失效。首次登录抖音后建议在树莓派执行一次 `/opt/seestars/bin/douyin-ctl.py account bind` 绑定账号指纹锁。
 
 ---
 
@@ -91,7 +102,11 @@ python3 -m unittest discover -s tests -v
 ./scripts/sync-to-pi.sh --apply --commit-remote
 ```
 
-- 如需同时下发新的 `config/chromium-flags.txt`，追加 `--with-config`（下发后按需在树莓派 `sudo systemctl restart douyin-chromium.service`）。
+- 如需同时下发新的 `config/chromium-flags.linux.txt` / `config/chromium-flags.rpi5.txt`（及 `config/chromium-flags.txt`），追加 `--with-config`（下发后按需在树莓派 `sudo systemctl restart douyin-chromium.service`）。
+- 部署完成后建议在树莓派执行只读契约巡检，快速确认前端无 DOM/XHR 漂移：
+  ```bash
+  /opt/seestars/bin/douyin-ctl.py canary --suite core
+  ```
 - 若树莓派部署后发现异常，可直接在树莓派利用 `--commit-remote` 留下的本地检查点一键回滚：
   ```bash
   git -C /opt/seestars log -n 5 --oneline

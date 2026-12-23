@@ -13,7 +13,7 @@
 | 节点 | 核心职责 | 严禁越界 |
 | :--- | :--- | :--- |
 | **云端 Meta Muse VM** | 意图规划、原生长期记忆、节奏调度、VLM 图像/拼图视觉理解、音频转写理解、主动向用户汇报与告警 | 不在本地维护与原生记忆平行的重型自定义记忆文件树；不绕过任何安全闸或强行并发 |
-| **本地 4GB Raspberry Pi 5（`/opt/seestars`）** | 持有 Wayland Chromium 登录态（`127.0.0.1:9222`）、执行零常驻原生 CDP CLI（`douyin-ctl.py`）、维护 SQLite 账本与安全闸（`/var/lib/seestars/state.db`、`send.env`）、按需短时调用 `ffmpeg` 合成拼图或提取单声道音轨 | **绝不**安装或常驻 Playwright 守护进程、Node.js、Whisper/本地 AI 模型、HTTP API 服务或 MCP Server |
+| **本地 4GB Raspberry Pi 5（`/opt/seestars`）** | 持有 Wayland Chromium 登录态（`127.0.0.1:9222`）、执行零常驻原生 CDP CLI（`douyin-ctl.py` + `douyin_bot/` 包）、维护 SQLite 账本与安全闸（默认 `~/.local/share/douyin-bot/state.db`、`send.env`，只读兼容旧 `/var/lib/seestars`）、按需短时调用 `ffmpeg` 合成拼图或提取单声道音轨 | **绝不**安装或常驻 Playwright 守护进程、Node.js、Whisper/本地 AI 模型、HTTP API 服务或 MCP Server |
 
 ### 1.2 硬性运行规则
 
@@ -32,7 +32,10 @@
 4. **双 Tab 硬隔离与资源停泊**：
    - `chat` Tab 专守 `/chat`，`work` Tab 专司浏览/阅读/互动，默认完成后自动停播静音并停泊至 `about:blank` 释放内存。
    - 仅当准备对同一作品紧接着互动时使用 `read --keep-page` + `engage --reuse-if-loaded`；任务链收尾务必确保已停泊（不确定时补一次 `park-work`）。
-5. **路径与端点环境变量**（Pi 侧按需覆盖）：`SEESTARS_STATE_DIR`（默认 `/var/lib/seestars`）、`SEESTARS_BIN_DIR`、`SEESTARS_TMP_DIR`（默认 `/tmp/douyin-read`）、`SEESTARS_CDP_HTTP`（默认 `http://127.0.0.1:9222`）、`SEESTARS_LOCKFILE`。
+5. **路径与端点环境变量**（Pi 侧按需覆盖；优先 `DOUYIN_BOT_*`，只读兼容旧 `SEESTARS_*`）：`DOUYIN_BOT_STATE_DIR`（默认 `~/.local/share/douyin-bot`，旧 `/var/lib/seestars` 仍可回退）、`DOUYIN_BOT_BIN_DIR`、`DOUYIN_BOT_TMP_DIR`（默认 `<system_tmp>/douyin-bot`）、`DOUYIN_BOT_CDP_HTTP`（默认 `http://127.0.0.1:9222`）、`DOUYIN_BOT_LOCKFILE`、`DOUYIN_BOT_CHROMIUM_SERVICE`。
+6. **Agent 写操作确定性 `--task-id` 强制规范**：
+   - Muse 发起任何真实写操作（包含 `say`、`reply --send`、`comment --send`、`like --send`、`favorite --send`、`comment-like --send`、`follow --send`、`share --send`、`engage --send`）时，**必须显式传入本次任务唯一且可复现的 `--task-id <id>`**（例如 `chat_20261223_001`），以便在 SSH 抖动或重试时触发 SQLite `douyin_actions` 5 态账本的跨重试严格幂等保护。
+   - 若交互式人工 CLI 省略 `say` / `reply` 的 `--task-id`，工具会自动生成 `auto_<uuid>` 单次审计键入账（不跨调用合并，避免重复发相同短语被误拦截），因此自动化重试链路必须由 Muse 自己传入确定性 `--task-id`。
 
 ---
 
@@ -72,11 +75,11 @@
      ```bash
      douyin-ctl.py comments 7000000000000000001 --limit 20 --with-replies
      ```
-5. **受控回复与作品互动**（全部写操作均受白名单、`send.env` 与三层安全护栏保护）：
+5. **受控回复与作品互动**（全部写操作均受白名单、`send.env`、5 态账本与三层安全护栏保护；Muse 调用 `say`/`reply --send` 必须带确定性 `--task-id`）：
    ```bash
    # 聊天发送（支持引用、群聊艾特、发图；如需先演练用 reply --chat ...）
-   douyin-ctl.py say "示例群聊" "这个切入点很有意思" --quote last_other --mention "示例好友"
-   douyin-ctl.py say "示例好友" --image /tmp/demo.png
+   douyin-ctl.py say "示例群聊" "这个切入点很有意思" --quote last_other --mention "示例好友" --task-id chat_001
+   douyin-ctl.py say "示例好友" --image /tmp/demo.png --task-id chat_img_001
 
    # 气泡表情回应 / 撤回本人消息（默认 dry-run，显式 --send 才点击）
    douyin-ctl.py chat-react "示例群聊" --target last_other --emoji 微笑 --send
@@ -85,6 +88,7 @@
    # 同作品一次加载串行赞/藏/评（若刚执行过 read --keep-page，可加 --reuse-if-loaded）
    douyin-ctl.py engage 7000000000000000001 --like --favorite --comment "很有启发" --task-id eng_001 --send
    ```
+   > 私信防假阳性说明：`say` / `reply --send` 会按 `text` / `image` / `image_text` 三模态核验输入框清空、IM 二进制 Protobuf HTTP 200、送达气泡及无红叹号/拒发 Toast。若同时传 `--image` 与文本且图片已确认但文本未验真，账本记为 `UNKNOWN_NEED_AUDIT`（`detail` 含 `image_confirmed_text_unverified`，退出码 `6`），**严禁原样重跑图文命令以免重复发图**，应先 `read-chat` 核实后按需仅补发纯文本。
 
 ### 2.2 轨道 B：低频人类式浏览与按情境分享
 
@@ -118,7 +122,7 @@
      douyin-ctl.py share 7000000000000000001 --to "示例好友" --note "顺手分享给你看看" --task-id share_001 --timeout 45 --heartbeat 5 --send
      ```
      > 附言说明：抖音网页版分享悬浮窗本身不含附言输入框；当传入 `--note` 且作品卡片在 `work` Tab 确认送达（`CONFIRMED`，校验 `imapi.douyin.com` HTTP 200 / 按钮翻转为「捎句话」/ 浮层 Toast「分享成功」）后，工具会自动停泊 `work` Tab 并切至专用 `/chat` Tab 向同一白名单收件人补发附言（独立 `share_note` 账本防重 + `chat_send` 写熔断保护，`note_applied: true, note_via: "chat_followup"`；卡片未确认时绝不补发附言，无需再手动补一条 `say`）。
-   - **渠道 2 — 抖音会话内文字链接**：`douyin-ctl.py say "示例群聊" "刚刷到一条挺有意思的 https://www.douyin.com/video/7000000000000000001"`。
+   - **渠道 2 — 抖音会话内文字链接**：`douyin-ctl.py say "示例群聊" "刚刷到一条挺有意思的 https://www.douyin.com/video/7000000000000000001" --task-id share_txt_001`。
    - **渠道 3 — 云端 Muse 直接告知用户**：不触发任何抖音写接口，直接用 Muse 消息向用户总结看点并附原链接。
 
 ### 2.3 管理与安全护栏命令
@@ -128,6 +132,7 @@
 | **账号指纹锁** | `douyin-ctl.py account status \| bind \| reset` | 仅存 SHA-256 哈希与脱敏预览；首次登录后执行 `bind`，写操作前自动校验防误登串号 |
 | **状态机与白名单** | `douyin-ctl.py fsm show`<br>`douyin-ctl.py fsm pause [reason]` / `resume [reason]`<br>`douyin-ctl.py fsm clear-cooldown`<br>`douyin-ctl.py fsm allow-chat "示例群聊"` | `show` 汇总 `patrol_state`、`allowed_chats`、`account_lock`、`cooldown` 与近期 `events`；非经用户确认勿随意 `resume`、`clear-cooldown` 或扩充白名单 |
 | **Tab 自愈与停泊** | `douyin-ctl.py ensure-chat`<br>`douyin-ctl.py park-work` | 恢复 `/chat` 水合态；将 `work` Tab 停泊回 `about:blank` 并切回 `chat` 前台 |
+| **前端契约只读巡检（Canary）** | `douyin-ctl.py canary --suite core [--sample-aweme 7000000000000000001]`<br>`douyin-ctl.py canary --suite all --dump-sanitized-fixture /tmp/fx` | 零写操作校验 `/chat` 锚点、通用编辑器、热榜、推荐流与作品详情的 DOM/Fiber/XHR 契约健康度；出现漂移时可导出脱敏夹具排障 |
 
 ---
 
@@ -138,9 +143,9 @@
 | **`0`** | 成功（`CONFIRMED` / 远端已生效 `already` 零点击 / `dry-run` 通过 / 查重跳过） | 正常继续；如本步 `scp` 了 `storyboard` 或 `audio` 临时文件，阅后立即删除云端副本。 |
 | **`2`** | 参数非法、拒绝 `/chat` 作品操作或命中敏感信息拦截 | **严禁原样重试**。检查参数完整性（如 `--send` 必填 `--task-id`）或清理文本中的内网 IP、本机路径、密钥与敏感词后再决定是否重发。 |
 | **`3`** | 验证码 / 安全验证 / 登录失效 / `PAUSED_FOR_HUMAN` | **立即中止本轮所有抖音读写任务，绝不尝试绕过或重试！** 立刻通知用户并附上下方临时 VNC 人工恢复指引。 |
-| **`4`** | 明确失败（`FAILED_DEFINITE`：作品不可见、URL 漂移、元素遮挡、状态 `unclear`、接口拒发） | 检查 `error_category`、`human_message`、`retryable`、`toast_text` 与 `rate_limited`：<br>• 若 `rate_limited=true`：已自动进入退避冷却（15m → 1h → 6h），立刻停止本轮写入。<br>• 若返回 `diag_screenshot`：可按需 `scp` 该小图到云端 VLM 识别弹窗/DOM 变化（阅后删除），切勿盲目循环重试。<br>• 若为明确业务限制（如 `3002123` 作者限评、`favorite_unsupported_on_article`）：直接放弃。 |
-| **`5`** | 安全闸或幂等账本拦截（零点击） | 按 `error` / `blocked_by` 分支处理，**绝不绕过**：<br>• `account_mismatch` → **立即告警用户并停止所有写操作**，等待用户确认登录账号。<br>• `rate_limit_cooldown_active`（`rate_limit_cooldown:*`）→ 严格等待至 `cooldown.retry_after`（剩余 `cooldown_remaining_sec` 秒），切勿擅自 `fsm clear-cooldown`。<br>• `write_fuse_tripped` → 已达高阈值防失控写熔断上限（`SEESTARS_FUSE_*`），停止同桶写入并提醒用户核查。<br>• `SEESTARS_ALLOW_SEND!=1` / 非白名单会话 / 账本锁住 → 尊重门禁，停止写入。 |
-| **`6`** | `UNKNOWN_NEED_AUDIT`（提交状态未决） | **严禁自动重试！** 必须先调用只读命令（`comments` / `read` / `read-chat`）确认远端是否已生效；仅在只读审计证实未生效时，才允许使用相同 `--task-id` 显式加 `--audit-retry` 补发一次。 |
+| **`4`** | 明确失败（`FAILED_DEFINITE`：作品不可见、URL 漂移、元素遮挡、状态 `unclear`、接口拒发、私信红叹号或拒发 Toast） | 检查 `error_category`、`human_message`、`retryable`、`toast_text` 与 `rate_limited`：<br>• 若 `rate_limited=true`：已自动进入退避冷却（15m → 1h → 6h），立刻停止本轮写入。<br>• 若返回 `diag_screenshot`：可按需 `scp` 该小图到云端 VLM 识别弹窗/DOM 变化（阅后删除），切勿盲目循环重试。<br>• 若为明确业务限制（如 `3002123` 作者限评、对方未关注限发、`favorite_unsupported_on_article`）：直接放弃（绝不误当成验证码退出码 `3`）。 |
+| **`5`** | 安全闸拦截（零点击） | 按 `error` / `blocked_by` 分支处理，**绝不绕过**：<br>• `account_mismatch` → **立即告警用户并停止所有写操作**，等待用户确认登录账号。<br>• `rate_limit_cooldown_active`（`rate_limit_cooldown:*`）→ 严格等待至 `cooldown.retry_after`（剩余 `cooldown_remaining_sec` 秒），切勿擅自 `fsm clear-cooldown`。<br>• `write_fuse_tripped` → 已达高阈值防失控写熔断上限（`DOUYIN_BOT_FUSE_*` / `SEESTARS_FUSE_*`），停止同桶写入并提醒用户核查。<br>• `ALLOW_SEND!=1` / 非白名单会话 → 尊重门禁，停止写入。 |
+| **`6`** | `UNKNOWN_NEED_AUDIT`（提交状态未决或账本待审计阻塞） | **严禁自动重试！** 必须先调用只读命令（`comments` / `read` / `read-chat`）确认远端是否已生效：<br>• 若 `detail` 含 `image_confirmed_text_unverified`（图文并传图片已送达、文本未验真），**严禁重跑带 `--image` 的命令**，确认后按需改用新 `--task-id` 仅补发纯文本。<br>• 仅在只读审计证实远端确未生效时，才允许使用相同 `--task-id` 显式加 `--audit-retry` 补发一次。 |
 | **`75`** | 并发忙锁或等锁超时（`run-with-lock.sh`） | 说明另一条任务正在占用 CDP 锁（`stdout` 含 `lock_busy` JSON）。跳过本步或稍后退避重试，**禁止**强加 `--no-lock` 并发执行写操作。 |
 
 > 若出现退出码 `1`（SSH 断连或未捕获运行时异常），先检查网络与 `status`，最多轻度退避重试一次，仍异常则汇报用户。

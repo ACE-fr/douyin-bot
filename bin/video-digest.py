@@ -1,4 +1,4 @@
-#!/opt/seestars/venv/bin/python
+#!/usr/bin/env python3
 """
 video-digest.py — 低耗读取分享视频文案/前排热评，可选 ffmpeg 均匀抽 1-6 帧（480px JPEG）
 双 Tab 隔离：强制使用 work Tab，绝不触碰 /chat；结束后自动停播并停泊 about:blank，切回 chat Tab 前台。
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -17,20 +16,44 @@ import time
 from pathlib import Path
 
 _BIN_DIR = Path(__file__).resolve().parent
-if str(_BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(_BIN_DIR))
+_REPO_ROOT = _BIN_DIR.parent
+for _p in (str(_REPO_ROOT), str(_BIN_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import douyin_cdp as cdpmod  # noqa: E402
 
 CDP_HTTP = cdpmod.CDP_HTTP
 WORK_PARK_URL = cdpmod.WORK_PARK_URL
-FRAME_DIR = (
-    cdpmod.TMP_DIR / "seestars-frames"
-    if (os.environ.get("SEESTARS_TMP_DIR") or "").strip()
-    else Path("/tmp/seestars-frames")
-)
+FRAME_DIR = cdpmod.TMP_DIR / "frames"
 
 is_chat_url = cdpmod.is_chat_url
+
+_DIGEST_PROBE_JS = """(() => {
+    // Immediately pause & mute so CPU stays cool and autoplay cannot drift
+    const media = [...document.querySelectorAll('video,audio')];
+    let videoSrc = '';
+    for (const m of media) {
+        try { m.pause(); m.muted = true; } catch(e){}
+        if (m.tagName === 'VIDEO' && !videoSrc && (m.currentSrc || m.src) && !(m.currentSrc || m.src).startsWith('blob:')) {
+            videoSrc = m.currentSrc || m.src;
+        }
+    }
+    const descEl = document.querySelector('[data-e2e="detail-video-info"], h1');
+    const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
+    const comments = [...document.querySelectorAll('[data-e2e="comment-item"]')]
+        .slice(0, 8)
+        .map(c => (c.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 140))
+        .filter(Boolean);
+    return {
+        title: document.title || '',
+        url: location.href,
+        desc: descEl ? descEl.innerText.trim().slice(0, 400) : '',
+        author: authorEl ? authorEl.innerText.trim().slice(0, 80) : '',
+        videoSrc,
+        top_comments: comments
+    };
+})()"""
 
 
 def main() -> None:
@@ -58,7 +81,7 @@ def main() -> None:
             owner="video-digest",
             lock_wait=float(args.lock_wait),
             lock_timeout=float(args.lock_timeout),
-            env_flag="DOUYIN_DIGEST_LOCKED",
+            env_flag="DOUYIN_BOT_LOCKED",
         )
 
     page = cdpmod.get_work_tab()
@@ -75,40 +98,13 @@ def main() -> None:
     )
     try:
         cdp.bring_to_front()
-        cdp.call("Page.navigate", {"url": target_url}, timeout=15.0)
+        cdp.navigate(target_url, timeout=15.0)
         time.sleep(1.5)
 
         meta: dict = {}
         dl = time.time() + 8.0
         while True:
-            meta = cdp.eval_js(
-                """(() => {
-                    // Immediately pause & mute so Pi CPU stays cool and autoplay cannot drift
-                    const media = [...document.querySelectorAll('video,audio')];
-                    let videoSrc = '';
-                    for (const m of media) {
-                        try { m.pause(); m.muted = true; } catch(e){}
-                        if (m.tagName === 'VIDEO' && !videoSrc && (m.currentSrc || m.src) && !(m.currentSrc || m.src).startsWith('blob:')) {
-                            videoSrc = m.currentSrc || m.src;
-                        }
-                    }
-                    const descEl = document.querySelector('[data-e2e="detail-video-info"], h1');
-                    const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
-                    const comments = [...document.querySelectorAll('[data-e2e="comment-item"]')]
-                        .slice(0, 8)
-                        .map(c => (c.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 140))
-                        .filter(Boolean);
-                    return {
-                        title: document.title || '',
-                        url: location.href,
-                        desc: descEl ? descEl.innerText.trim().slice(0, 400) : '',
-                        author: authorEl ? authorEl.innerText.trim().slice(0, 80) : '',
-                        videoSrc,
-                        top_comments: comments
-                    };
-                })()""",
-                timeout=15.0,
-            ) or {}
+            meta = cdp.eval_js(_DIGEST_PROBE_JS, timeout=15.0) or {}
             title_s = str(meta.get("title") or "").strip()
             hydrated = bool(
                 meta.get("desc")

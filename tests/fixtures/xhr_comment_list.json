@@ -1,0 +1,43 @@
+{
+  "status_code": 0,
+  "status_msg": "",
+  "cursor": 20,
+  "has_more": 0,
+  "total": 2,
+  "comments": [
+    {
+      "cid": "7000000000000000101",
+      "aweme_id": "7000000000000000001",
+      "text": "这条视频拍得真好",
+      "user_digged": 0,
+      "digg_count": 12,
+      "user_buried": false,
+      "reply_comment_total": 1,
+      "reply_id": "0",
+      "create_time": 1735000100,
+      "status": 1,
+      "user": {
+        "uid": "10000002",
+        "sec_uid": "MS4wLjABAAAA_SYNTHETIC_SEC_UID_02",
+        "nickname": "SampleCommenter"
+      }
+    },
+    {
+      "cid": "7000000000000000102",
+      "aweme_id": "7000000000000000001",
+      "text": "同款机位太赞了",
+      "user_digged": 1,
+      "digg_count": 3,
+      "user_buried": false,
+      "reply_comment_total": 0,
+      "reply_id": "0",
+      "create_time": 1735000200,
+      "status": 1,
+      "user": {
+        "uid": "10000003",
+        "sec_uid": "MS4wLjABAAAA_SYNTHETIC_SEC_UID_03",
+        "nickname": "SampleViewer"
+      }
+    }
+  ]
+}

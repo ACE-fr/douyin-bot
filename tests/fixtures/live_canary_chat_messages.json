@@ -1,0 +1,59 @@
+{
+  "ok": true,
+  "degraded": false,
+  "degraded_via": null,
+  "title": "SampleConversation",
+  "total_boxes": 7,
+  "is_column_reverse": true,
+  "baseline_tail_msg_key": "7000000000000000001",
+  "baseline_self_count": 4,
+  "baseline_error_icon_count": 0,
+  "tail_msg": {
+    "box_idx": 0,
+    "msg_id": "7000000000000000001",
+    "server_id": "7000000000000000001",
+    "client_id": "00000000-0000-4000-8000-000000000001",
+    "msg_type": 7,
+    "is_from_me": true,
+    "is_from_me_source": "fiber",
+    "sender_id": "10000002",
+    "sender_dom": "",
+    "sender_fiber": "",
+    "avatar_alt": "",
+    "created_at": 1735000000000,
+    "time_dom": "",
+    "flight_status": 4,
+    "server_status": 0,
+    "is_delivered": true,
+    "is_sending": false,
+    "has_failed_icon": false,
+    "send_response_status": "0",
+    "send_response_check_code": "0",
+    "send_response_check_msg": "",
+    "kind": "text",
+    "text": "[sanitized text]",
+    "quoted": null,
+    "parsed_content": {
+      "text": "[sanitized text]",
+      "itemId": null,
+      "content_name": null,
+      "content_title": null,
+      "image_count": null
+    },
+    "rect": {
+      "x": 851.6,
+      "y": 564,
+      "width": 356.4,
+      "height": 40,
+      "top": 564,
+      "bottom": 604,
+      "left": 851.6,
+      "right": 1208
+    },
+    "center": {
+      "x": 1029.8,
+      "y": 584
+    },
+    "content_center_ratio": 0.744
+  }
+}

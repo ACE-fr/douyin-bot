@@ -1,0 +1,26 @@
+{
+  "status_code": 0,
+  "data": {
+    "active_time": "2026-12-22 18:00:00",
+    "word_list": [
+      {
+        "position": 1,
+        "word": "示例热点词条一",
+        "hot_value": 10240000,
+        "label": 3,
+        "group_id": "7000000000000000901",
+        "sentence_id": "7000000000000000902",
+        "video_count": 18
+      },
+      {
+        "position": 2,
+        "word": "示例热点词条二",
+        "hot_value": 8650000,
+        "label": 1,
+        "group_id": "7000000000000000903",
+        "sentence_id": "7000000000000000904",
+        "video_count": 9
+      }
+    ]
+  }
+}

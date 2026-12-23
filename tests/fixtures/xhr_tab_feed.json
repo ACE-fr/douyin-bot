@@ -1,0 +1,18 @@
+{
+  "status_code": 0,
+  "aweme_list": [
+    {
+      "aweme_id": "7000000000000000999",
+      "aweme_type": 101,
+      "cell_room": {
+        "room_id": "7000000000000000998"
+      },
+      "desc": "示例直播间条目（canary 必须跳过）"
+    },
+    {
+      "aweme_id": "7000000000000000002",
+      "aweme_type": 0,
+      "desc": "示例非直播公开视频"
+    }
+  ]
+}

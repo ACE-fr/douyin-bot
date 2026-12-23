@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""
+Unit tests for Phase 0 & Phase 1 `douyin_bot/runtime/` kernel, SQLite WAL & 6-table schema,
+DOUYIN_BOT_* config with SEESTARS_* stderr-only deprecation fallback, zero-Runtime.enable
+CDPClient.call_js_fn, 7-in-1 CDPNetworkTap, read-only safety/stop_playback, WriteWorkflowRunner,
+PII-gated sanitized fixture export, and ops/migration scripts.
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import contextlib
+import gc
+import importlib.util
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = REPO_ROOT / "bin"
+for _p in (str(REPO_ROOT), str(BIN_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from douyin_bot.runtime import (  # noqa: E402
+    cdp as rt_cdp,
+    config as rt_config,
+    db as rt_db,
+    diag as rt_diag,
+    guards as rt_guards,
+    io_contract as rt_io,
+    ledger as rt_ledger,
+    lock as rt_lock,
+    network as rt_network,
+    safety as rt_safety,
+    workflow as rt_workflow,
+)
+
+
+def _load_douyin_ctl():
+    ctl_path = BIN_DIR / "douyin-ctl.py"
+    spec = importlib.util.spec_from_file_location("douyin_ctl_runtime_core_test", str(ctl_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestPhase0ConfigAndProbes(unittest.TestCase):
+    def tearDown(self) -> None:
+        rt_config.reset_deprecation_warnings()
+
+    def test_read_env_primary_and_single_stderr_legacy_warning(self):
+        rt_config.reset_deprecation_warnings()
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+
+        # Legacy only -> returns legacy value and warns ONCE to stderr (stdout stays empty)
+        with patch.dict(os.environ, {"SEESTARS_STATE_DIR": "/tmp/legacy-state"}, clear=False):
+            os.environ.pop("DOUYIN_BOT_STATE_DIR", None)
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                v1 = rt_config._read_env("DOUYIN_BOT_STATE_DIR", legacy="SEESTARS_STATE_DIR", default="/default")
+                v2 = rt_config._read_env("DOUYIN_BOT_STATE_DIR", legacy="SEESTARS_STATE_DIR", default="/default")
+        self.assertEqual(v1, "/tmp/legacy-state")
+        self.assertEqual(v2, "/tmp/legacy-state")
+        self.assertEqual(out_buf.getvalue(), "")
+        warn_lines = [ln for ln in err_buf.getvalue().splitlines() if "DEPRECATED" in ln]
+        self.assertEqual(len(warn_lines), 1)
+        self.assertIn("SEESTARS_STATE_DIR", warn_lines[0])
+        self.assertIn("DOUYIN_BOT_STATE_DIR", warn_lines[0])
+
+        # Primary takes precedence with zero deprecation warning
+        rt_config.reset_deprecation_warnings()
+        err_buf2 = io.StringIO()
+        with patch.dict(
+            os.environ,
+            {
+                "DOUYIN_BOT_STATE_DIR": "/tmp/new-state",
+                "SEESTARS_STATE_DIR": "/tmp/legacy-state",
+            },
+            clear=False,
+        ):
+            with contextlib.redirect_stderr(err_buf2):
+                v_new = rt_config._read_env("DOUYIN_BOT_STATE_DIR", legacy="SEESTARS_STATE_DIR", default="/default")
+        self.assertEqual(v_new, "/tmp/new-state")
+        self.assertEqual(err_buf2.getvalue(), "")
+
+    def test_default_paths_use_douyin_bot_conventions(self):
+        env = os.environ.copy()
+        for k in list(env.keys()):
+            if k.startswith(("DOUYIN_BOT_", "SEESTARS_")):
+                env.pop(k, None)
+        code = (
+            f"import json, sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+            "from douyin_bot.runtime import config; "
+            "print(json.dumps({'state': str(config.STATE_DIR), 'tmp': str(config.TMP_DIR)}))"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        data = json.loads(proc.stdout.strip())
+        self.assertTrue(data["state"].endswith(".local/share/douyin-bot"))
+        self.assertEqual(data["tmp"], "/tmp/douyin-bot")
+
+    def test_douyin_bot_env_overrides_and_send_env_mirroring(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_file = Path(td) / "send.env"
+            env_file.write_text(
+                "DOUYIN_BOT_ALLOW_SEND=1\n"
+                "DOUYIN_BOT_SELF_NICKNAME=demo_author\n"
+                "DOUYIN_BOT_FUSE_LIKE_24H=12\n",
+                encoding="utf-8",
+            )
+            parsed = rt_config.load_send_env(env_file)
+            self.assertEqual(parsed["DOUYIN_BOT_ALLOW_SEND"], "1")
+            # Mirrored so unrefactored legacy bin/*.py callers work seamlessly
+            self.assertEqual(parsed["SEESTARS_ALLOW_SEND"], "1")
+            self.assertTrue(rt_config.is_send_allowed(env_file))
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DOUYIN_BOT_SELF_NICKNAME", None)
+                os.environ.pop("DOUYIN_SELF_NICKNAME", None)
+                self.assertEqual(rt_config.get_default_self_author(env_file), "demo_author")
+
+    def test_system_probes_zero_shell_true_and_safe_fallbacks(self):
+        import ast
+        hc_src = (BIN_DIR / "healthcheck.py").read_text(encoding="utf-8")
+        self.assertTrue(hc_src.startswith("#!/usr/bin/env python3\n"))
+        tree = ast.parse(hc_src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant):
+                        self.assertIsNot(kw.value.value, True)
+
+        with patch.object(rt_config.shutil, "which", return_value=None):
+            # Safe fallback when vcgencmd/free/systemctl are missing
+            self.assertIsNone(rt_config.probe_throttled())
+            mem = rt_config.probe_memory(human=True)
+            self.assertIn("mem", mem)
+            self.assertIn("swap", mem)
+
+        # When DOUYIN_BOT_CHROMIUM_SERVICE is unset, probe_chromium_status hits CDP /json/version directly
+        fake_resp = MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.read.return_value = json.dumps({"Browser": "Chrome/130.0"}).encode("utf-8")
+        with patch.object(rt_config.urllib.request, "urlopen", return_value=fake_resp) as m_open:
+            st = rt_config.probe_chromium_status(cdp_http="http://127.0.0.1:9222", service_name="")
+        self.assertTrue(st["active"])
+        self.assertEqual(st["source"], "cdp_http")
+        self.assertEqual(st["browser"], "Chrome/130.0")
+        m_open.assert_called_once()
+
+
+class TestPhase0SqliteSchemaWalAndEmptyStatus(unittest.TestCase):
+    def test_empty_db_initializes_all_6_tables_with_wal_and_busy_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "fresh" / "state.db"
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ResourceWarning)
+                rt_db.init_db(db_path)
+                with rt_db.open_db(db_path) as con:
+                    tables = {
+                        r[0]
+                        for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    self.assertTrue(rt_db.REQUIRED_TABLES.issubset(tables))
+                    jmode = str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                    self.assertEqual(jmode, "wal")
+                    bto = int(con.execute("PRAGMA busy_timeout").fetchone()[0])
+                    self.assertEqual(bto, 10000)
+                gc.collect()
+
+    def test_empty_db_runs_douyin_ctl_status_with_zero_errors(self):
+        ctl = _load_douyin_ctl()
+        parser = ctl.build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            fresh_db = Path(td) / "brand_new" / "state.db"
+            fresh_env = Path(td) / "send.env"
+            self.assertFalse(fresh_db.exists())
+
+            fake_cdp = MagicMock()
+            fake_cdp.target_id = "CHAT_1"
+            fake_health = {
+                "logged_in": True,
+                "has_login_cookie": True,
+                "captcha_detected": False,
+                "url": "https://www.douyin.com/chat",
+                "title": "抖音",
+            }
+            out_buf = io.StringIO()
+            with patch.object(ctl, "STATE_DB", fresh_db), \
+                 patch.object(ctl, "SEND_ENV_FILE", fresh_env), \
+                 patch.object(ctl, "connect", return_value=fake_cdp), \
+                 patch.object(ctl, "list_page_tabs", return_value=[{"id": "CHAT_1", "url": "https://www.douyin.com/chat", "title": "抖音"}]), \
+                 patch.object(ctl, "check_page_health", return_value=fake_health), \
+                 patch.object(ctl, "run_sh", return_value=""), \
+                 patch("sys.stdout", out_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    ctl.cmd_status(parser.parse_args(["status"]))
+            self.assertEqual(cm.exception.code, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["allowed_chats"], [])
+            self.assertEqual(payload["sends_last_1h"], 0)
+            self.assertTrue(fresh_db.exists())
+
+    def test_db_set_state_warns_to_stderr_never_silent_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            # A directory path cannot be opened as an SQLite database file -> triggers OperationalError
+            bad_path = Path(td) / "dir_not_file"
+            bad_path.mkdir()
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                ok = rt_db.db_set_state("parked", "1", db_path=bad_path)
+            self.assertFalse(ok)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("WARN sqlite db_set_state", err_buf.getvalue())
+
+
+class TestPhase0CrossPlatformLock(unittest.TestCase):
+    def test_get_ancestor_pids_includes_self_and_parent_without_proc(self):
+        with patch.object(rt_lock.Path, "is_dir", return_value=False):
+            anc = rt_lock.get_ancestor_pids()
+        self.assertIn(os.getpid(), anc)
+        if os.getppid() > 1:
+            self.assertIn(os.getppid(), anc)
+
+    def test_is_already_under_lock_honors_new_and_legacy_flags(self):
+        rt_config.reset_deprecation_warnings()
+        with patch.dict(os.environ, {"DOUYIN_BOT_LOCKED": "1"}, clear=False):
+            self.assertTrue(rt_lock.is_already_under_lock(lockfile="/tmp/nonexistent-lock-xyz"))
+
+        err_buf = io.StringIO()
+        with patch.dict(os.environ, {"DOUYIN_CTL_LOCKED": "1"}, clear=False):
+            os.environ.pop("DOUYIN_BOT_LOCKED", None)
+            with contextlib.redirect_stderr(err_buf):
+                self.assertTrue(rt_lock.is_already_under_lock(lockfile="/tmp/nonexistent-lock-xyz", env_flag="DOUYIN_CTL_LOCKED"))
+        self.assertIn("DEPRECATED", err_buf.getvalue())
+
+
+class TestPhase1CDPClientZeroRuntimeEnable(unittest.TestCase):
+    def _make_stub_client(self, responder):
+        c = rt_cdp.CDPClient.__new__(rt_cdp.CDPClient)
+        c.role = "work"
+        c.seq = 0
+        c._events = collections.deque(maxlen=rt_cdp.MAX_CDP_EVENTS)
+        c._global_obj_id = None
+        calls = []
+
+        orig_call = rt_cdp.CDPClient.call
+
+        class FakeWS:
+            def __init__(self):
+                self._queue = collections.deque()
+
+            def settimeout(self, t):
+                pass
+
+            def send(self, payload):
+                msg = json.loads(payload)
+                calls.append((msg["method"], msg.get("params") or {}))
+                reply = responder(msg["id"], msg["method"], msg.get("params") or {})
+                self._queue.append(json.dumps(reply))
+
+            def recv(self):
+                return self._queue.popleft()
+
+            def close(self):
+                pass
+
+        c.ws = FakeWS()
+        # Bind real call method
+        c.call = orig_call.__get__(c, rt_cdp.CDPClient)
+        return c, calls
+
+    def test_events_bounded_deque_and_legacy_list_reassignment(self):
+        c, _ = self._make_stub_client(lambda req_id, m, p: {"id": req_id, "result": {}})
+        self.assertIsInstance(c.events, collections.deque)
+        self.assertEqual(c.events.maxlen, 2000)
+        for i in range(2500):
+            c.events.append({"method": "Test.ev", "idx": i})
+        self.assertEqual(len(c.events), 2000)
+        self.assertEqual(c.events[0]["idx"], 500)
+        self.assertEqual(c.events[-1]["idx"], 2499)
+
+        # Legacy `batch, cdp.events = cdp.events, []` pattern MUST remain bounded!
+        batch, c.events = c.events, []
+        self.assertEqual(len(batch), 2000)
+        self.assertIsInstance(c.events, collections.deque)
+        self.assertEqual(c.events.maxlen, 2000)
+        self.assertEqual(len(c.events), 0)
+
+    def test_runtime_enable_is_strictly_forbidden(self):
+        c, calls = self._make_stub_client(lambda req_id, m, p: {"id": req_id, "result": {}})
+        with self.assertRaises(RuntimeError):
+            c.call("Runtime.enable")
+        self.assertEqual(calls, [])
+
+    def test_call_js_fn_lazy_global_cache_navigate_invalidation_and_32000_refresh(self):
+        global_seq = [0]
+        fail_first_call_fn = [False]
+
+        def responder(req_id, method, params):
+            if method == "Runtime.evaluate" and params.get("expression") == "globalThis":
+                global_seq[0] += 1
+                return {"id": req_id, "result": {"result": {"objectId": f"global-obj-{global_seq[0]}"}}}
+            if method == "Runtime.callFunctionOn":
+                if fail_first_call_fn[0]:
+                    fail_first_call_fn[0] = False
+                    return {"id": req_id, "error": {"code": -32000, "message": "Cannot find context with specified id"}}
+                return {
+                    "id": req_id,
+                    "result": {
+                        "result": {
+                            "value": {
+                                "used_obj": params.get("objectId"),
+                                "received": (params.get("arguments") or [{}])[0].get("value"),
+                            }
+                        }
+                    },
+                }
+            if method == "Page.navigate":
+                return {"id": req_id, "result": {"frameId": "f1"}}
+            return {"id": req_id, "result": {}}
+
+        c, calls = self._make_stub_client(responder)
+
+        # 1. First call_js_fn resolves globalThis lazily; second reuses cached objectId
+        r1 = c.call_js_fn("(function(args) { return args; })", {"k": 1})
+        r2 = c.call_js_fn("(function(args) { return args; })", {"k": 2})
+        self.assertEqual(r1["used_obj"], "global-obj-1")
+        self.assertEqual(r2["used_obj"], "global-obj-1")
+        self.assertEqual(r2["received"], {"k": 2})
+        self.assertEqual(global_seq[0], 1)
+
+        # 2. navigate() clears cache -> next call resolves global-obj-2
+        c.navigate("https://www.douyin.com/hot")
+        r3 = c.call_js_fn("(function(args) { return args; })", {"k": 3})
+        self.assertEqual(r3["used_obj"], "global-obj-2")
+        self.assertEqual(global_seq[0], 2)
+
+        # 3. Stale context (-32000) auto-refreshes globalThis and retries once
+        fail_first_call_fn[0] = True
+        r4 = c.call_js_fn("(function(args) { return args; })", {"k": 4})
+        self.assertEqual(r4["used_obj"], "global-obj-3")
+        self.assertEqual(global_seq[0], 3)
+
+        # 4. Explicit object_id does NOT silently fall back to globalThis on -32000
+        fail_first_call_fn[0] = True
+        with self.assertRaises(RuntimeError):
+            c.call_js_fn("(function(args) { return this; })", {"k": 5}, object_id="node-obj-9")
+
+        # 5. ZERO Runtime.enable calls across the entire session!
+        self.assertFalse(any(m == "Runtime.enable" for m, _ in calls))
+
+    def test_load_js_fn_and_call_js_file(self):
+        rt_cdp.clear_js_fn_cache()
+        with tempfile.TemporaryDirectory() as td:
+            js_dir = Path(td)
+            (js_dir / "probe.js").write_text('(function(args) { "use strict"; return args.x; });\n', encoding="utf-8")
+            src = rt_cdp.load_js_fn("probe.js", js_dir=js_dir)
+            self.assertEqual(src, '(function(args) { "use strict"; return args.x; })')
+            # Without .js suffix works too
+            self.assertEqual(rt_cdp.load_js_fn("probe", js_dir=js_dir), src)
+            # Path traversal rejected
+            with self.assertRaises(ValueError):
+                rt_cdp.load_js_fn("../secret.js", js_dir=js_dir)
+
+            c, calls = self._make_stub_client(
+                lambda req_id, m, p: (
+                    {"id": req_id, "result": {"result": {"objectId": "g1"}}}
+                    if m == "Runtime.evaluate"
+                    else {"id": req_id, "result": {"result": {"value": p["arguments"][0]["value"]["x"] * 2}}}
+                )
+            )
+            val = c.call_js_file("probe.js", args={"x": 21}, js_dir=js_dir)
+            self.assertEqual(val, 42)
+            self.assertFalse(any(m == "Runtime.enable" for m, _ in calls))
+
+    def test_tab_helpers_accept_and_forward_cdp_http(self):
+        custom_http = "http://127.0.0.1:19222"
+        chat_tab = {
+            "id": "C1",
+            "url": "https://www.douyin.com/chat",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/page/C1",
+        }
+        work_tab = {
+            "id": "W1",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/page/W1",
+        }
+        fake_client = MagicMock()
+        fake_client.eval_js.return_value = {
+            "ready_state": "complete",
+            "url": "https://www.douyin.com/chat",
+            "is_chat_path": True,
+            "layout_ready": True,
+            "safety_hit": False,
+        }
+
+        with patch.object(rt_cdp, "list_page_tabs", return_value=[chat_tab, work_tab]) as m_list, \
+             patch.object(rt_cdp, "CDPClient", return_value=fake_client) as m_cls:
+            self.assertEqual(rt_cdp.get_chat_tab(cdp_http=custom_http)["id"], "C1")
+            self.assertEqual(rt_cdp.get_work_tab(cdp_http=custom_http)["id"], "W1")
+            self.assertEqual(rt_cdp.get_page_tab(role="chat", cdp_http=custom_http)["id"], "C1")
+            self.assertEqual(rt_cdp.get_page_tab(role="work", cdp_http=custom_http)["id"], "W1")
+            c_conn = rt_cdp.connect_tab(role="chat", cdp_http=custom_http)
+            self.assertIs(c_conn, fake_client)
+            c_hyd, ens = rt_cdp.connect_chat_hydrated(timeout=1.0, cdp_http=custom_http)
+            self.assertIs(c_hyd, fake_client)
+            self.assertTrue(ens["hydrated"])
+            self.assertGreaterEqual(m_cls.call_count, 2)
+            for call in m_list.call_args_list:
+                self.assertEqual(call.kwargs.get("cdp_http"), custom_http)
+
+        # Missing chat tab creates via _create_tab with cdp_http forwarded
+        with patch.object(rt_cdp, "list_page_tabs", return_value=[work_tab]), \
+             patch.object(rt_cdp, "_create_tab", return_value=chat_tab) as m_create:
+            ens2 = rt_cdp.ensure_chat_tab(wait_hydrated=False, cdp_http=custom_http)
+            self.assertTrue(ens2["ok"])
+            self.assertTrue(ens2["created"])
+            m_create.assert_called_once_with(rt_config.CHAT_URL, cdp_http=custom_http)
+
+
+class TestPhase1CDPNetworkTap(unittest.TestCase):
+    def test_options_ignored_immediate_fetch_and_binary_protobuf_safety(self):
+        class RingBufferCDP:
+            def __init__(self):
+                self.events = collections.deque(maxlen=2000)
+                self.bodies = {}
+                self.fetched_order = []
+
+            def drain_events(self):
+                batch = list(self.events)
+                self.events.clear()
+                return batch
+
+            def call(self, method, params=None, timeout=15.0):
+                if method == "Network.getResponseBody":
+                    rid = params["requestId"]
+                    self.fetched_order.append(rid)
+                    if rid not in self.bodies:
+                        raise RuntimeError("No resource with given identifier found")
+                    return self.bodies[rid]
+                return {}
+
+        cdp = RingBufferCDP()
+        tap = rt_network.CDPNetworkTap(
+            routes={
+                "hot": r"/aweme/v1/web/hot/search/list/",
+                "im_send": r"/v1/message/send",
+                "search_stream": r"/aweme/v1/web/general/search/stream/",
+            },
+            submit_routes={"im_send"},
+            immediate_fetch=True,
+        )
+
+        # (a) OPTIONS preflight MUST be ignored (no getResponseBody call!)
+        cdp.bodies["r_opt"] = {"body": "", "base64Encoded": False}
+        cdp.events.extend([
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "r_opt", "type": "Preflight", "request": {"method": "OPTIONS", "url": "https://imapi.douyin.com/v1/message/send"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "r_opt", "type": "Preflight", "response": {"status": 204, "url": "https://imapi.douyin.com/v1/message/send"}},
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_opt"}},
+        ])
+
+        # (b) loadingFinished triggers IMMEDIATE body fetch during drain()
+        cdp.bodies["r_hot"] = {
+            "body": json.dumps({"status_code": 0, "data": {"word_list": [{"word": "热词1"}]}}),
+            "base64Encoded": False,
+        }
+        cdp.events.extend([
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "r_hot", "type": "XHR", "response": {"status": 200, "url": "https://www.douyin.com/aweme/v1/web/hot/search/list/?detail_list=1", "headers": {"content-type": "application/json"}}},
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_hot"}},
+        ])
+
+        # (c) Binary Protobuf response (invalid UTF-8 bytes in base64) MUST NOT raise
+        proto_bytes = b"\x08\x96\x01\x12\x04\xff\xfe\x00\x80"
+        cdp.bodies["r_proto"] = {
+            "body": base64.b64encode(proto_bytes).decode("ascii"),
+            "base64Encoded": True,
+        }
+        cdp.events.extend([
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "r_proto", "type": "Fetch", "request": {"method": "POST", "url": "https://imapi.douyin.com/v1/message/send"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "r_proto",
+                    "type": "Fetch",
+                    "response": {
+                        "status": 200,
+                        "url": "https://imapi.douyin.com/v1/message/send",
+                        "headers": {"Content-Type": "application/x-protobuf", "Content-Length": str(len(proto_bytes))},
+                    },
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_proto", "encodedDataLength": len(proto_bytes)}},
+        ])
+
+        # (d) Chunked hex-length-framed stream JSON
+        chunked_raw = '18\r\n{"status_code":0,"a":1}\r\n18\r\n{"status_code":0,"a":2}\r\n0\r\n'
+        cdp.bodies["r_chunk"] = {"body": chunked_raw, "base64Encoded": False}
+        cdp.events.extend([
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "r_chunk", "type": "Fetch", "response": {"status": 200, "url": "https://www.douyin.com/aweme/v1/web/general/search/stream/"}},
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_chunk"}},
+        ])
+
+        n = tap.drain(cdp)
+        self.assertEqual(n, 3)
+        # OPTIONS never fetched
+        self.assertNotIn("r_opt", cdp.fetched_order)
+        self.assertEqual(cdp.fetched_order, ["r_hot", "r_proto", "r_chunk"])
+
+        # Hotboard JSON captured immediately even if ring buffer cleared right after
+        cdp.bodies.clear()
+        self.assertEqual(len(tap.get_payloads("hot")), 1)
+        self.assertEqual(tap.get_records("hot")[0]["query_params"]["detail_list"], "1")
+
+        # Binary protobuf recorded safely with is_binary=True and status=200
+        im_best = tap.pick_best_response("im_send")
+        self.assertIsNotNone(im_best)
+        self.assertEqual(im_best["http_status"], 200)
+        self.assertTrue(im_best["is_binary"])
+        self.assertEqual(im_best["raw_body_len"], len(proto_bytes))
+        self.assertIsNone(im_best["payload"])
+
+        # Chunked JSON stream parsed both frames
+        self.assertEqual(len(tap.get_payloads("search_stream")), 2)
+
+        # Evicted binary body (getResponseBody raises) still preserves status=200 + is_binary=True
+        cdp.events.extend([
+            {
+                "method": "Network.responseReceived",
+                "params": {
+                    "requestId": "r_evicted",
+                    "type": "Fetch",
+                    "response": {
+                        "status": 200,
+                        "url": "https://imapi.douyin.com/v1/message/send",
+                        "headers": {"content-type": "application/x-protobuf"},
+                    },
+                },
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "r_evicted", "encodedDataLength": 64}},
+        ])
+        tap.drain(cdp)
+        evicted_rec = tap.get_records("im_send")[-1]
+        self.assertEqual(evicted_rec["http_status"], 200)
+        self.assertTrue(evicted_rec["is_binary"])
+        self.assertEqual(evicted_rec["raw_body_len"], 64)
+        self.assertIsNotNone(evicted_rec["body_fetch_error"])
+
+
+class TestPhase1SafetyAndStopPlayback(unittest.TestCase):
+    def test_check_safety_is_readonly_and_detects_secsdk(self):
+        fake = MagicMock()
+        fake.call.return_value = {"cookies": [{"name": "sessionid"}]}
+        fake.eval_js.return_value = {
+            "url": "https://www.douyin.com/video/7000000000000000001",
+            "title": "验证",
+            "hasCaptchaText": False,
+            "visibleCaptchaBoxes": 1,
+            "visibleLoginModal": False,
+            "unavailable": False,
+            "videoCount": 1,
+            "playingVideos": 0,
+        }
+        with patch.object(rt_db, "db_set_state") as m_set, \
+             patch.object(rt_db, "log_safety_pause") as m_pause:
+            res = rt_safety.check_safety(fake, cookie_retry_delay=0.0)
+            res_health = rt_safety.check_page_health(fake, cookie_retry_delay=0.0)
+        m_set.assert_not_called()
+        m_pause.assert_not_called()
+        self.assertTrue(res["captcha_detected"])
+        self.assertTrue(res["logged_in"])
+        self.assertTrue(res_health["captcha_detected"])
+        js_sent = fake.eval_js.call_args_list[0].args[0]
+        self.assertIn("[id*=secsdk]", js_sent)
+
+    def test_stop_playback_recognizes_both_autoplay_states_and_fast_exits_text(self):
+        # 1. Both "video-player-auto-play-on" and "video-player-auto-playing" trigger autoplay disable
+        for state in ("video-player-auto-play-on", "video-player-auto-playing"):
+            fake = MagicMock()
+            fake.eval_js.side_effect = [
+                {
+                    "play_data_state": "pause",
+                    "has_pause_cls": True,
+                    "media": [{"tag": "VIDEO", "paused": True, "muted": True}],
+                    "autoplay_exists": True,
+                    "autoplay_e2e_state": state,
+                    "autoplay_checked_cls": False,
+                    "autoplay_aria_checked": None,
+                },
+                True,
+                {"play_data_state": "pause", "has_pause_cls": True, "all_media_paused": True},
+            ]
+            with patch.object(rt_safety.time, "sleep", return_value=None):
+                res = rt_safety.stop_playback(fake)
+            self.assertIn("disabled_autoplay", res["actions"], msg=state)
+            fake.pause_media.assert_not_called()
+
+        # 1b. Regression (#10 Deviation 6): video-player-no-auto-play with static aria-checked="true"
+        #     MUST NOT click the autoplay switch (would accidentally turn autoplay ON!).
+        fake_off = MagicMock()
+        fake_off.eval_js.side_effect = [
+            {
+                "play_data_state": "pause",
+                "has_pause_cls": True,
+                "media": [{"tag": "VIDEO", "paused": True, "muted": True}],
+                "autoplay_exists": True,
+                "autoplay_e2e_state": "video-player-no-auto-play",
+                "autoplay_checked_cls": False,
+                "autoplay_aria_checked": "true",
+            },
+            {"play_data_state": "pause", "has_pause_cls": True, "all_media_paused": True},
+        ]
+        res_off = rt_safety.stop_playback(fake_off)
+        self.assertEqual(res_off["actions"], [])
+        self.assertEqual(fake_off.eval_js.call_count, 2)
+
+        # 2. Pure-text page (zero media / no xgplayer) fast-exits with 1 eval_js call
+        fake_txt = MagicMock()
+        fake_txt.eval_js.return_value = {
+            "play_data_state": None,
+            "has_pause_cls": None,
+            "media": [],
+            "autoplay_exists": False,
+            "autoplay_e2e_state": None,
+            "autoplay_checked_cls": False,
+        }
+        res_txt = rt_safety.stop_playback(fake_txt)
+        self.assertEqual(res_txt["actions"], [])
+        self.assertTrue(res_txt["after"]["all_media_paused"])
+        self.assertEqual(fake_txt.eval_js.call_count, 1)
+
+
+class TestPhase1WriteWorkflowRunner(unittest.TestCase):
+    def _setup_env(self, td: str, allow_send: bool = True):
+        db_path = Path(td) / "state.db"
+        env_path = Path(td) / "send.env"
+        rt_db.init_db(db_path)
+        env_path.write_text(
+            f"DOUYIN_BOT_ALLOW_SEND={'1' if allow_send else '0'}\n"
+            "DOUYIN_BOT_FUSE_LIKE_24H=10\n",
+            encoding="utf-8",
+        )
+        return db_path, env_path
+
+    def _ok_safety(self, _ctx):
+        return {"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": "https://www.douyin.com/video/7000000000000000001"}
+
+    def test_explicit_task_id_idempotency_and_auto_uuid_audit_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_env(td)
+            fake_cdp = MagicMock()
+            fake_cdp.target_id = "W1"
+            dispatch_count = [0]
+
+            def do_dispatch(_ctx):
+                dispatch_count[0] += 1
+                return {"dispatched": True}
+
+            def do_verify(_ctx, _d):
+                return {"status": rt_ledger.STATUS_CONFIRMED, "cid": "c_1", "detail": "ok_200"}
+
+            # 1. Explicit task_id -> CONFIRMED
+            wf1 = rt_workflow.WriteWorkflowRunner(
+                action_type="like",
+                target_key="7000000000000000001",
+                task_id="task_explicit_1",
+                dry_run=False,
+                cdp=fake_cdp,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res1, code1 = wf1.run(dispatch=do_dispatch, verify=do_verify, safety_check=self._ok_safety)
+            self.assertEqual(code1, rt_io.EXIT_OK)
+            self.assertTrue(res1["ok"])
+            self.assertFalse(res1["task_id_is_auto"])
+            self.assertEqual(dispatch_count[0], 1)
+
+            # 2. Repeat same explicit task_id -> skipped with ZERO dispatch & ZERO browser calls
+            wf2 = rt_workflow.WriteWorkflowRunner(
+                action_type="like",
+                target_key="7000000000000000001",
+                task_id="task_explicit_1",
+                dry_run=False,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res2, code2 = wf2.run(
+                dispatch=lambda _c: (_ for _ in ()).throw(AssertionError("must not dispatch")),
+                verify=do_verify,
+                open_session=lambda _c: (_ for _ in ()).throw(AssertionError("must not open browser")),
+            )
+            self.assertEqual(code2, rt_io.EXIT_OK)
+            self.assertTrue(res2["skipped"])
+            self.assertEqual(res2["cid"], "c_1")
+
+            # 3. Omitted task_id -> auto_<12hex> audit key persisted in ledger & fuse incremented
+            wf3 = rt_workflow.WriteWorkflowRunner(
+                action_type="like",
+                target_key="7000000000000000002",
+                task_id=None,
+                dry_run=False,
+                cdp=fake_cdp,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res3, code3 = wf3.run(dispatch=do_dispatch, verify=do_verify, safety_check=self._ok_safety)
+            self.assertEqual(code3, rt_io.EXIT_OK)
+            self.assertTrue(res3["task_id_is_auto"])
+            self.assertTrue(res3["task_id"].startswith("auto_"))
+            row = rt_ledger.get_action(res3["task_id"], "7000000000000000002", "like", db_path=db_path)
+            self.assertEqual(row["status"], rt_ledger.STATUS_CONFIRMED)
+            # Injected CDPClient MUST NOT be closed by runner
+            fake_cdp.close.assert_not_called()
+
+    def test_pre_locate_failure_stays_undispatched_exit_4_and_parks(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_env(td)
+            fake_cdp = MagicMock()
+            fake_cdp.target_id = "W_LOC"
+            parked = [False]
+
+            wf = rt_workflow.WriteWorkflowRunner(
+                action_type="like",
+                target_key="7000000000000000003",
+                task_id="t_loc_fail",
+                dry_run=False,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res, code = wf.run(
+                open_session=lambda _c: fake_cdp,
+                safety_check=self._ok_safety,
+                locate_and_prepare=lambda _c: {"ok": False, "error": "button_not_found"},
+                dispatch=lambda _c: (_ for _ in ()).throw(AssertionError("must not dispatch on locate fail")),
+                verify=lambda _c, _d: {},
+                on_park=lambda _c: (parked.__setitem__(0, True) or {"parked": True}),
+            )
+            self.assertEqual(code, rt_io.EXIT_FAILED_DEFINITE)
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["dispatched"])
+            self.assertTrue(parked[0])
+            fake_cdp.close.assert_called_once()
+            # Ledger MUST stay untouched (not stuck in SENDING!)
+            self.assertIsNone(rt_ledger.get_action("t_loc_fail", "7000000000000000003", "like", db_path=db_path))
+
+    def test_post_dispatch_ambiguous_forces_unknown_need_audit_exit_6_and_audit_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_env(td)
+            fake_cdp = MagicMock()
+            fake_cdp.target_id = "W_UNK"
+
+            wf = rt_workflow.WriteWorkflowRunner(
+                action_type="comment",
+                target_key="7000000000000000004",
+                task_id="t_unk",
+                dry_run=False,
+                cdp=fake_cdp,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res, code = wf.run(
+                safety_check=self._ok_safety,
+                dispatch=lambda _c: {"dispatched": True},
+                verify=lambda _c, _d: {"status": rt_ledger.STATUS_UNKNOWN_NEED_AUDIT, "error": "xhr_timeout"},
+            )
+            self.assertEqual(code, rt_io.EXIT_UNKNOWN_AUDIT)
+            self.assertEqual(res["ledger_status"], rt_ledger.STATUS_UNKNOWN_NEED_AUDIT)
+
+            # Blind retry WITHOUT audit_retry MUST be blocked with exit 6
+            wf_blind = rt_workflow.WriteWorkflowRunner(
+                action_type="comment",
+                target_key="7000000000000000004",
+                task_id="t_unk",
+                dry_run=False,
+                cdp=fake_cdp,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res_b, code_b = wf_blind.run(
+                dispatch=lambda _c: (_ for _ in ()).throw(AssertionError("must not resend")),
+                verify=lambda _c, _d: {},
+            )
+            self.assertEqual(code_b, rt_io.EXIT_UNKNOWN_AUDIT)
+            self.assertEqual(res_b["error"], "blocked_by_UNKNOWN_NEED_AUDIT")
+
+            # Retry WITH audit_retry=True after remote confirms absent -> retries & confirms (attempt 2)
+            wf_audit = rt_workflow.WriteWorkflowRunner(
+                action_type="comment",
+                target_key="7000000000000000004",
+                task_id="t_unk",
+                dry_run=False,
+                audit_retry=True,
+                cdp=fake_cdp,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res_a, code_a = wf_audit.run(
+                safety_check=self._ok_safety,
+                audit_remote=lambda _c: {"absent": True, "detail": "verified_absent"},
+                dispatch=lambda _c: {"dispatched": True},
+                verify=lambda _c, _d: {"status": rt_ledger.STATUS_CONFIRMED, "cid": "cid_99", "detail": "ok"},
+            )
+            self.assertEqual(code_a, rt_io.EXIT_OK)
+            self.assertEqual(res_a["ledger_status"], rt_ledger.STATUS_CONFIRMED)
+            self.assertEqual(res_a["attempt_count"], 2)
+
+    def test_short_url_target_key_backfill_skips_already_confirmed_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path, env_path = self._setup_env(td)
+            rt_ledger.mark("t_short", "7000000000000000005", "like", rt_ledger.STATUS_CONFIRMED, db_path=db_path)
+            fake_cdp = MagicMock()
+            wf = rt_workflow.WriteWorkflowRunner(
+                action_type="like",
+                target_key="",
+                task_id="t_short",
+                dry_run=False,
+                cdp=fake_cdp,
+                db_path=db_path,
+                send_env_file=env_path,
+            )
+            res, code = wf.run(
+                navigate_and_prepare=lambda _c: {"ok": True, "target_key": "7000000000000000005"},
+                dispatch=lambda _c: (_ for _ in ()).throw(AssertionError("must skip after redirect backfill")),
+                verify=lambda _c, _d: {},
+            )
+            self.assertEqual(code, rt_io.EXIT_OK)
+            self.assertTrue(res["skipped"])
+            self.assertEqual(res["target_key"], "7000000000000000005")
+
+
+class TestPhase1SanitizedFixtureExportGate(unittest.TestCase):
+    def test_maps_19_digit_ids_redacts_pii_and_blocks_unsanitized_write(self):
+        # Construct synthetic non-whitelisted 19-digit IDs, IP, home path, and secret at runtime
+        # so this test file itself stays 100% clean under scripts/pii-check.py.
+        real_id_1 = "735" + "9876543210123456"
+        real_id_2 = "741" + "1111222233334444"
+        fake_ip = ".".join(["100", "99", "88", "77"])
+        fake_home = "/Users/" + "personaluser123" + "/work"
+        fake_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+
+        payload = {
+            "aweme_id": real_id_1,
+            "related": [real_id_1, real_id_2],
+            "note": f"host={fake_ip} path={fake_home} tok={fake_tok} friend=SecretFriendName",
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            out_ok = Path(td) / "clean_fixture.json"
+            id_map = {}
+            res = rt_diag.export_sanitized_fixture(
+                payload,
+                out_ok,
+                id_map=id_map,
+                extra_redactions=["SecretFriendName"],
+                include_local_blocklist=False,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pii_findings"], 0)
+            self.assertTrue(out_ok.is_file())
+            written = out_ok.read_text(encoding="utf-8")
+            self.assertEqual(rt_diag.scan_text_for_pii(written, include_local_blocklist=False), [])
+            data = json.loads(written)
+            self.assertEqual(data["aweme_id"], "7000000000000000001")
+            self.assertEqual(data["related"], ["7000000000000000001", "7000000000000000002"])
+            self.assertNotIn(fake_ip, written)
+            self.assertNotIn("personaluser123", written)
+            self.assertNotIn(fake_tok, written)
+            self.assertNotIn("SecretFriendName", written)
+
+            # Unsanitized content MUST raise PiiGateError and write ZERO files to disk
+            out_blocked = Path(td) / "must_not_exist.json"
+            with self.assertRaises(rt_diag.PiiGateError) as cm:
+                rt_diag.export_sanitized_fixture(
+                    f'{{"aweme_id": "{real_id_1}"}}',
+                    out_blocked,
+                    skip_sanitize=True,
+                    include_local_blocklist=False,
+                )
+            self.assertGreater(len(cm.exception.findings), 0)
+            self.assertFalse(out_blocked.exists())
+
+
+class TestPhase0OpsAndMigrationScripts(unittest.TestCase):
+    def test_watchdog_parameterized_sql_blocks_injection(self):
+        watchdog = BIN_DIR / "watchdog.sh"
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            inj_detail = "alert'); DROP TABLE events; --"
+            # Extract log_db_event function body from watchdog.sh directly
+            lines = watchdog.read_text(encoding="utf-8").splitlines()
+            start = next(i for i, ln in enumerate(lines) if ln.startswith("log_db_event()"))
+            end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+            fn_code = "\n".join(lines[start : end + 1])
+            bash_cmd = f'set -euo pipefail\nDB="{db_path}"\nPYTHON_BIN="{sys.executable}"\n{fn_code}\nlog_db_event "WARN" "watchdog" "$1"\n'
+            proc = subprocess.run(["bash", "-c", bash_cmd, "_", inj_detail], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            with contextlib.closing(sqlite3.connect(str(db_path))) as con:
+                rows = con.execute("SELECT level, action, detail FROM events").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0], ("WARN", "watchdog", inj_detail))
+
+    def test_migrate_pi5_dry_run_and_apply(self):
+        script = REPO_ROOT / "scripts" / "migrate-pi5.sh"
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = Path(td) / "old_seestars"
+            new_dir = Path(td) / "new_douyin_bot"
+            bak_dir = Path(td) / "backup"
+            old_dir.mkdir()
+            with contextlib.closing(sqlite3.connect(str(old_dir / "state.db"))) as con:
+                con.execute("CREATE TABLE patrol_state (key TEXT PRIMARY KEY, value TEXT)")
+                con.execute("INSERT INTO patrol_state(key, value) VALUES('fsm_state', 'IDLE')")
+                con.commit()
+            secret_nick = "example_secret_nick_xyz"
+            (old_dir / "send.env").write_text(
+                f"SEESTARS_ALLOW_SEND=1\n"
+                f"DOUYIN_SELF_NICKNAME={secret_nick}\n"
+                "SEESTARS_FUSE_LIKE_24H=50\n",
+                encoding="utf-8",
+            )
+
+            # 1. Default --dry-run does not create new_dir or backup and hides secret values
+            p_dry = subprocess.run(
+                ["bash", str(script), "--old-state", str(old_dir), "--new-state", str(new_dir), "--backup-dir", str(bak_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_dry.returncode, 0, msg=p_dry.stderr)
+            self.assertFalse(new_dir.exists())
+            self.assertFalse(bak_dir.exists())
+            self.assertNotIn(secret_nick, p_dry.stdout)
+
+            # 2. --apply backs up, copies DB with WAL + 6 tables, converts env keys, never prints values
+            p_apply = subprocess.run(
+                ["bash", str(script), "--apply", "--old-state", str(old_dir), "--new-state", str(new_dir), "--backup-dir", str(bak_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_apply.returncode, 0, msg=p_apply.stderr)
+            self.assertNotIn(secret_nick, p_apply.stdout)
+            self.assertTrue((bak_dir / "state.db.bak").is_file())
+            self.assertTrue((bak_dir / "send.env.bak").is_file())
+            migrated_env = (new_dir / "send.env").read_text(encoding="utf-8")
+            self.assertIn("DOUYIN_BOT_ALLOW_SEND=1", migrated_env)
+            self.assertIn(f"DOUYIN_BOT_SELF_NICKNAME={secret_nick}", migrated_env)
+            self.assertIn("DOUYIN_BOT_FUSE_LIKE_24H=50", migrated_env)
+            self.assertEqual(os.stat(new_dir / "send.env").st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(new_dir / "state.db").st_mode & 0o777, 0o600)
+
+            with rt_db.open_db(new_dir / "state.db") as con:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertTrue(rt_db.REQUIRED_TABLES.issubset(tables))
+                self.assertEqual(rt_db.db_get_state("fsm_state", db_path=new_dir / "state.db"), "IDLE")
+
+    def test_packaging_sync_scripts_and_shebangs_contract(self):
+        pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('requires-python = ">=3.11"', pyproj)
+        self.assertIn('"websocket-client>=1.6.0"', pyproj)
+
+        sync_to = (REPO_ROOT / "scripts" / "sync-to-pi.sh").read_text(encoding="utf-8")
+        self.assertIn("DOUYIN_BOT_SELF_NICKNAME|DOUYIN_SELF_NICKNAME", sync_to)
+        self.assertIn("douyin_bot/", sync_to)
+        self.assertIn("scripts/", sync_to)
+        self.assertIn("pyproject.toml", sync_to)
+        self.assertIn("config/send.env.example", sync_to)
+        self.assertIn("chromium-flags.linux.txt", sync_to)
+        self.assertIn("chromium-flags.rpi5.txt", sync_to)
+        self.assertIn("ADD_LIST=(douyin_bot bin tests scripts pyproject.toml requirements.txt)", sync_to)
+        self.assertIn("git -C '${PI_APP_DIR}' add", sync_to)
+
+        sync_from = (REPO_ROOT / "scripts" / "sync-from-pi.sh").read_text(encoding="utf-8")
+        self.assertIn("douyin_bot", sync_from)
+        self.assertIn("pyproject.toml", sync_from)
+
+        bk_wrap = (BIN_DIR / "seestars-backup.sh").read_text(encoding="utf-8")
+        self.assertIn('exec "${SCRIPT_DIR}/backup.sh" "$@"', bk_wrap)
+
+        self.assertTrue((REPO_ROOT / "config" / "chromium-flags.linux.txt").is_file())
+        self.assertTrue((REPO_ROOT / "config" / "chromium-flags.rpi5.txt").is_file())
+        live_flags = REPO_ROOT / "config" / "chromium-flags.txt"
+        if live_flags.exists():
+            self.assertGreater(live_flags.stat().st_size, 0)
+        self.assertIn("DOUYIN_BOT_ALLOW_SEND=0", (REPO_ROOT / "config" / "send.env.example").read_text(encoding="utf-8"))
+
+    def test_pep668_repo_venv_auto_discovery_and_run_with_lock_path(self):
+        import shutil
+        import stat
+        import douyin_bot
+
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td) / "app"
+            sp = fake_repo / "venv" / "lib" / py_ver / "site-packages"
+            sp.mkdir(parents=True)
+
+            # 1. When NOT inside a venv (prefix == base_prefix), _bootstrap_repo_venv calls site.addsitedir
+            with patch.object(douyin_bot.sys, "prefix", "/usr"), \
+                 patch.object(douyin_bot.sys, "base_prefix", "/usr", create=True), \
+                 patch.object(douyin_bot.site, "addsitedir") as m_add:
+                found = douyin_bot._bootstrap_repo_venv(repo_root=fake_repo)
+            self.assertEqual(found, sp)
+            m_add.assert_called_once_with(str(sp))
+
+            # 2. When ALREADY inside a venv (prefix != base_prefix), skips auto-discovery
+            with patch.object(douyin_bot.sys, "prefix", "/opt/custom-venv"), \
+                 patch.object(douyin_bot.sys, "base_prefix", "/usr", create=True), \
+                 patch.object(douyin_bot.site, "addsitedir") as m_add_skip:
+                found_skip = douyin_bot._bootstrap_repo_venv(repo_root=fake_repo)
+            self.assertIsNone(found_skip)
+            m_add_skip.assert_not_called()
+
+            # 3. bin/run-with-lock.sh prepends ${APP_DIR}/venv/bin to PATH when present
+            bin_copy = fake_repo / "bin"
+            bin_copy.mkdir(parents=True)
+            lock_sh = bin_copy / "run-with-lock.sh"
+            shutil.copy2(BIN_DIR / "run-with-lock.sh", lock_sh)
+            lock_sh.chmod(lock_sh.stat().st_mode | stat.S_IXUSR)
+
+            venv_bin = fake_repo / "venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            stub_dir = Path(td) / "stubs"
+            stub_dir.mkdir()
+            flock_stub = stub_dir / "flock"
+            flock_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            flock_stub.chmod(flock_stub.stat().st_mode | stat.S_IXUSR)
+
+            env = os.environ.copy()
+            env["DOUYIN_BOT_LOCKFILE"] = str(Path(td) / "patrol.lock")
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", str(lock_sh), "--owner", "venv-check", "--", "printenv", "PATH"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            first_path_entry = proc.stdout.strip().split(":")[0]
+            self.assertEqual(Path(first_path_entry).resolve(), venv_bin.resolve())
+
+
+if __name__ == "__main__":
+    unittest.main()

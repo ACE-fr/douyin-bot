@@ -1,0 +1,199 @@
+{
+  "ok": true,
+  "action_type": "like",
+  "state_candidates": [
+    {
+      "idx": 0,
+      "e2e": "video-player-digg",
+      "e2e_state": "video-player-no-digged",
+      "text": "[sanitized text]",
+      "in_feed_active": false,
+      "feed_active_vid": null,
+      "in_note_detail": false,
+      "visible": false,
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "bottom": 0,
+        "left": 0,
+        "right": 0
+      },
+      "svg_rect": {
+        "x": 0,
+        "y": 0,
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "bottom": 0,
+        "left": 0,
+        "right": 0
+      },
+      "svg_viewbox": "0 0 24 24",
+      "svg_path_count": 1,
+      "svg_fills": [
+        "rgb(255, 255, 255)"
+      ],
+      "fiber_aweme": {
+        "aweme_id": "7000000000000000069",
+        "user_digged": false,
+        "user_collected": false
+      }
+    }
+  ],
+  "detail_bar": {
+    "exists": true,
+    "aweme_id_attr": "7000000000000000069",
+    "has_share_anchor": true,
+    "matched_item": {
+      "idx": 0,
+      "e2e": null,
+      "text": "[sanitized text]",
+      "visible": true,
+      "rect": {
+        "x": 155,
+        "y": 637.1,
+        "width": 78,
+        "height": 46,
+        "top": 637.1,
+        "bottom": 683.1,
+        "left": 155,
+        "right": 233
+      },
+      "svg_rect": {
+        "x": 155,
+        "y": 637.1,
+        "width": 42,
+        "height": 42,
+        "top": 637.1,
+        "bottom": 679.1,
+        "left": 155,
+        "right": 197
+      },
+      "svg_viewbox": "0 0 90 94",
+      "is_share": false
+    },
+    "matched_via": "detail_scoped_svg_viewbox",
+    "items": [
+      {
+        "idx": 0,
+        "e2e": null,
+        "text": "[sanitized text]",
+        "visible": true,
+        "rect": {
+          "x": 155,
+          "y": 637.1,
+          "width": 78,
+          "height": 46,
+          "top": 637.1,
+          "bottom": 683.1,
+          "left": 155,
+          "right": 233
+        },
+        "svg_rect": {
+          "x": 155,
+          "y": 637.1,
+          "width": 42,
+          "height": 42,
+          "top": 637.1,
+          "bottom": 679.1,
+          "left": 155,
+          "right": 197
+        },
+        "svg_viewbox": "0 0 90 94",
+        "is_share": false
+      },
+      {
+        "idx": 1,
+        "e2e": null,
+        "text": "[sanitized text]",
+        "visible": true,
+        "rect": {
+          "x": 257,
+          "y": 637.1,
+          "width": 60,
+          "height": 46,
+          "top": 637.1,
+          "bottom": 683.1,
+          "left": 257,
+          "right": 317
+        },
+        "svg_rect": {
+          "x": 257,
+          "y": 637.1,
+          "width": 42,
+          "height": 42,
+          "top": 637.1,
+          "bottom": 679.1,
+          "left": 257,
+          "right": 299
+        },
+        "svg_viewbox": "0 0 99 99",
+        "is_share": false
+      },
+      {
+        "idx": 2,
+        "e2e": null,
+        "text": "[sanitized text]",
+        "visible": true,
+        "rect": {
+          "x": 341,
+          "y": 637.1,
+          "width": 69,
+          "height": 46,
+          "top": 637.1,
+          "bottom": 683.1,
+          "left": 341,
+          "right": 410
+        },
+        "svg_rect": {
+          "x": 341,
+          "y": 637.1,
+          "width": 42,
+          "height": 42,
+          "top": 637.1,
+          "bottom": 679.1,
+          "left": 341,
+          "right": 383
+        },
+        "svg_viewbox": "0 0 100 100",
+        "is_share": false
+      },
+      {
+        "idx": 3,
+        "e2e": "video-share-icon-container",
+        "text": "[sanitized text]",
+        "visible": true,
+        "rect": {
+          "x": 434,
+          "y": 637.1,
+          "width": 69,
+          "height": 46,
+          "top": 637.1,
+          "bottom": 683.1,
+          "left": 434,
+          "right": 503
+        },
+        "svg_rect": {
+          "x": 434,
+          "y": 637.1,
+          "width": 42,
+          "height": 42,
+          "top": 637.1,
+          "bottom": 679.1,
+          "left": 434,
+          "right": 476
+        },
+        "svg_viewbox": "0 0 99 99",
+        "is_share": true
+      }
+    ],
+    "fiber_aweme": {
+      "aweme_id": "7000000000000000069",
+      "user_digged": false,
+      "user_collected": false
+    }
+  }
+}
