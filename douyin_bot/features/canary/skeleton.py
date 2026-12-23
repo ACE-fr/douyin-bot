@@ -19,6 +19,43 @@ if TYPE_CHECKING:  # avoid a runtime import cycle with runner.py
     from douyin_bot.features.canary.runner import CanaryCheckResult
 
 
+_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)[^>]*>")
+
+
+def format_skeleton_html(html: str) -> str:
+    """Wrap a raw probe skeleton as a fixture-ready HTML document.
+
+    Adds the <!DOCTYPE html> header tests/fixtures/*.html require and indents by
+    nesting depth (empty element pairs stay on one line). The probe emits only
+    open/close tags with escaped attribute values, so a tag token scan is exact;
+    no formatter dependency. Idempotent for already-formatted input.
+    """
+    body = str(html or "").strip()
+    if body.lower().startswith("<!doctype"):
+        body = body.split("\n", 1)[1].strip() if "\n" in body else ""
+    tokens = [m.group(0) for m in _TAG_RE.finditer(body)]
+    lines = ["<!DOCTYPE html>"]
+    depth = 0
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        closing = token.startswith("</")
+        if closing:
+            depth = max(0, depth - 1)
+            lines.append("  " * depth + token)
+            i += 1
+            continue
+        name = _TAG_RE.match(token).group(2).lower()  # type: ignore[union-attr]
+        if i + 1 < len(tokens) and tokens[i + 1].lower() == f"</{name}>":
+            lines.append("  " * depth + token + tokens[i + 1])
+            i += 2
+            continue
+        lines.append("  " * depth + token)
+        depth += 1
+        i += 1
+    return "\n".join(lines) + "\n"
+
+
 def evidence_tier(spec: Optional[CanaryCheckSpec], result: CanaryCheckResult) -> Optional[str]:
     """Derive the Tier A/B/C/D evidence level (evidence.py) from the check spec + outcome.
 
@@ -81,7 +118,7 @@ def capture_dom_skeletons(
             html = str(res.get("html") or "")
             if html and res.get("found"):
                 key = "dom_skeleton_" + re.sub(r"[^A-Za-z0-9_-]+", "_", result.check_id)
-                snapshots[key] = html
+                snapshots[key] = format_skeleton_html(html)
                 meta = {
                     "skeleton_file": f"canary_{key}.html",
                     "matched_selector": res.get("matched_selector"),

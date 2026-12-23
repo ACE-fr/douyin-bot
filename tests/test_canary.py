@@ -728,6 +728,11 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             skeleton_text = (Path(tmpdir) / anchor["skeleton_file"]).read_text(encoding="utf-8")
             self.assertIn("7000000000000000001", skeleton_text)
             self.assertIn('viewBox="0 0 24 24"', skeleton_text)
+            # Fixture-ready document: DOCTYPE header + depth indentation, so the
+            # export can be saved into tests/fixtures/*.html as-is.
+            self.assertTrue(skeleton_text.startswith("<!DOCTYPE html>\n"))
+            self.assertIn('\n  <span data-e2e="conversation-name"', skeleton_text)
+            self.assertIn('\n  <svg viewBox="0 0 24 24">', skeleton_text)
 
     def test_degraded_without_dump_flag_never_probes_skeleton(self) -> None:
         chat_cdp = self._chat_cdp(degraded=True)
@@ -869,6 +874,35 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
                 [str(target / "canary_a.json"), str(target / "canary_b.json")],
             )
 
+    def test_sanitize_fixture_text_replaces_sec_uid_and_format_skeleton(self) -> None:
+        from douyin_bot.features.canary.skeleton import format_skeleton_html
+        from douyin_bot.runtime.diag import sanitize_fixture_text
+
+        clean, _ = sanitize_fixture_text(
+            '<a data-e2e-sec-uid="MS4wLjABAAAAsecretsecuidvalue">'
+            "profile MS4wLjABxyz-123_abc end</a>"
+            '<b data-e2e-sec-uid="MS4wLjABAAAA_SYNTHETIC_SEC_UID"></b>'
+        )
+        self.assertNotIn("secretsecuidvalue", clean)
+        self.assertNotIn("MS4wLjABxyz", clean)
+        # Both real sec_uids replaced; already-synthetic value is idempotent.
+        self.assertEqual(clean.count("MS4wLjABAAAA_SYNTHETIC_SEC_UID"), 3)
+
+        formatted = format_skeleton_html(
+            '<div data-e2e="msg-input"><span></span>'
+            '<svg viewBox="0 0 24 24"></svg></div>'
+        )
+        self.assertEqual(
+            formatted,
+            "<!DOCTYPE html>\n"
+            '<div data-e2e="msg-input">\n'
+            "  <span></span>\n"
+            '  <svg viewBox="0 0 24 24"></svg>\n'
+            "</div>\n",
+        )
+        # Idempotent: formatting a formatted skeleton changes nothing.
+        self.assertEqual(format_skeleton_html(formatted), formatted)
+
     def test_node_vm_executes_dom_skeleton_sanitization(self) -> None:
         node = shutil.which("node")
         if node is None:
@@ -888,7 +922,24 @@ function el(tag, attrs, children) {
     querySelector(sel) { return (this._q || {})[sel] || null; }
   };
 }
-const svg = el('svg', { viewBox: '0 0 24 24' }, [el('path', { d: 'M1 2' })]);
+const svg = el('svg', { viewBox: '0 0 24 24' }, [
+  el('defs', {}, [el('clipPath', {}, [el('rect', {})])]),
+  el('g', {}, [el('path', { d: 'M1 2' }), el('circle', {})]),
+  el('symbol', {}, [el('path', { d: 'M3 4' })]),
+  el('use', { href: '#icon' })
+]);
+const editor = el('div', {
+  'data-e2e': 'msg-input', contenteditable: 'true',
+  'data-slate-editor': 'true', 'data-lexical-editor': 'false',
+  'data-state': 'play'
+});
+const badEditor = el('div', {
+  contenteditable: 'AliceSecret', 'data-slate-editor': 'yes-secret',
+  'data-state': 'Alice Secret'
+});
+const secUidLabel = el('span', {
+  'aria-label': 'chat MS4wLjABAAAAsecretsecuidvalue end'
+});
 const item = el('div', {
   'data-e2e': 'conversation-item', role: 'listitem',
   'aria-label': 'AliceSecret preview', 'aria-controls': 'dom-id-123',
@@ -900,6 +951,9 @@ const item = el('div', {
                'data-e2e-nickname': 'Alice', 'data-e2e-user': 'user_123',
                'data-e2e-state': 'video-player-is-digged' }),
   el('span', { role: 'AliceSecretRole' }),
+  editor,
+  badEditor,
+  secUidLabel,
   svg
 ]);
 const wrong = el('div', { 'data-e2e': 'wrong-region' });
@@ -944,8 +998,14 @@ console.log(JSON.stringify(out));
         self.assertNotIn("AliceSecret", html)
         self.assertNotIn("dom-id-123", html)
         self.assertNotIn(raw_id, html)
-        self.assertNotIn("MS4w", html)
+        self.assertNotIn("secretsecuidvalue", html)
         self.assertIn('aria-label="[redacted]"', html)
+        # sec_uid-shaped values become the synthetic sec_uid (surrounding free
+        # text dropped), in both data-e2e-* and aria-* attributes.
+        self.assertIn(
+            'data-e2e-sec-uid="MS4wLjABAAAA_SYNTHETIC_SEC_UID"', html
+        )
+        self.assertIn('aria-label="MS4wLjABAAAA_SYNTHETIC_SEC_UID"', html)
         self.assertIn('data-e2e-aweme-id="[redacted]"', html)
         # Attribute-name whitelist: ID-bearing and unknown data-e2e-* attributes are
         # redacted even when the value is identifier-shaped (nickname/handle shaped).
@@ -955,7 +1015,6 @@ console.log(JSON.stringify(out));
         self.assertIn('data-e2e-nickname="[redacted]"', html)
         self.assertIn('data-e2e-user="[redacted]"', html)
         self.assertIn('data-e2e-vid="[redacted]"', html)
-        self.assertIn('data-e2e-sec-uid="[redacted]"', html)
         # Role must be a standard ARIA role; free-text roles are redacted.
         self.assertIn('role="listitem"', html)
         self.assertIn('role="[redacted]"', html)
@@ -965,6 +1024,26 @@ console.log(JSON.stringify(out));
         self.assertIn('data-e2e="conversation-name"', html)
         self.assertIn('data-e2e-state="video-player-is-digged"', html)
         self.assertIn('viewBox="0 0 24 24"', html)
+        # Editor structure attributes survive with enum values; non-enum /
+        # free-text values are redacted.
+        self.assertIn('contenteditable="true"', html)
+        self.assertIn('data-slate-editor="true"', html)
+        self.assertIn('data-lexical-editor="false"', html)
+        self.assertIn('data-state="play"', html)
+        self.assertIn('contenteditable="[redacted]"', html)
+        self.assertIn('data-slate-editor="[redacted]"', html)
+        self.assertIn('data-state="[redacted]"', html)
+        self.assertNotIn("yes-secret", html)
+        self.assertNotIn("Alice Secret", html)
+        # SVG subtree pruned: <svg viewBox> alone, no graphics descendants, and
+        # pruning does not count as truncation. Node count: item + name span +
+        # role span + editor + bad editor + sec-uid span + svg = 7.
+        for graphic in ("<path", "<g>", "<defs", "<clippath", "<use", "<symbol",
+                        "<circle", "<rect"):
+            self.assertNotIn(graphic, html)
+        self.assertIn('<svg viewBox="0 0 24 24"></svg>', html)
+        self.assertEqual(out["scoped"]["node_count"], 7)
+        self.assertFalse(out["scoped"]["truncated"])
         # Hard caps hold even when the caller asks for more.
         self.assertLessEqual(out["deep"]["html"].count("<div"), 7)
         self.assertEqual(out["wide"]["node_count"], 300)

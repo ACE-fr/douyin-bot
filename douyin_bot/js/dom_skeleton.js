@@ -2,11 +2,14 @@
   "use strict";
   // dom_skeleton.js — minimal sanitized DOM attribute skeleton for canary fixture export.
   // Read-only: walks the target container and serializes ONLY tagName / data-e2e* / role /
-  // aria-* / SVG viewBox hierarchy. All business text is stripped. Attribute values are
-  // whitelist-based: only finite-enum aria state values, standard ARIA roles, and
-  // values of known non-ID data-e2e attributes survive; everything else (free text,
-  // DOM ids, unknown data-e2e-* attributes, aweme/sec_uid style
-  // identifiers) is replaced with [redacted]. Depth (<=6) and node count (<=300) are
+  // aria-* / editor structure attributes (contenteditable, data-slate-editor,
+  // data-lexical-editor, data-state) / SVG viewBox hierarchy; <svg> subtrees are pruned
+  // to the <svg viewBox> element itself. All business text is stripped. Attribute values
+  // are whitelist-based: only finite-enum aria state values, standard ARIA roles, and
+  // values of known non-ID data-e2e attributes survive; sec_uid-shaped values are
+  // replaced with the synthetic sec_uid; everything else (free text, DOM ids, unknown
+  // data-e2e-* attributes, aweme-style identifiers) is replaced with [redacted].
+  // Depth (<=6) and node count (<=300) are
   // hard-capped in the probe itself so no caller can raise them. Invoked via
   // call_js_file structured args exclusively from the canary failure/degraded +
   // --dump-sanitized-fixture path.
@@ -53,7 +56,30 @@
     "treegrid", "treeitem"
   ]);
   const SAFE_VIEWBOX = /^[0-9][0-9.\s-]{0,63}$/;
+  // sec_uid shape: any retained attribute whose value contains one is emitted as the
+  // synthetic sec_uid alone (never the surrounding text), so exported skeletons stay
+  // usable as fixtures without leaking the real identifier. sanitize_fixture_text on
+  // the Python side applies the same replacement as a second line of defence.
+  const SEC_UID_SHAPE = /MS4wLjAB[0-9A-Za-z_-]+/;
+  const SYNTHETIC_SEC_UID = "MS4wLjABAAAA_SYNTHETIC_SEC_UID";
+  // Editor structure attributes (composer engine detection): boolean/enum-valued, so
+  // only enum values survive; data-state is an identifier-shaped state token.
+  const EDITOR_ENUM_ATTRS = new Set([
+    "contenteditable", "data-slate-editor", "data-lexical-editor"
+  ]);
+  const SAFE_EDITOR_VALUE = /^(|true|false|plaintext-only)$/i;
+  const SAFE_STATE_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
   const SKIP_CHILDREN = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "IFRAME"]);
+  // Pure-graphics SVG tags: an <svg> is serialized as a single node (viewBox kept)
+  // and its subtree is never walked; these tags encountered outside an <svg> are
+  // likewise emitted without descending into their children.
+  const SVG_GRAPHIC_TAGS = new Set([
+    "svg", "path", "g", "defs", "clippath", "use", "symbol", "circle", "rect",
+    "line", "polyline", "polygon", "ellipse", "mask", "pattern", "marker",
+    "filter", "lineargradient", "radialgradient", "stop", "title", "desc",
+    "text", "tspan", "image", "foreignobject", "animate", "animatetransform",
+    "animatemotion", "mpath", "set", "metadata", "view", "cursor"
+  ]);
 
   const escAttr = (v) => String(v)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -94,7 +120,16 @@
       const name = String(list[i].name || "");
       const lower = name.toLowerCase();
       const value = String(list[i].value === null || list[i].value === undefined ? "" : list[i].value);
-      if (lower.startsWith("data-e2e")) {
+      const retained = lower.startsWith("data-e2e") || lower === "role"
+        || lower.startsWith("aria-") || lower === "viewbox"
+        || EDITOR_ENUM_ATTRS.has(lower) || lower === "data-state";
+      if (!retained) continue;
+      // sec_uid anywhere in a retained value: emit the synthetic sec_uid alone,
+      // dropping any surrounding free text with it.
+      if (SEC_UID_SHAPE.test(value)) {
+        const outName = lower === "viewbox" ? "viewBox" : name;
+        out.push(outName + '="' + SYNTHETIC_SEC_UID + '"');
+      } else if (lower.startsWith("data-e2e")) {
         const safe = SAFE_E2E_ATTRS.has(lower) && SAFE_E2E_VALUE.test(value)
           && !value.startsWith("MS4w");
         out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
@@ -106,6 +141,12 @@
         out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
       } else if (lower === "viewbox") {
         out.push('viewBox="' + (SAFE_VIEWBOX.test(value) ? escAttr(value) : "[redacted]") + '"');
+      } else if (EDITOR_ENUM_ATTRS.has(lower)) {
+        const safe = SAFE_EDITOR_VALUE.test(value);
+        out.push(lower + '="' + (safe ? escAttr(value.toLowerCase()) : "[redacted]") + '"');
+      } else if (lower === "data-state") {
+        const safe = SAFE_STATE_VALUE.test(value) && !value.startsWith("MS4w");
+        out.push('data-state="' + (safe ? escAttr(value) : "[redacted]") + '"');
       }
     }
     return out.length ? " " + out.join(" ") : "";
@@ -116,7 +157,10 @@
     nodeCount += 1;
     const tag = String(el.tagName || "div").toLowerCase();
     const open = "<" + tag + attrsOf(el) + ">";
-    if (SKIP_CHILDREN.has(String(el.tagName || "").toUpperCase())) {
+    if (SKIP_CHILDREN.has(String(el.tagName || "").toUpperCase())
+        || SVG_GRAPHIC_TAGS.has(tag)) {
+      // <svg> counts as this one node; its graphics subtree is pruned, not
+      // truncated, so the truncated flag stays untouched.
       return open + "</" + tag + ">";
     }
     if (depth >= maxDepth) {
