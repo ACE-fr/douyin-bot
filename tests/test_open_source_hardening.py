@@ -404,6 +404,50 @@ class TestArchGuardAndOpenSourceGovernanceFiles(unittest.TestCase):
             self.assertIn("forbidden eval_js(f'...')", joined)
             self.assertIn("forbidden shell=True", joined)
 
+            fake_repo = Path(td) / "fake_repo"
+            (fake_repo / "bin" / "__pycache__").mkdir(parents=True)
+            (fake_repo / "scripts").mkdir(parents=True)
+            py_script = fake_repo / "bin" / "sample.py"
+            shebang_bin = fake_repo / "bin" / "xdg-wrapper"
+            sh_script = fake_repo / "scripts" / "helper.sh"
+            pyc_noise = fake_repo / "bin" / "__pycache__" / "sample.cpython-312.pyc"
+            doc_noise = fake_repo / "scripts" / "NOTES.md"
+
+            py_script.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+            shebang_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            sh_script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            pyc_noise.write_bytes(b"\x00\x01")
+            doc_noise.write_text("# Non-executable note\n", encoding="utf-8")
+            for f in (py_script, shebang_bin, sh_script, pyc_noise, doc_noise):
+                f.chmod(0o644)
+
+            perm_errs = ag._check_executable_permissions(fake_repo)
+            self.assertEqual(len(perm_errs), 3, msg=perm_errs)
+            perm_joined = "\n".join(perm_errs)
+            self.assertIn("bin/sample.py", perm_joined)
+            self.assertIn("bin/xdg-wrapper", perm_joined)
+            self.assertIn("scripts/helper.sh", perm_joined)
+            self.assertNotIn("NOTES.md", perm_joined)
+            self.assertNotIn(".pyc", perm_joined)
+
+            for f in (py_script, shebang_bin, sh_script):
+                f.chmod(0o755)
+            self.assertEqual(ag._check_executable_permissions(fake_repo), [])
+
+            # Verify Git index mode check (e.g. WSL /mnt/c where os.access is True even for 100644)
+            (fake_repo / ".git").mkdir()
+            fake_ls = subprocess.CompletedProcess(
+                args=["git"],
+                returncode=0,
+                stdout="100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tbin/sample.py\n",
+                stderr="",
+            )
+            with mock.patch.object(ag.shutil, "which", return_value="/usr/bin/git"), \
+                 mock.patch.object(ag.subprocess, "run", return_value=fake_ls):
+                idx_errs = ag._check_executable_permissions(fake_repo)
+            self.assertEqual(len(idx_errs), 1)
+            self.assertIn("git index mode is 100644", idx_errs[0])
+
     def test_neutralized_legacy_paths_and_required_open_source_documents(self):
         self.assertEqual(rt_config.TARGET_TAG_ATTR, "data-dybot-target")
         xdg_src = (BIN_DIR / "xdg-open").read_text(encoding="utf-8")

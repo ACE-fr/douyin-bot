@@ -14,11 +14,16 @@ Enforces non-negotiable repository invariants in CI and pre-commit:
   3. Dependency & anti-abuse redlines:
      - `pyproject.toml` and `requirements.txt` must keep `websocket-client` as sole runtime dependency
        (forbids Playwright, Selenium, Puppeteer, captcha-solver SDKs, or signature-cracking packages)
+  4. Executable script permission redlines:
+     - All scripts in `bin/` and `scripts/` (`.py`, `.sh`, or shebang executables) must keep `+x` (`100755`)
 """
 from __future__ import annotations
 
 import ast
+import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Set
@@ -234,6 +239,62 @@ def _check_configs_and_dependencies() -> List[str]:
     return errors
 
 
+def _is_script_candidate(path: Path) -> bool:
+    if not path.is_file() or "__pycache__" in path.parts:
+        return False
+    if path.name.startswith(".") or path.suffix.lower() in {".pyc", ".pyo"}:
+        return False
+    if path.suffix.lower() in {".py", ".sh"}:
+        return True
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def _check_executable_permissions(repo_root: Path = REPO_ROOT) -> List[str]:
+    errors: List[str] = []
+    for folder in ("bin", "scripts"):
+        d = repo_root / folder
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not _is_script_candidate(p):
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            if not os.access(p, os.X_OK):
+                errors.append(
+                    f"{rel}: [permissions] missing executable bit (+x); run `chmod +x {rel}`"
+                )
+
+    if (repo_root / ".git").exists() and shutil.which("git"):
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-s", "--", "bin", "scripts"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) != 2:
+                    continue
+                mode = parts[0].split()[0]
+                rel = parts[1].strip()
+                p = repo_root / rel
+                if not p.exists() or not _is_script_candidate(p):
+                    continue
+                if mode not in ("100755", "120000"):
+                    errors.append(
+                        f"{rel}: [permissions] git index mode is {mode} (expected 100755); "
+                        f"run `chmod +x {rel}` or `git update-index --chmod=+x {rel}`"
+                    )
+    return errors
+
+
 def run_arch_guard() -> List[str]:
     findings: List[str] = []
     py_targets: List[Path] = []
@@ -250,6 +311,7 @@ def run_arch_guard() -> List[str]:
 
     findings.extend(_check_js_probes())
     findings.extend(_check_configs_and_dependencies())
+    findings.extend(_check_executable_permissions())
     return findings
 
 
@@ -260,7 +322,9 @@ def main() -> int:
         for item in findings:
             print(f"  - {item}", file=sys.stderr)
         return 1
-    print("[arch-guard] PASS — all architecture, anti-detection, security & dependency redlines verified.")
+    print(
+        "[arch-guard] PASS — all architecture, anti-detection, security, dependency & permission redlines verified."
+    )
     return 0
 
 
