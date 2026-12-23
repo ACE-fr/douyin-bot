@@ -14,6 +14,8 @@ Verifies:
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -705,6 +707,9 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             self.assertEqual(anchor["status"], "degraded")
             self.assertEqual(anchor["evidence_tier"], "D")  # geometry fallback
             self.assertEqual(anchor["degraded_via"], "geometry_fallback")
+            # Raw detail is never exported; only the leak-free detail_code.
+            self.assertNotIn("detail", anchor)
+            self.assertIn("detail_code", anchor)
             self.assertTrue(anchor["skeleton_file"].endswith(".html"))
             # Shared container: fiber check references the same skeleton file.
             self.assertEqual(
@@ -750,6 +755,139 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
                     )
             # Preflight gate: not even the clean fixtures or manifest touched disk.
             self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+
+    def test_manifest_detail_code_never_leaks_free_text(self) -> None:
+        from douyin_bot.features.canary.skeleton import build_manifest
+
+        raw_id = "741234" + "5678901234567"
+        checks = [
+            CanaryCheckResult(
+                "chat.conversation_item_anchor", "chat", "required", "fail",
+                f"nickname=AliceSecret preview text aweme={raw_id} anchors=0",
+            ),
+            CanaryCheckResult(
+                "chat.safety_clear", "chat", "required", "pass",
+                "has_login=True,captcha=False",
+            ),
+        ]
+        manifest = build_manifest(checks, None, {}, [], [])
+        text = json.dumps(manifest, ensure_ascii=False)
+        self.assertNotIn("AliceSecret", text)
+        self.assertNotIn(raw_id, text)
+        by_id = {c["check_id"]: c for c in manifest["checks"]}
+        self.assertNotIn("detail", by_id["chat.conversation_item_anchor"])
+        self.assertIn("anchors=0", by_id["chat.conversation_item_anchor"]["detail_code"])
+        self.assertIn("[redacted]", by_id["chat.conversation_item_anchor"]["detail_code"])
+        self.assertEqual(
+            by_id["chat.safety_clear"]["detail_code"], "has_login=True,captcha=False"
+        )
+
+    def test_container_not_found_writes_no_skeleton_file(self) -> None:
+        chat_cdp = self._chat_cdp(degraded=True)
+        chat_cdp.responses["dom_skeleton.js"] = {
+            "ok": False, "found": False, "matched_selector": None,
+            "node_count": 0, "truncated": False, "html": "",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = run_canary(
+                suite="chat", dump_sanitized_fixture=tmpdir,
+                connect_chat_fn=lambda: chat_cdp,
+            )
+            self.assertEqual(res["status"], "degraded")
+            self.assertFalse(any(Path(tmpdir).glob("*dom_skeleton*")))
+            manifest = json.loads((Path(tmpdir) / "manifest.json").read_text(encoding="utf-8"))
+            by_id = {c["check_id"]: c for c in manifest["checks"]}
+            anchor = by_id["chat.conversation_item_anchor"]
+            self.assertIsNone(anchor["skeleton_file"])
+            self.assertEqual(anchor["reason"], "container_not_found")
+
+    def test_node_vm_executes_dom_skeleton_sanitization(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node binary not available on host")
+        js_path = str(REPO_ROOT / "douyin_bot" / "js" / "dom_skeleton.js")
+        raw_id = "741234" + "5678901234567"
+        harness = """
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(__JS_PATH__, 'utf8');
+function el(tag, attrs, children) {
+  return {
+    tagName: tag.toUpperCase(),
+    attributes: Object.entries(attrs || {}).map(([name, value]) => ({ name, value })),
+    children: children || [],
+    textContent: 'SECRET_BUSINESS_TEXT',
+    querySelector(sel) { return (this._q || {})[sel] || null; }
+  };
+}
+const svg = el('svg', { viewBox: '0 0 24 24' }, [el('path', { d: 'M1 2' })]);
+const item = el('div', {
+  'data-e2e': 'conversation-item', role: 'listitem',
+  'aria-label': 'AliceSecret preview', 'aria-controls': 'dom-id-123',
+  'aria-checked': 'true', 'aria-expanded': 'false'
+}, [
+  el('span', { 'data-e2e': 'conversation-name', 'data-e2e-aweme-id': '__RAW_ID__',
+               'data-e2e-sec-uid': 'MS4wLjABAAAAsecretsecuidvalue' }),
+  svg
+]);
+const wrong = el('div', { 'data-e2e': 'wrong-region' });
+const scope = el('section', {}, [item]);
+scope._q = { '[data-e2e="conversation-item"]': item };
+let deep = el('div', { 'data-e2e': 'leaf' });
+for (let i = 0; i < 10; i++) deep = el('div', {}, [deep]);
+const wide = el('div', {}, Array.from({ length: 400 }, () => el('span', {})));
+const documentMock = {
+  body: el('body', {}),
+  querySelector(sel) {
+    if (sel === '[data-e2e="chat-scope"]') return scope;
+    if (sel === '[data-e2e="conversation-item"]') return wrong;
+    if (sel === '#deep') return deep;
+    if (sel === '#wide') return wide;
+    return null;
+  }
+};
+const fn = vm.runInNewContext(src, { document: documentMock });
+const out = {
+  scoped: fn({ selectors: ['[data-e2e="conversation-item"]'],
+               scope_selectors: ['[data-e2e="chat-scope"]'],
+               max_depth: 99, max_nodes: 9999 }),
+  deep: fn({ selectors: ['#deep'], max_depth: 99, max_nodes: 9999 }),
+  wide: fn({ selectors: ['#wide'], max_depth: 99, max_nodes: 9999 }),
+  missing: fn({ selectors: ['#nope'], scope_selectors: ['[data-e2e="chat-scope"]'] })
+};
+console.log(JSON.stringify(out));
+""".replace("__JS_PATH__", json.dumps(js_path)).replace("__RAW_ID__", raw_id)
+        proc = subprocess.run(
+            [node, "-e", harness], capture_output=True, text=True, timeout=15, check=False
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip())
+        html = out["scoped"]["html"]
+        self.assertTrue(out["scoped"]["found"])
+        # Scope wins over the same-named anchor elsewhere on the page.
+        self.assertIn('data-e2e="conversation-item"', html)
+        self.assertNotIn("wrong-region", html)
+        # Business text and free-text / id-bearing attributes never survive.
+        self.assertNotIn("SECRET_BUSINESS_TEXT", html)
+        self.assertNotIn("AliceSecret", html)
+        self.assertNotIn("dom-id-123", html)
+        self.assertNotIn(raw_id, html)
+        self.assertNotIn("MS4w", html)
+        self.assertIn('aria-label="[redacted]"', html)
+        self.assertIn('data-e2e-aweme-id="[redacted]"', html)
+        # Enum aria state, identifier data-e2e and viewBox are preserved.
+        self.assertIn('aria-checked="true"', html)
+        self.assertIn('aria-expanded="false"', html)
+        self.assertIn('data-e2e="conversation-name"', html)
+        self.assertIn('viewBox="0 0 24 24"', html)
+        # Hard caps hold even when the caller asks for more.
+        self.assertLessEqual(out["deep"]["html"].count("<div"), 7)
+        self.assertEqual(out["wide"]["node_count"], 300)
+        self.assertTrue(out["wide"]["truncated"])
+        # Missing container: no body fallback skeleton.
+        self.assertFalse(out["missing"]["found"])
+        self.assertEqual(out["missing"]["html"], "")
 
 
 if __name__ == "__main__":

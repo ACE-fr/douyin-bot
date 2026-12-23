@@ -216,10 +216,13 @@ def dump_canary_fixtures(
     Sanitize and write captured canary snapshots into `out_dir`, enforcing the mandatory
     in-memory `scripts/pii-check.py` gate before touching disk.
 
-    Every payload (fixtures + manifest.json) is sanitized and scanned with
-    `scan_text_for_pii(..., include_local_blocklist=True)` in memory first; any finding
-    aborts the whole export with PiiGateError before a single file is written. Actual
-    writes still go through `export_sanitized_fixture`, which re-runs the same gate.
+    Single-pass guarantee: every payload (fixtures + manifest.json) is first reduced to
+    its FINAL serialized text in memory; all final texts are scanned with
+    `scan_text_for_pii(..., include_local_blocklist=True)`; only when every scan passes
+    are those exact texts written via `export_sanitized_fixture(..., skip_sanitize=True)`
+    (which re-runs the same PII gate on the identical bytes). Any finding therefore
+    aborts the whole export with PiiGateError before a single file is written, and the
+    preflight can never diverge from what lands on disk.
     """
     target_dir = Path(out_dir)
     shared_id_map: Dict[str, str] = {}
@@ -231,7 +234,7 @@ def dump_canary_fixtures(
         ext = "html" if isinstance(payload, str) else "json"
         entries.append((key, payload, target_dir / f"canary_{safe_name}.{ext}"))
 
-    def _sanitized_text(payload: Any) -> str:
+    def _final_text(payload: Any) -> str:
         if isinstance(payload, str):
             return diag_mod.sanitize_fixture_text(
                 payload, id_map=shared_id_map, extra_redactions=extra_redactions,
@@ -242,54 +245,50 @@ def dump_canary_fixtures(
         )
         return json.dumps(scrubbed, ensure_ascii=False, indent=2) + "\n"
 
-    # Preflight: sanitize + PII-scan everything in memory before any disk write.
-    findings: List[str] = []
-    for _key, payload, out_path in entries:
-        findings.extend(
-            diag_mod.scan_text_for_pii(
-                _sanitized_text(payload), label=out_path.name, include_local_blocklist=True
-            )
-        )
-    manifest: Optional[Dict[str, Any]] = None
+    # 1. Reduce every fixture to its final text first, collecting the shared ID map.
+    final_texts: List[Tuple[str, str, Path]] = [
+        (key, _final_text(payload), out_path) for key, payload, out_path in entries
+    ]
+
+    # 2. Build the manifest AFTER fixture sanitization so synthetic_ids reflects the
+    #    final mapping; iterate to a fixed point in case sanitizing the manifest
+    #    itself allocates new synthetic IDs that must also be listed.
     if checks is not None:
-        manifest = build_manifest(
-            checks, suite_spec, skeletons or {},
-            [p.name for _k, _p, p in entries] + ["manifest.json"],
-            sorted(shared_id_map.values()),
-        )
+        manifest_text = ""
+        for _ in range(4):
+            before = dict(shared_id_map)
+            manifest = build_manifest(
+                checks, suite_spec, skeletons or {},
+                [p.name for _k, _t, p in final_texts] + ["manifest.json"],
+                sorted(shared_id_map.values()),
+            )
+            manifest_text = _final_text(manifest)
+            if shared_id_map == before:
+                break
+        final_texts.append(("manifest", manifest_text, target_dir / "manifest.json"))
+
+    # 3. Unified PII gate over the exact bytes that will be written.
+    findings: List[str] = []
+    for _key, text, out_path in final_texts:
         findings.extend(
             diag_mod.scan_text_for_pii(
-                _sanitized_text(manifest), label="manifest.json", include_local_blocklist=True
+                text, label=out_path.name, include_local_blocklist=True
             )
         )
     if findings:
         raise diag_mod.PiiGateError(findings)
 
+    # 4. Write the pre-scanned final texts verbatim (skip_sanitize still re-runs
+    #    the PII gate inside export_sanitized_fixture on identical content).
     dumped: List[Dict[str, Any]] = []
-    for key, payload, out_path in entries:
-        if isinstance(payload, str):
-            res = diag_mod.export_sanitized_fixture(
-                payload, out_path, id_map=shared_id_map,
-                extra_redactions=extra_redactions, include_local_blocklist=True,
-            )
-        else:
-            scrubbed, _ = sanitize_captured_snapshot(
-                payload, id_map=shared_id_map, extra_redactions=extra_redactions
-            )
-            res = diag_mod.export_sanitized_fixture(
-                scrubbed, out_path, id_map=shared_id_map,
-                extra_redactions=extra_redactions, include_local_blocklist=True,
-                pretty_json=True,
-            )
-        dumped.append({"key": key, **res})
-    if manifest is not None:
+    for key, text, out_path in final_texts:
         res = diag_mod.export_sanitized_fixture(
-            manifest, target_dir / "manifest.json", id_map=shared_id_map,
-            extra_redactions=extra_redactions, include_local_blocklist=True, pretty_json=True,
+            text, out_path, id_map=shared_id_map,
+            extra_redactions=extra_redactions, include_local_blocklist=True,
+            skip_sanitize=True,
         )
-        dumped.append({"key": "manifest", **res})
+        dumped.append({"key": key, **res})
     return dumped
-
 
 def _probe_chat_domain(
     cdp_chat: Any,

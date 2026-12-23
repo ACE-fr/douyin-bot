@@ -79,7 +79,7 @@ def capture_dom_skeletons(
                 },
             ) or {}
             html = str(res.get("html") or "")
-            if html:
+            if html and res.get("found"):
                 key = "dom_skeleton_" + re.sub(r"[^A-Za-z0-9_-]+", "_", result.check_id)
                 snapshots[key] = html
                 meta = {
@@ -89,12 +89,77 @@ def capture_dom_skeletons(
                     "node_count": int(res.get("node_count") or 0),
                     "truncated": bool(res.get("truncated")),
                 }
+            elif not res.get("found"):
+                # Anchor renamed/removed: record it, never export a fallback <body>
+                # skeleton masquerading as the check's container.
+                meta["reason"] = "container_not_found"
+                meta["container_found"] = False
+                meta["matched_selector"] = res.get("matched_selector")
             else:
                 meta["reason"] = "skeleton_probe_empty"
         except Exception as exc:  # skeleton capture must never break the canary verdict
             meta["reason"] = f"skeleton_probe_error:{type(exc).__name__}"
         by_selector[spec.selector_key] = meta
         skeletons[result.check_id] = dict(meta)
+
+
+_KNOWN_DETAIL_TOKENS = {
+    "ok", "pass", "fail", "degraded", "healthy", "broken", "true", "false",
+    "none", "null", "missing", "absent", "present", "found", "not_found",
+    "timeout", "error", "unknown", "slate", "lexical",
+}
+_DETAIL_KEY_RE = re.compile(r"^[a-z_][a-z0-9_]{0,40}$")
+_DETAIL_ENUM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
+_DETAIL_NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def _safe_detail_value(value: str) -> Optional[str]:
+    """Return value only when it is provably enum/numeric, never free text."""
+    v = value.strip().strip("'\"")
+    if not v or v.startswith("MS4w"):
+        return None
+    low = v.lower()
+    if low in _KNOWN_DETAIL_TOKENS or (len(v) == 1 and v.isalpha()):
+        return v
+    if _DETAIL_NUM_RE.match(v):
+        # Counts/measurements only; long digit strings are identifiers.
+        return v if len(v.replace("-", "").replace(".", "")) <= 12 else None
+    # Enum-shaped AND self-evidently a code (contains _ or a digit); a bare word
+    # could be a nickname or message fragment, so redact it.
+    if _DETAIL_ENUM_RE.match(v) and ("_" in v or any(ch.isdigit() for ch in v)):
+        return v
+    return None
+
+
+def safe_detail_code(result: CanaryCheckResult) -> str:
+    """Diagnosable but leak-free replacement for raw check detail in manifest.json.
+
+    Keeps key=value pairs whose value is boolean/numeric/short-enum and bare
+    known/enum tokens; every other fragment (nicknames, previews, exception
+    strings, raw IDs) collapses to [redacted].
+    """
+    raw = str(result.detail or "").strip()
+    if not raw:
+        return result.status
+    parts = []
+    for token in re.split(r"[,;\s]+", raw):
+        if not token:
+            continue
+        if "=" in token:
+            key, _, value = token.partition("=")
+            if _DETAIL_KEY_RE.match(key):
+                safe = _safe_detail_value(value)
+                parts.append(f"{key}={safe}" if safe is not None else f"{key}=[redacted]")
+                continue
+        safe = _safe_detail_value(token)
+        parts.append(safe if safe is not None else "[redacted]")
+    # Collapse consecutive redactions so exception strings stay one marker.
+    collapsed = []
+    for part in parts:
+        if part == "[redacted]" and collapsed and collapsed[-1] == "[redacted]":
+            continue
+        collapsed.append(part)
+    return ",".join(collapsed) if collapsed else "[redacted]"
 
 
 def build_manifest(
@@ -117,7 +182,7 @@ def build_manifest(
                 "status": c.status,
                 "evidence_tier": evidence_tier(spec_by_id.get(c.check_id), c),
                 "degraded_via": c.degraded_via,
-                "detail": c.detail,
+                "detail_code": safe_detail_code(c),
                 **skeletons.get(c.check_id, {"skeleton_file": None}),
             }
             for c in checks

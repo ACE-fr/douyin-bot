@@ -2,44 +2,62 @@
   "use strict";
   // dom_skeleton.js — minimal sanitized DOM attribute skeleton for canary fixture export.
   // Read-only: walks the target container and serializes ONLY tagName / data-e2e* / role /
-  // aria-* / SVG viewBox hierarchy. All business text is stripped; free-text aria values
-  // (aria-label etc.) keep the attribute name but have their value redacted, since they
-  // routinely embed nicknames/message previews. Depth and node count are hard-capped so a
-  // giant page can never produce a giant fixture. Invoked via call_js_file structured args
-  // exclusively from the canary failure/degraded + --dump-sanitized-fixture path.
+  // aria-* / SVG viewBox hierarchy. All business text is stripped. Attribute values are
+  // whitelist-based: only finite-enum aria state values and short identifier-shaped
+  // data-e2e values survive; everything else (free text, DOM ids, aweme/sec_uid style
+  // identifiers) is replaced with [redacted]. Depth (<=6) and node count (<=300) are
+  // hard-capped in the probe itself so no caller can raise them. Invoked via
+  // call_js_file structured args exclusively from the canary failure/degraded +
+  // --dump-sanitized-fixture path.
   const opts = (args && typeof args === "object") ? args : {};
   const selectors = Array.isArray(opts.selectors) ? opts.selectors.map(String) : [];
   const scopeSelectors = Array.isArray(opts.scope_selectors) ? opts.scope_selectors.map(String) : [];
-  const maxDepth = Math.min(10, Math.max(1, Number(opts.max_depth) || 6));
-  const maxNodes = Math.min(1000, Math.max(10, Number(opts.max_nodes) || 300));
+  const maxDepth = Math.min(6, Math.max(1, Number(opts.max_depth) || 6));
+  const maxNodes = Math.min(300, Math.max(10, Number(opts.max_nodes) || 300));
 
-  const FREE_TEXT_ARIA = new Set([
-    "aria-label", "aria-description", "aria-placeholder",
-    "aria-roledescription", "aria-valuetext", "aria-keyshortcuts"
+  // Finite-enum ARIA state attributes whose values cannot carry free text. Every other
+  // aria-* attribute (aria-label, aria-controls, aria-describedby, ...) is redacted:
+  // page code routinely embeds nicknames, message previews or DOM ids in them.
+  const SAFE_ARIA = new Set([
+    "aria-atomic", "aria-autocomplete", "aria-busy", "aria-checked", "aria-current",
+    "aria-disabled", "aria-expanded", "aria-grabbed", "aria-haspopup", "aria-hidden",
+    "aria-invalid", "aria-live", "aria-modal", "aria-multiline", "aria-multiselectable",
+    "aria-orientation", "aria-pressed", "aria-readonly", "aria-required",
+    "aria-selected", "aria-sort"
   ]);
+  const SAFE_ARIA_VALUE = /^[A-Za-z][A-Za-z-]{0,31}$/;
+  // data-e2e contract values are short identifiers ("conversation-item"). Anything else
+  // (long digit strings, sec_uid-shaped MS4w... tokens, free text with spaces) is an
+  // identifier/personal value and must not be exported verbatim.
+  const SAFE_E2E_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+  const SAFE_VIEWBOX = /^[0-9][0-9.\s-]{0,63}$/;
   const SKIP_CHILDREN = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "IFRAME"]);
 
   const escAttr = (v) => String(v)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 
-  const queryFirst = (sels) => {
+  const queryFirstIn = (root, sels) => {
+    if (!root || typeof root.querySelector !== "function") return null;
     for (const sel of sels) {
       if (!sel) continue;
       try {
-        const el = document.querySelector(sel);
+        const el = root.querySelector(sel);
         if (el) return { el: el, matched: sel };
       } catch (_) { /* invalid selector: try next */ }
     }
     return null;
   };
 
-  // Prefer the check's own container; fall back to its scope, then <body> (bounded),
-  // so a renamed/removed anchor still yields a locatable structural snapshot.
-  let hit = queryFirst(selectors);
-  let found = Boolean(hit);
-  if (!hit) hit = queryFirst(scopeSelectors);
-  if (!hit && document.body) hit = { el: document.body, matched: "body" };
+  // Scope first: when the check declares a scope container, search inside it so a
+  // same-named anchor elsewhere on the page cannot be captured by mistake. Only when
+  // the scope (or the selector inside it) is missing do we fall back to a global
+  // search. No <body> fallback: a missing container reports found=false and the
+  // Python side records container_not_found without writing a skeleton file.
+  let hit = null;
+  const scopeHit = queryFirstIn(document, scopeSelectors);
+  if (scopeHit) hit = queryFirstIn(scopeHit.el, selectors);
+  if (!hit) hit = queryFirstIn(document, selectors);
   if (!hit) {
     return { ok: false, found: false, matched_selector: null, node_count: 0, truncated: false, html: "" };
   }
@@ -55,11 +73,13 @@
       const lower = name.toLowerCase();
       const value = String(list[i].value === null || list[i].value === undefined ? "" : list[i].value);
       if (lower.startsWith("data-e2e") || lower === "role") {
-        out.push(name + '="' + escAttr(value.slice(0, 200)) + '"');
+        const safe = SAFE_E2E_VALUE.test(value) && !value.startsWith("MS4w");
+        out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
       } else if (lower.startsWith("aria-")) {
-        out.push(name + '="' + (FREE_TEXT_ARIA.has(lower) ? "[redacted]" : escAttr(value.slice(0, 100))) + '"');
+        const safe = SAFE_ARIA.has(lower) && SAFE_ARIA_VALUE.test(value);
+        out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
       } else if (lower === "viewbox") {
-        out.push('viewBox="' + escAttr(value.slice(0, 100)) + '"');
+        out.push('viewBox="' + (SAFE_VIEWBOX.test(value) ? escAttr(value) : "[redacted]") + '"');
       }
     }
     return out.length ? " " + out.join(" ") : "";
@@ -89,7 +109,7 @@
   const html = serialize(hit.el, 0);
   return {
     ok: true,
-    found: found,
+    found: true,
     matched_selector: hit.matched,
     node_count: nodeCount,
     truncated: truncated,
