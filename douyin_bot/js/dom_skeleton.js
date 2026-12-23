@@ -19,17 +19,37 @@
   const maxDepth = Math.min(6, Math.max(1, Number(opts.max_depth) || 6));
   const maxNodes = Math.min(300, Math.max(10, Number(opts.max_nodes) || 300));
 
-  // Finite-enum ARIA state attributes whose values cannot carry free text. Every other
-  // aria-* attribute (aria-label, aria-controls, aria-describedby, ...) is redacted:
-  // page code routinely embeds nicknames, message previews or DOM ids in them.
-  const SAFE_ARIA = new Set([
-    "aria-atomic", "aria-autocomplete", "aria-busy", "aria-checked", "aria-current",
-    "aria-disabled", "aria-expanded", "aria-grabbed", "aria-haspopup", "aria-hidden",
-    "aria-invalid", "aria-live", "aria-modal", "aria-multiline", "aria-multiselectable",
-    "aria-orientation", "aria-pressed", "aria-readonly", "aria-required",
-    "aria-selected", "aria-sort"
-  ]);
-  const SAFE_ARIA_VALUE = /^[A-Za-z][A-Za-z-]{0,31}$/;
+  // Per-attribute exact ARIA value enumerations. Checking only the string
+  // shape is not enough (aria-current="Alice" is shape-valid), so each
+  // retained aria-* attribute lists its full finite value domain; any value
+  // outside it, and every other aria-* attribute (aria-label, aria-controls,
+  // aria-describedby, ... -- page code routinely embeds nicknames, message
+  // previews or DOM ids in them), is redacted.
+  const ARIA_BOOL = ["true", "false"];
+  const ARIA_TRISTATE = ["true", "false", "mixed"];
+  const SAFE_ARIA_VALUES = {
+    "aria-atomic": ARIA_BOOL,
+    "aria-autocomplete": ["none", "inline", "list", "both"],
+    "aria-busy": ARIA_BOOL,
+    "aria-checked": ARIA_TRISTATE,
+    "aria-current": ["page", "step", "location", "date", "time", "true", "false"],
+    "aria-disabled": ARIA_BOOL,
+    "aria-expanded": ARIA_BOOL,
+    "aria-grabbed": ARIA_BOOL,
+    "aria-haspopup": ["true", "false", "menu", "listbox", "tree", "grid", "dialog"],
+    "aria-hidden": ARIA_BOOL,
+    "aria-invalid": ["true", "false", "grammar", "spelling"],
+    "aria-live": ["polite", "assertive", "off"],
+    "aria-modal": ARIA_BOOL,
+    "aria-multiline": ARIA_BOOL,
+    "aria-multiselectable": ARIA_BOOL,
+    "aria-orientation": ["horizontal", "vertical"],
+    "aria-pressed": ARIA_TRISTATE,
+    "aria-readonly": ARIA_BOOL,
+    "aria-required": ARIA_BOOL,
+    "aria-selected": ARIA_TRISTATE,
+    "aria-sort": ["ascending", "descending", "none", "other"]
+  };
   // Attribute-name whitelist for data-e2e*: only attributes whose known purpose is a
   // selector/state contract may keep their value. ID-bearing attributes used by this
   // codebase (data-e2e-aweme-id, data-e2e-vid, data-e2e-sec-uid) and ANY unknown
@@ -39,7 +59,16 @@
   // short-identifier contract (no long digit strings, no sec_uid-shaped MS4w...
   // tokens, no free text).
   const SAFE_E2E_ATTRS = new Set(["data-e2e", "data-e2e-state"]);
-  const SAFE_E2E_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+  // Every data-e2e / data-e2e-state value this codebase relies on is a
+  // lowercase hyphenated token (conversation-item, msg-input,
+  // video-player-is-digged, ...), so require exactly that shape: a value
+  // like "Alice", "user_123" or a single bare word is redacted even on a
+  // whitelisted attribute. Residual risk, recorded deliberately: a
+  // hyphenated lowercase nickname written into data-e2e by page code would
+  // still pass; these are selector-contract attributes and the alternative
+  // (a full registry of known values) would need syncing on every site
+  // redesign, which is what the skeleton exists to diagnose.
+  const SAFE_E2E_VALUE = /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
   // Standard ARIA role enumeration (WAI-ARIA 1.2 concrete roles). A role value outside
   // this set is not a real role and may be page-written free text, so it is redacted.
   const SAFE_ROLES = new Set([
@@ -63,12 +92,17 @@
   const SEC_UID_SHAPE = /MS4wLjAB[0-9A-Za-z_-]+/;
   const SYNTHETIC_SEC_UID = "MS4wLjABAAAA_SYNTHETIC_SEC_UID";
   // Editor structure attributes (composer engine detection): boolean/enum-valued, so
-  // only enum values survive; data-state is an identifier-shaped state token.
+  // only enum values survive. data-state is an exact state enumeration (the
+  // codebase reads data-state="play" on the player button); an
+  // identifier-shaped check would let data-state="Alice" through.
   const EDITOR_ENUM_ATTRS = new Set([
     "contenteditable", "data-slate-editor", "data-lexical-editor"
   ]);
   const SAFE_EDITOR_VALUE = /^(|true|false|plaintext-only)$/i;
-  const SAFE_STATE_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+  const SAFE_STATE_VALUES = new Set([
+    "play", "pause", "open", "closed", "active", "inactive", "on", "off",
+    "checked", "unchecked", "visible", "hidden"
+  ]);
   const SKIP_CHILDREN = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "IFRAME"]);
   // Pure-graphics SVG tags: an <svg> is serialized as a single node (viewBox kept)
   // and its subtree is never walked; these tags encountered outside an <svg> are
@@ -130,23 +164,25 @@
         const outName = lower === "viewbox" ? "viewBox" : name;
         out.push(outName + '="' + SYNTHETIC_SEC_UID + '"');
       } else if (lower.startsWith("data-e2e")) {
-        const safe = SAFE_E2E_ATTRS.has(lower) && SAFE_E2E_VALUE.test(value)
-          && !value.startsWith("MS4w");
+        const safe = SAFE_E2E_ATTRS.has(lower) && value.length <= 64
+          && SAFE_E2E_VALUE.test(value);
         out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
       } else if (lower === "role") {
         const role = value.toLowerCase();
         out.push('role="' + (SAFE_ROLES.has(role) ? role : "[redacted]") + '"');
       } else if (lower.startsWith("aria-")) {
-        const safe = SAFE_ARIA.has(lower) && SAFE_ARIA_VALUE.test(value);
-        out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
+        const allowed = SAFE_ARIA_VALUES[lower];
+        const v = value.toLowerCase();
+        const safe = Boolean(allowed) && allowed.includes(v);
+        out.push(name + '="' + (safe ? v : "[redacted]") + '"');
       } else if (lower === "viewbox") {
         out.push('viewBox="' + (SAFE_VIEWBOX.test(value) ? escAttr(value) : "[redacted]") + '"');
       } else if (EDITOR_ENUM_ATTRS.has(lower)) {
         const safe = SAFE_EDITOR_VALUE.test(value);
         out.push(lower + '="' + (safe ? escAttr(value.toLowerCase()) : "[redacted]") + '"');
       } else if (lower === "data-state") {
-        const safe = SAFE_STATE_VALUE.test(value) && !value.startsWith("MS4w");
-        out.push('data-state="' + (safe ? escAttr(value) : "[redacted]") + '"');
+        const v = value.toLowerCase();
+        out.push('data-state="' + (SAFE_STATE_VALUES.has(v) ? v : "[redacted]") + '"');
       }
     }
     return out.length ? " " + out.join(" ") : "";

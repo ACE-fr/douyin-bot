@@ -775,6 +775,15 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
                 "chat.safety_clear", "chat", "required", "pass",
                 "has_login=True,captcha=False",
             ),
+            # Identifier-shaped personal data must not pass as "enum-like".
+            CanaryCheckResult(
+                "work.action_bar_state_and_target", "work", "required", "fail",
+                "nickname=Alice_1,phone=12345678901,account=user_123",
+            ),
+            CanaryCheckResult(
+                "work.xhr_aweme_detail", "work", "required", "pass",
+                "state=active,tier=B,via=player_e2e",
+            ),
         ]
         manifest = build_manifest(checks, None, {}, [], [])
         text = json.dumps(manifest, ensure_ascii=False)
@@ -786,6 +795,17 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
         self.assertIn("[redacted]", by_id["chat.conversation_item_anchor"]["detail_code"])
         self.assertEqual(
             by_id["chat.safety_clear"]["detail_code"], "has_login=True,captcha=False"
+        )
+        for leaked in ("Alice_1", "12345678901", "user_123"):
+            self.assertNotIn(leaked, text)
+        self.assertEqual(
+            by_id["work.action_bar_state_and_target"]["detail_code"],
+            "nickname=[redacted],phone=[redacted],account=[redacted]",
+        )
+        # Legitimate whitelisted detail survives intact.
+        self.assertEqual(
+            by_id["work.xhr_aweme_detail"]["detail_code"],
+            "state=active,tier=B,via=player_e2e",
         )
 
     def test_container_not_found_writes_no_skeleton_file(self) -> None:
@@ -856,6 +876,36 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
                 sorted(p.name for p in target.iterdir()), ["canary_a.json", "keep.txt"]
             )
             self.assertEqual((target / "canary_a.json").read_text(encoding="utf-8"), "old-a")
+
+    def test_dump_fixtures_rollback_failure_preserves_staging_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir)
+            (target / "canary_a.json").write_text("old-a", encoding="utf-8")
+            real_replace = runner_mod.os.replace
+
+            def flaky_replace(src, dst):
+                # Publish of b fails, and restoring a's backup also fails.
+                if Path(dst).parent == target and Path(src).name == "canary_b.json":
+                    raise OSError("simulated publish failure")
+                if Path(src).name == ".backup-canary_a.json":
+                    raise OSError("simulated restore failure")
+                return real_replace(src, dst)
+
+            with mock.patch.object(runner_mod.os, "replace", side_effect=flaky_replace):
+                with self.assertRaises(OSError) as ctx:
+                    dump_canary_fixtures({"a": {"x": 1}, "b": {"y": 2}}, target)
+            # Staging (the only backup of old-a) is preserved, not deleted,
+            # and its path is attached to the exception for manual recovery.
+            staging_dirs = list(target.glob(".canary-staging-*"))
+            self.assertEqual(len(staging_dirs), 1)
+            backup = staging_dirs[0] / ".backup-canary_a.json"
+            self.assertEqual(backup.read_text(encoding="utf-8"), "old-a")
+            self.assertEqual(
+                getattr(ctx.exception, "rollback_backup_dir", None),
+                str(staging_dirs[0]),
+            )
+            notes = getattr(ctx.exception, "__notes__", [])
+            self.assertTrue(any(str(staging_dirs[0]) in n for n in notes))
 
     def test_dump_fixtures_publish_overwrites_same_name_keeps_unrelated(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -935,10 +985,12 @@ const editor = el('div', {
 });
 const badEditor = el('div', {
   contenteditable: 'AliceSecret', 'data-slate-editor': 'yes-secret',
-  'data-state': 'Alice Secret'
+  'data-state': 'Alice Secret', 'data-e2e': 'Alice',
+  'aria-current': 'Alice', 'aria-live': 'shouting'
 });
 const secUidLabel = el('span', {
-  'aria-label': 'chat MS4wLjABAAAAsecretsecuidvalue end'
+  'aria-label': 'chat MS4wLjABAAAAsecretsecuidvalue end',
+  'aria-current': 'page', 'data-state': 'Alice'
 });
 const item = el('div', {
   'data-e2e': 'conversation-item', role: 'listitem',
@@ -1035,6 +1087,13 @@ console.log(JSON.stringify(out));
         self.assertIn('data-state="[redacted]"', html)
         self.assertNotIn("yes-secret", html)
         self.assertNotIn("Alice Secret", html)
+        # Exact-enum aria values: shape-valid free text redacts, real enum keeps.
+        self.assertIn('aria-current="[redacted]"', html)
+        self.assertIn('aria-current="page"', html)
+        self.assertIn('aria-live="[redacted]"', html)
+        # data-e2e must be a lowercase hyphenated token; a bare nickname on a
+        # whitelisted attribute still redacts.
+        self.assertIn('data-e2e="[redacted]"', html)
         # SVG subtree pruned: <svg viewBox> alone, no graphics descendants, and
         # pruning does not count as truncation. Node count: item + name span +
         # role span + editor + bad editor + sec-uid span + svg = 7.

@@ -140,40 +140,95 @@ def capture_dom_skeletons(
         skeletons[result.check_id] = dict(meta)
 
 
+# detail_code is a per-key whitelist, built from the detail strings runner.py
+# actually constructs. Shape-based checks are NOT enough: nickname=Alice_1,
+# phone=12345678901 and account=user_123 are all "identifier-shaped" yet are
+# personal data, so any key not listed here (and any value outside its key's
+# exact domain) is redacted. The key name itself is kept when it is a plain
+# code identifier (keys are written by our code, e.g. nickname=/phone= carry
+# no personal data in the name alone) so the manifest stays diagnosable.
+_BOOL_DETAIL_KEYS = {
+    "has_login", "captcha", "login_modal", "is_muted", "col_rev", "reliable",
+    "has_click_target", "autoplay_on", "mounted", "lazy_trigger",
+    "comment_list", "composer",
+}
+# user_digged comes straight from the XHR payload: 0/1 ints (or None), not bools.
+_USER_DIGGED_VALUES = {"True", "False", "0", "1", "None"}
+_NUMERIC_DETAIL_KEYS = {
+    "anchors", "rows", "fallback_rows", "depth", "biz_type", "boxes",
+    "items", "captured", "bottom", "safe_top", "fallback_safe_top", "count",
+}
+_ENUM_DETAIL_VALUES = {
+    "tier": {"A", "B", "C", "D", "None"},
+    "state": {"active", "inactive", "unknown", "unclear"},
+    "via": {
+        "player_e2e", "detail_share_e2e", "detail_scoped_svg_viewbox",
+        "detail_scoped_zero_label", "detail_share_sibling_fallback",
+    },
+    "kind": {"article", "note", "video", "None"},
+    "engine": {
+        "none", "textarea", "slate", "slate_editor_kit", "lexical",
+        "draftjs", "aria_textbox", "contenteditable", "unknown",
+    },
+    "e2e_state": {
+        "video-player-auto-playing", "video-player-auto-play-on",
+        "video-player-is-digged", "video-player-no-digged",
+        "video-player-is-collected", "video-player-no-collect", "None",
+    },
+    "reason": {
+        "signals_consistent", "degraded_tier_d_only", "all_tiers_unknown",
+        "unclear", "unknown", "None",
+    },
+}
+# reason also carries tier-parameterised codes from evidence.py arbitration.
+_REASON_CODE_RE = re.compile(
+    r"^(tier_[abcd]_internal_conflict|resolved_by_tier_[abcd]_with_warnings)$"
+)
+# Bare (keyless) detail tokens: exact known codes only. A token containing
+# "_" or a digit is no longer treated as self-evidently a code.
 _KNOWN_DETAIL_TOKENS = {
     "ok", "pass", "fail", "degraded", "healthy", "broken", "true", "false",
     "none", "null", "missing", "absent", "present", "found", "not_found",
-    "timeout", "error", "unknown", "slate", "lexical",
+    "timeout", "error", "unknown",
+    "no_conversation_items_found", "conversation_fiber_unavailable",
+    "chat_composer_not_mounted_or_no_open_conversation",
+    "no_conversation_currently_open", "left_scroller_not_found",
+    "no_public_video_link_or_tab_feed_discovered_on_hot",
+    "aweme_detail_xhr_not_captured", "autoplay_switch_absent_on_page",
+    "work_unavailable_or_error_page",
 }
 _DETAIL_KEY_RE = re.compile(r"^[a-z_][a-z0-9_]{0,40}$")
-_DETAIL_ENUM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
-_DETAIL_NUM_RE = re.compile(r"^-?\d+(\.\d+)?$")
+# Counts/measurements only: at most 6 integer digits (phone/ID strings redact).
+_DETAIL_NUM_RE = re.compile(r"^-?\d{1,6}(\.\d{1,3})?$")
 
 
-def _safe_detail_value(value: str) -> Optional[str]:
-    """Return value only when it is provably enum/numeric, never free text."""
+def _safe_detail_value(key: str, value: str) -> Optional[str]:
+    """Return value only when key is whitelisted and value is in its domain."""
     v = value.strip().strip("'\"")
-    if not v or v.startswith("MS4w"):
+    if key in _BOOL_DETAIL_KEYS:
+        return v if v in ("True", "False", "None") else None
+    if key == "user_digged":
+        return v if v in _USER_DIGGED_VALUES else None
+    if key in _NUMERIC_DETAIL_KEYS:
+        return v if _DETAIL_NUM_RE.match(v) else None
+    allowed = _ENUM_DETAIL_VALUES.get(key)
+    if allowed is not None:
+        if v in allowed:
+            return v
+        if key == "reason" and _REASON_CODE_RE.match(v):
+            return v
         return None
-    low = v.lower()
-    if low in _KNOWN_DETAIL_TOKENS or (len(v) == 1 and v.isalpha()):
-        return v
-    if _DETAIL_NUM_RE.match(v):
-        # Counts/measurements only; long digit strings are identifiers.
-        return v if len(v.replace("-", "").replace(".", "")) <= 12 else None
-    # Enum-shaped AND self-evidently a code (contains _ or a digit); a bare word
-    # could be a nickname or message fragment, so redact it.
-    if _DETAIL_ENUM_RE.match(v) and ("_" in v or any(ch.isdigit() for ch in v)):
-        return v
     return None
 
 
 def safe_detail_code(result: CanaryCheckResult) -> str:
     """Diagnosable but leak-free replacement for raw check detail in manifest.json.
 
-    Keeps key=value pairs whose value is boolean/numeric/short-enum and bare
-    known/enum tokens; every other fragment (nicknames, previews, exception
-    strings, raw IDs) collapses to [redacted].
+    Per-key whitelist (see tables above): boolean keys keep True/False,
+    numeric keys keep short counts, enum keys keep exact known values, bare
+    tokens keep exact known codes. Everything else -- unknown keys, unknown
+    enum values, nicknames, phone/account identifiers, exception strings,
+    raw IDs -- collapses to [redacted].
     """
     raw = str(result.detail or "").strip()
     if not raw:
@@ -185,11 +240,10 @@ def safe_detail_code(result: CanaryCheckResult) -> str:
         if "=" in token:
             key, _, value = token.partition("=")
             if _DETAIL_KEY_RE.match(key):
-                safe = _safe_detail_value(value)
+                safe = _safe_detail_value(key, value)
                 parts.append(f"{key}={safe}" if safe is not None else f"{key}=[redacted]")
                 continue
-        safe = _safe_detail_value(token)
-        parts.append(safe if safe is not None else "[redacted]")
+        parts.append(token if token in _KNOWN_DETAIL_TOKENS else "[redacted]")
     # Collapse consecutive redactions so exception strings stay one marker.
     collapsed = []
     for part in parts:

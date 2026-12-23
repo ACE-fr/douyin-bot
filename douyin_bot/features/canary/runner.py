@@ -232,7 +232,11 @@ def dump_canary_fixtures(
     overwriting same-named files, leaving unrelated files untouched) once every
     staged write succeeded. Any failure mid-write or mid-publish rolls back:
     staging is removed, already-published files are withdrawn and overwritten
-    originals restored, so the target directory gains no new files.
+    originals restored, so the target directory gains no new files. That
+    guarantee assumes the rollback filesystem operations themselves succeed;
+    if withdrawing/restoring also fails, the staging directory (holding the
+    only backup of overwritten originals) is preserved instead of deleted
+    and its path is attached to the raised exception for manual recovery.
     """
     target_dir = Path(out_dir)
     shared_id_map: Dict[str, str] = {}
@@ -299,6 +303,7 @@ def dump_canary_fixtures(
     dumped: List[Dict[str, Any]] = []
     published: List[Path] = []
     backups: Dict[Path, Path] = {}
+    keep_staging = False
     try:
         for key, text, out_path in final_texts:
             res = diag_mod.export_sanitized_fixture(
@@ -317,21 +322,36 @@ def dump_canary_fixtures(
         for _key, _text, out_path in final_texts:
             os.replace(staging / out_path.name, out_path)
             published.append(out_path)
-    except BaseException:
+    except BaseException as exc:
+        rollback_errors: List[str] = []
         for out_path in published:
             try:
                 out_path.unlink()
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"withdraw {out_path}: {rb_exc}")
         for out_path, backup in backups.items():
             if backup.exists() and not out_path.exists():
                 try:
                     os.replace(backup, out_path)
-                except OSError:
-                    pass
+                except OSError as rb_exc:
+                    rollback_errors.append(f"restore {backup} -> {out_path}: {rb_exc}")
+        if rollback_errors:
+            # Never delete the only backup of overwritten originals when the
+            # rollback itself failed; keep staging and surface its path.
+            keep_staging = True
+            note = (
+                "canary fixture rollback incomplete; staging backup preserved "
+                f"at {staging} for manual recovery: " + "; ".join(rollback_errors)
+            )
+            try:
+                exc.add_note(note)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            exc.rollback_backup_dir = str(staging)  # type: ignore[attr-defined]
         raise
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
     return dumped
 
 def _probe_chat_domain(
