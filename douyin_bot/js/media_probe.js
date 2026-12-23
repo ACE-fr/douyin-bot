@@ -1,7 +1,7 @@
 (function(args) {
   "use strict";
   const opts = (args && typeof args === "object") ? args : {};
-  const action = String(opts.action || "probe"); // "probe" | "disable_autoplay" | "pause_media" | "click_play_btn" | "detail_bar"
+  const action = String(opts.action || "probe");
 
   const safeStr = (v, maxLen) => {
     if (v === null || v === undefined) return "";
@@ -215,7 +215,6 @@
           is_share: Boolean(el === shareEl || (el.getAttribute && el.getAttribute("data-e2e") === "video-share-icon-container"))
         };
       });
-      // Match inside [data-e2e="detail-video-info"] by semantic viewBox / zeroLabel first, share-container structure fallback
       let matched = null;
       let matchVia = null;
       if (actionType === "share") {
@@ -254,6 +253,441 @@
       state_candidates: stateCandidates,
       detail_bar: detailBar
     };
+  }
+
+  // --- Unified Read-Module Media / Note / Article / Comment-List Readiness Probes ---
+
+  if (action === "video_hydrate") {
+    const url = (typeof location !== "undefined" && location.href) ? String(location.href) : "";
+    const v = querySafe(document, "video").find(x => x.getBoundingClientRect().width > 100);
+    const vOk = Boolean(v && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 2);
+    return { url: url, vOk: vOk };
+  }
+
+  if (action === "note_hydrate") {
+    const url = (typeof location !== "undefined" && location.href) ? String(location.href) : "";
+    const pc = document.querySelector('[data-e2e="player-container"]');
+    const hasImg = pc ? querySafe(pc, "img").some(i => i.naturalWidth > 100) : false;
+    const hasCtrl = pc ? Boolean(pc.querySelector("xg-icon.xgplayer-play")) : false;
+    return { url: url, hasImg: hasImg, hasCtrl: hasCtrl };
+  }
+
+  if (action === "comment_list_ready") {
+    const minW = typeof opts.min_w === "number" ? opts.min_w : 0;
+    const minH = typeof opts.min_h === "number" ? opts.min_h : 0;
+    const countMode = Boolean(opts.count_mode);
+    const includeRestricted = Boolean(opts.include_restricted);
+    const lists = querySafe(document, '[data-e2e="comment-list"]').map(el => {
+      const r = el.getBoundingClientRect();
+      const cs = getStyle(el);
+      return { el: el, r: r, cs: cs, area: Math.max(0, r.width) * Math.max(0, r.height) };
+    }).filter(x => {
+      if (minW > 0 || minH > 0) {
+        return x.cs.display !== "none" && x.cs.visibility !== "hidden" && x.r.width > minW && x.r.height > minH;
+      }
+      return x.r.height > 0;
+    });
+    lists.sort((a, b) => b.area - a.area);
+    const list = lists.length ? lists[0].el : null;
+    if (!list) return countMode ? -1 : false;
+    const items = querySafe(list, '[data-e2e="comment-item"]').length;
+    const emptyRe = includeRestricted
+      ? /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/
+      : /暂时没有更多评论|暂无评论|抢首评/;
+    const empty = emptyRe.test(list.innerText || "");
+    if (countMode) {
+      return items > 0 ? items : (empty ? 0 : -1);
+    }
+    return items > 0 || empty;
+  }
+
+  if (action === "note_carousel_state") {
+    const pc = document.querySelector('[data-e2e="player-container"]');
+    if (!pc) return { has_pc: false };
+    const pcRect = pc.getBoundingClientRect();
+    let bestCounter = null;
+    for (const el of querySafe(pc, "div,span")) {
+      const txt = (el.innerText || "").trim().replace(/\s+/g, "");
+      const m = txt.match(/^(\d+)\/(\d+)$/);
+      if (!m) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || r.width > 180 || r.height > 80) continue;
+      const p = el.parentElement;
+      const has3 = Boolean(p && p.children && p.children.length === 3 && p.children[1] === el);
+      const area = r.width * r.height;
+      const cand = {
+        cur: parseInt(m[1], 10),
+        total: parseInt(m[2], 10),
+        text: txt,
+        has3: has3,
+        area: area,
+        rect: [r.x, r.y, r.width, r.height],
+        prev_rect: has3 ? (() => { const pr = p.children[0].getBoundingClientRect(); return [pr.x, pr.y, pr.width, pr.height]; })() : null,
+        next_rect: has3 ? (() => { const nr = p.children[2].getBoundingClientRect(); return [nr.x, nr.y, nr.width, nr.height]; })() : null
+      };
+      if (!bestCounter || (cand.has3 && !bestCounter.has3) || (cand.has3 === bestCounter.has3 && cand.area < bestCounter.area)) {
+        bestCounter = cand;
+      }
+    }
+    const imgs = querySafe(pc, "img").map(img => {
+      const r = img.getBoundingClientRect();
+      const cx = r.x + r.width / 2;
+      const inPc = cx >= pcRect.x - 10 && cx <= pcRect.x + pcRect.width + 10 && r.width > 100 && r.height > 100;
+      return {
+        src: img.currentSrc || img.src || "",
+        complete: img.complete,
+        natW: img.naturalWidth,
+        natH: img.naturalHeight,
+        rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+        cls: String(img.className || ""),
+        inPc: inPc
+      };
+    }).filter(i => i.natW > 100 || i.rect[2] > 100);
+    const activeImgs = imgs.filter(i => i.inPc);
+    activeImgs.sort((a, b) => (b.cls ? 1 : 0) - (a.cls ? 1 : 0));
+    const activeImg = activeImgs[0] || null;
+    const uniqueSrcs = Array.from(new Set(imgs.map(i => i.src).filter(Boolean)));
+    const swiperSlides = querySafe(pc, ".dySwiperSlide").length;
+    return {
+      has_pc: true,
+      url: (typeof location !== "undefined" && location.href) ? String(location.href) : "",
+      pc_rect: { x: pcRect.x, y: pcRect.y, width: pcRect.width, height: pcRect.height },
+      counter: bestCounter,
+      active_img: activeImg,
+      unique_img_count: uniqueSrcs.length,
+      swiper_slides: swiperSlides
+    };
+  }
+
+  if (action === "note_flip_slide") {
+    const childIdx = Number(opts.child_idx) || 0;
+    const pc = document.querySelector('[data-e2e="player-container"]');
+    if (!pc) return false;
+    for (const el of querySafe(pc, "div,span")) {
+      const txt = (el.innerText || "").trim().replace(/\s+/g, "");
+      if (/^\d+\/\d+$/.test(txt) && el.parentElement && el.parentElement.children && el.parentElement.children.length === 3 && el.parentElement.children[1] === el) {
+        el.parentElement.children[childIdx].click();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (action === "note_meta") {
+    const descOnly = Boolean(opts.desc_only);
+    const nd = document.querySelector('[data-e2e="note-detail"]') || document;
+    const userInfo = nd.querySelector('[data-e2e="user-info"]');
+    if (descOnly) {
+      if (userInfo && userInfo.parentElement) {
+        const siblings = Array.from(userInfo.parentElement.children || []);
+        const uiIdx = siblings.indexOf(userInfo);
+        for (let i = uiIdx + 1; i < siblings.length; i++) {
+          const txt = (siblings[i].innerText || "").trim();
+          if (txt && !/^(相关推荐|评论)/.test(txt)) return txt;
+        }
+      }
+      return "";
+    }
+    let author = "";
+    if (userInfo) {
+      for (const a of querySafe(userInfo, 'a[href*="/user/"]')) {
+        const t = (a.innerText || "").trim();
+        if (t) { author = t; break; }
+      }
+      if (!author) {
+        author = ((userInfo.innerText || "").split(/\n+/)[0] || "").trim();
+      }
+    }
+    let desc = "";
+    let descContainer = null;
+    if (userInfo && userInfo.parentElement) {
+      const siblings = Array.from(userInfo.parentElement.children || []);
+      const uiIdx = siblings.indexOf(userInfo);
+      for (let i = uiIdx + 1; i < siblings.length; i++) {
+        const el = siblings[i];
+        const r = el.getBoundingClientRect();
+        const txt = (el.innerText || "").trim();
+        if (!txt || r.height <= 0) continue;
+        if (/^(相关推荐|评论)/.test(txt)) break;
+        descContainer = el;
+        desc = txt;
+        break;
+      }
+    }
+    let expanded = false;
+    if (descContainer) {
+      const expBtn = querySafe(descContainer, "span,button,div").find(el => {
+        if (el.children && el.children.length > 0) return false;
+        if ((el.textContent || "").trim() !== "展开") return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (expBtn) {
+        try { expBtn.click(); expanded = true; } catch (_) {}
+      }
+    }
+    return { author: author, desc: desc, expanded: expanded, page_title: document.title || "" };
+  }
+
+  if (action === "article_dom") {
+    const pickText = (sels, root) => {
+      const base = root || document;
+      for (const s of sels) {
+        const el = base.querySelector(s);
+        if (el && (el.innerText || "").trim()) return (el.innerText || "").trim();
+      }
+      return "";
+    };
+    let container = document.querySelector(
+      'article, [data-e2e="article-detail"], [data-e2e="article-content"], '
+      + '[class*="article-detail"], [class*="articleDetail"], [class*="article-content"], [class*="articleContent"]'
+    );
+    if (!container) {
+      const cands = querySafe(document, "main, section, div").filter(el => {
+        if (el.closest && el.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container')) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 320 || r.height < 120) return false;
+        const ps = querySafe(el, "p, h1, h2, h3");
+        const txt = (el.innerText || "").trim();
+        return (ps.length >= 2 || txt.length >= 180) && txt.length < 100000;
+      }).sort((a, b) => {
+        const pa = querySafe(a, "p").length;
+        const pb = querySafe(b, "p").length;
+        if (pb !== pa) return pb - pa;
+        return (a.innerText || "").length - (b.innerText || "").length;
+      });
+      container = cands[0] || document.body;
+    }
+    const title = pickText([
+      '[data-e2e="article-title"]',
+      '[class*="article-title"]',
+      '[class*="articleTitle"]',
+      "article h1",
+      "h1"
+    ]);
+    let author = "";
+    const userInfo = document.querySelector('[data-e2e="user-info"], [data-e2e="article-author"]');
+    if (userInfo) {
+      const a = userInfo.querySelector('a[href*="/user/"]');
+      author = (a && (a.innerText || "").trim()) || ((userInfo.innerText || "").split(/\n+/)[0] || "").trim();
+    }
+    if (!author) {
+      const authorLink = querySafe(document, 'a[href*="/user/"]').find(a => {
+        const href = a.getAttribute("href") || "";
+        if (href.includes("/user/self")) return false;
+        if (a.closest && a.closest('[data-e2e="comment-list"], #merge-all-comment-container')) return false;
+        const r = a.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && (a.innerText || "").trim().length > 0;
+      });
+      if (authorLink) author = (authorLink.innerText || "").trim();
+    }
+    let publishTime = "";
+    const timeEl = querySafe(document, "span, div, time").find(el => {
+      if (el.children && el.children.length > 0) return false;
+      if (el.closest && el.closest('[data-e2e="comment-list"], #merge-all-comment-container')) return false;
+      const t = (el.textContent || "").trim();
+      const pubRe = /^发布时间[:：]?/;
+      const dateRe = /^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}/;
+      return pubRe.test(t) || dateRe.test(t);
+    });
+    if (timeEl) publishTime = (timeEl.textContent || "").trim();
+
+    const paragraphs = [];
+    let rawText = "";
+    if (container) {
+      const clone = container.cloneNode(true);
+      querySafe(
+        clone,
+        '[data-e2e="comment-list"], #merge-all-comment-container, #comment-input-container, '
+        + '.comment-input-container, [data-e2e="user-info"], nav, header, footer, script, style'
+      ).forEach(n => n.remove());
+      const blockEls = querySafe(clone, "p, h1, h2, h3, h4, li, blockquote").filter(el =>
+        !el.querySelector("p, h1, h2, h3, h4, blockquote")
+      );
+      for (const b of blockEls) {
+        const t = (b.innerText || b.textContent || "").trim();
+        if (t) paragraphs.push(t);
+      }
+      rawText = (clone.innerText || "").trim();
+    }
+    if (!paragraphs.length) {
+      const liveParas = querySafe(document, "p").filter(p => {
+        if (p.closest && p.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container, [data-e2e="user-info"]')) return false;
+        const r = p.getBoundingClientRect();
+        return r.width >= 260 && r.height > 0 && (p.innerText || "").trim().length > 0;
+      });
+      for (const p of liveParas) {
+        paragraphs.push((p.innerText || "").trim());
+      }
+    }
+    const inlineImages = [];
+    const seenSrc = new Set();
+    const imgRoot = container || document;
+    for (const img of querySafe(imgRoot, "img")) {
+      if (img.closest && img.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container, [data-e2e="user-info"]')) {
+        continue;
+      }
+      const src = img.currentSrc || img.src || "";
+      if (!src || src.startsWith("data:") || seenSrc.has(src)) continue;
+      const r = img.getBoundingClientRect();
+      const nw = img.naturalWidth || 0;
+      const nh = img.naturalHeight || 0;
+      if (nw < 120 && r.width < 120) continue;
+      if (nh > 0 && nh < 60 && r.height < 60) continue;
+      seenSrc.add(src);
+      inlineImages.push({
+        index: inlineImages.length + 1,
+        url: src,
+        alt: (img.alt || "").trim(),
+        natural_size: [nw, nh],
+        rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }
+      });
+    }
+    return {
+      url: (typeof location !== "undefined" && location.href) ? String(location.href) : "",
+      page_title: document.title || "",
+      title: title,
+      author: author,
+      publish_time: publishTime,
+      paragraphs: paragraphs,
+      raw_text: rawText.slice(0, 60000),
+      inline_images: inlineImages,
+      has_container: Boolean(container && container !== document.body)
+    };
+  }
+
+  if (action === "article_scroll_image") {
+    const targetSrc = safeStr(opts.src, 2000);
+    const el = querySafe(document, "img").find(i => (i.currentSrc || i.src) === targetSrc);
+    if (!el) return null;
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "center", inline: "nearest" });
+    }
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+
+  if (action === "video_seek_check") {
+    return (async () => {
+      const prevGrid = Array.isArray(opts.prev_grid) ? opts.prev_grid : null;
+      const targetTs = Number(opts.ts) || 0;
+      const v = querySafe(document, "video").find(x => {
+        const r = x.getBoundingClientRect();
+        return r.width > 100 && r.height > 100 && Number.isFinite(x.duration) && x.duration > 0;
+      }) || querySafe(document, "video").find(x => Number.isFinite(x.duration) && x.duration > 0);
+      if (!v) return { ok: false, reason: "no_video_element" };
+      v.muted = true;
+      if (!v.paused && typeof v.pause === "function") v.pause();
+
+      const sampleCanvas = () => {
+        try {
+          const c = document.createElement("canvas");
+          c.width = 32;
+          c.height = 18;
+          const ctx = c.getContext("2d");
+          ctx.drawImage(v, 0, 0, 32, 18);
+          const data = ctx.getImageData(0, 0, 32, 18).data;
+          const grid = [];
+          let sum = 0;
+          let nz = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            const lum = Math.round((data[i] + data[i + 1] + data[i + 2]) / 3);
+            grid.push(lum);
+            sum += lum;
+            if (lum > 5) nz++;
+          }
+          return {
+            grid: grid,
+            luma: +(sum / grid.length).toFixed(2),
+            nonZeroPct: +(nz * 100 / grid.length).toFixed(1),
+            err: null
+          };
+        } catch (e) {
+          return { grid: null, luma: null, nonZeroPct: null, err: String(e).slice(0, 120) };
+        }
+      };
+
+      const gridMad = (a, b) => {
+        if (!a || !b || a.length !== b.length) return 999;
+        let s = 0;
+        for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+        return +(s / a.length).toFixed(2);
+      };
+
+      const prevT = v.currentTime;
+      const target = Math.max(0.05, Math.min(targetTs, Math.max(0.05, v.duration - 0.15)));
+      const seeked = await new Promise(resolve => {
+        let done = false;
+        const finish = (val) => { if (!done) { done = true; resolve(val); } };
+        if (Math.abs(v.currentTime - target) < 0.08 && v.readyState >= 2) {
+          finish(true);
+          return;
+        }
+        v.addEventListener("seeked", () => finish(true), { once: true });
+        setTimeout(() => finish(false), 5000);
+        try { v.currentTime = target; } catch (_) { finish(false); }
+      });
+
+      const tStart = Date.now();
+      while (v.readyState < 2 && Date.now() - tStart < 3000) {
+        await new Promise(r => setTimeout(r, 80));
+      }
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (!v.paused && typeof v.pause === "function") v.pause();
+
+      let sample = sampleCanvas();
+      let mad = prevGrid ? gridMad(sample.grid, prevGrid) : 999;
+      let kicked = false;
+
+      if (prevGrid && sample.grid && Math.abs(target - prevT) >= 1.5 && mad < 0.8) {
+        for (let i = 0; i < 6; i++) {
+          await new Promise(r => setTimeout(r, 150));
+          sample = sampleCanvas();
+          mad = gridMad(sample.grid, prevGrid);
+          if (mad >= 0.8) break;
+        }
+        if (mad < 0.8) {
+          kicked = true;
+          try {
+            v.muted = true;
+            const playPromise = v.play();
+            if (playPromise && typeof playPromise.catch === "function") playPromise.catch(() => {});
+            await new Promise(resolve => {
+              let done = false;
+              const fin = () => { if (!done) { done = true; resolve(); } };
+              if (typeof v.requestVideoFrameCallback === "function") {
+                v.requestVideoFrameCallback(() => fin());
+              }
+              setTimeout(fin, 450);
+            });
+            v.pause();
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          } catch (_) {}
+          sample = sampleCanvas();
+          mad = gridMad(sample.grid, prevGrid);
+        }
+      }
+
+      const staleFrame = Boolean(prevGrid && sample.grid && Math.abs(target - prevT) >= 1.5 && mad < 0.5);
+      const r = v.getBoundingClientRect();
+      return {
+        ok: seeked && v.readyState >= 2 && v.videoWidth > 0,
+        seeked: seeked,
+        target_t: +target.toFixed(2),
+        actual_t: +v.currentTime.toFixed(2),
+        readyState: v.readyState,
+        vw: v.videoWidth,
+        vh: v.videoHeight,
+        luma_mean: sample.luma,
+        non_zero_pct: sample.nonZeroPct,
+        canvas_err: sample.err,
+        grid: sample.grid,
+        diff_from_prev: prevGrid ? mad : null,
+        kicked: kicked,
+        stale_frame: staleFrame,
+        rect: { x: r.x, y: r.y, width: r.width, height: r.height }
+      };
+    })();
   }
 
   return { ok: false, error: "unsupported_action:" + action };

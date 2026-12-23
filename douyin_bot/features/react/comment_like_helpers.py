@@ -164,8 +164,8 @@ def tag_comment_like_button(cdp: dc.CDPClient, item_nonce: str) -> Optional[str]
 
 def inspect_tagged_comment_like_button(cdp: dc.CDPClient, btn_nonce: str) -> Optional[Dict[str, Any]]:
     """
-    Read live DOM + React Fiber (isDigged, otherDiggCount, commentInfo.cid / camelCase userDigged)
-    + SVG computed fill/stroke color (Tier D advisory only) from the tagged comment-like button.
+    Read live DOM + packaged fiber_reader.js (`kind='commentInfo'`) + SVG computed fill/stroke
+    color (Tier D advisory only) from the tagged comment-like button.
     """
     raw = cdp.call_js_fn(
         """(function(args) {
@@ -183,33 +183,6 @@ def inspect_tagged_comment_like_button(cdp: dc.CDPClient, btn_nonce: str) -> Opt
             if (cs.fill && cs.fill !== 'none') fills.push(cs.fill);
             if (cs.stroke && cs.stroke !== 'none') strokes.push(cs.stroke);
         }
-        let fiberIsDigged = null;
-        let fiberDiggCount = null;
-        let fiberCid = '';
-        try {
-            const fk = Object.keys(btn).find(k => k.startsWith('__reactFiber'));
-            let f = fk ? btn[fk] : null;
-            for (let d = 0; d < 14 && f; d++, f = f.return) {
-                const pr = f.memoizedProps || {};
-                if (typeof pr.isDigged === 'boolean') {
-                    fiberIsDigged = pr.isDigged;
-                    if (typeof pr.otherDiggCount === 'number') fiberDiggCount = pr.otherDiggCount;
-                    if (pr.commentInfo && pr.commentInfo.cid) fiberCid = String(pr.commentInfo.cid);
-                    break;
-                }
-                if (pr.commentInfo && typeof pr.commentInfo === 'object') {
-                    if (pr.commentInfo.cid && !fiberCid) fiberCid = String(pr.commentInfo.cid);
-                    if (typeof pr.commentInfo.userDigged === 'number' && fiberIsDigged === null) {
-                        fiberIsDigged = (pr.commentInfo.userDigged === 1);
-                    } else if (typeof pr.commentInfo.user_digged === 'number' && fiberIsDigged === null) {
-                        fiberIsDigged = (pr.commentInfo.user_digged === 1);
-                    }
-                    if (fiberDiggCount === null && typeof pr.commentInfo.diggCount === 'number') {
-                        fiberDiggCount = pr.commentInfo.diggCount;
-                    }
-                }
-            }
-        } catch (_) {}
         const cls = String(btn.className || '');
         const ariaPressed = btn.getAttribute('aria-pressed');
         const e2eState = btn.getAttribute('data-e2e-state') || '';
@@ -222,13 +195,13 @@ def inspect_tagged_comment_like_button(cdp: dc.CDPClient, btn_nonce: str) -> Opt
             class_name: cls.slice(0, 80),
             e2e_state: e2eState || null,
             aria_pressed: ariaPressed,
-            fiber_is_digged: fiberIsDigged,
-            fiber_digg_count: fiberDiggCount,
-            fiber_cid: fiberCid,
+            fiber_is_digged: null,
+            fiber_digg_count: null,
+            fiber_cid: '',
             fiber_comment: {
-                cid: fiberCid || null,
-                is_digged: fiberIsDigged,
-                digg_count: fiberDiggCount,
+                cid: null,
+                is_digged: null,
+                digg_count: null,
             },
             active_signal: activeSignal,
             inactive_signal: inactiveSignal,
@@ -243,7 +216,39 @@ def inspect_tagged_comment_like_button(cdp: dc.CDPClient, btn_nonce: str) -> Opt
     })""",
         args={"tag_attr": cdpmod.TARGET_TAG_ATTR, "nonce": str(btn_nonce or "")},
     )
-    return raw if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("fiber_is_digged") is None and not raw.get("fiber_cid"):
+        try:
+            call_file = getattr(cdp, "call_js_file", None)
+            if callable(call_file):
+                fres = call_file(
+                    "fiber_reader.js",
+                    {
+                        "selector": f'[{cdpmod.TARGET_TAG_ATTR}="{btn_nonce}"]',
+                        "kind": "commentInfo",
+                    },
+                )
+                if isinstance(fres, dict) and fres.get("found") is True and isinstance(fres.get("data"), dict):
+                    fdata = fres["data"]
+                    fcid = str(fdata.get("cid") or "").strip()
+                    fis_digged = fdata.get("is_digged") if isinstance(fdata.get("is_digged"), bool) else None
+                    fdigg_cnt = (
+                        fdata.get("digg_count")
+                        if isinstance(fdata.get("digg_count"), int) and not isinstance(fdata.get("digg_count"), bool)
+                        else None
+                    )
+                    raw["fiber_is_digged"] = fis_digged
+                    raw["fiber_digg_count"] = fdigg_cnt
+                    raw["fiber_cid"] = fcid
+                    raw["fiber_comment"] = {
+                        "cid": fcid or None,
+                        "is_digged": fis_digged,
+                        "digg_count": fdigg_cnt,
+                    }
+        except Exception:
+            pass
+    return raw
 
 
 def read_comment_like_state(

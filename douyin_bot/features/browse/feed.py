@@ -10,6 +10,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.js import call_js_asset
 from .parsers_common import (
     BROWSE_MAX_ITEMS,
     DEFAULT_BROWSE_DWELL,
@@ -186,113 +187,7 @@ def _feed_item_needs_hydration(item: Dict[str, Any]) -> bool:
 
 
 def read_active_feed_item(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
-    raw = cdp.eval_js("""(() => {
-        const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
-        const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
-        const pickVisible = (sel) => {
-            const nodes = [...document.querySelectorAll(sel)];
-            if (!nodes.length) return null;
-            let best = null, bestArea = -1;
-            for (const el of nodes) {
-                const cs = getComputedStyle(el);
-                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) continue;
-                const r = el.getBoundingClientRect();
-                if (r.width < 100 || r.height < 100) continue;
-                const ow = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left));
-                const oh = Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
-                const area = ow * oh;
-                if (area > bestArea) { bestArea = area; best = el; }
-            }
-            return bestArea > 0 ? best : null;
-        };
-        const active = pickVisible('[data-e2e="feed-active-video"]')
-            || pickVisible('[data-e2e="feed-live"]')
-            || pickVisible('.swiper-slide-active')
-            || document.querySelector('[data-e2e="feed-active-video"]')
-            || document.querySelector('[data-e2e="feed-live"]')
-            || document.querySelector('.swiper-slide-active');
-        if (!active) return {found: false, url: location.href};
-
-        // Primary source: React Fiber memoizedProps.item (populated from tick 1 with exact integer stats!)
-        const extractFiberItem = (startEl) => {
-            if (!startEl) return null;
-            const fk = Object.keys(startEl).find(k => k.startsWith('__reactFiber$'));
-            if (!fk) return null;
-            let cur = startEl[fk];
-            for (let d = 0; cur && d < 20; d++, cur = cur.return) {
-                const p = cur.memoizedProps;
-                if (!p || typeof p !== 'object') continue;
-                const it = p.item || p.awemeInfo || p.aweme || null;
-                if (it && typeof it === 'object' && (it.awemeId || it.aweme_id || it.stats || it.authorInfo)) {
-                    const stats = it.stats || it.statistics || {};
-                    const auth = it.authorInfo || it.author || {};
-                    const vidObj = it.video || {};
-                    const rawDur = it.duration !== undefined
-                        ? it.duration
-                        : (vidObj.duration !== undefined ? vidObj.duration : null);
-                    return {
-                        aweme_id: String(it.awemeId || it.aweme_id || '').trim(),
-                        aweme_type: it.awemeType !== undefined ? it.awemeType : it.aweme_type,
-                        is_live: Boolean(it.isLive || it.cellRoom || it.roomId),
-                        title: safe(String(it.desc || '').trim(), 200),
-                        author: safe(String(auth.nickname || '').trim(), 60),
-                        author_sec_uid: String(auth.secUid || auth.sec_uid || '').trim(),
-                        duration_ms: rawDur,
-                        follow_status: auth.followStatus !== undefined ? auth.followStatus : auth.follow_status,
-                        follower_status: auth.followerStatus !== undefined ? auth.followerStatus : auth.follower_status,
-                        digg_count: stats.diggCount !== undefined ? stats.diggCount : stats.digg_count,
-                        comment_count: stats.commentCount !== undefined ? stats.commentCount : stats.comment_count,
-                        collect_count: stats.collectCount !== undefined ? stats.collectCount : stats.collect_count,
-                        share_count: stats.shareCount !== undefined ? stats.shareCount : stats.share_count,
-                        user_digged: it.userDigged !== undefined ? it.userDigged : it.user_digged,
-                        user_collected: it.userCollected !== undefined ? it.userCollected : it.collect_stat,
-                    };
-                }
-            }
-            return null;
-        };
-        const fiber = extractFiberItem(active) || extractFiberItem(active.firstElementChild);
-
-        const vid = (active.getAttribute('data-e2e-vid') || '').trim();
-        const isLiveEl = Boolean(
-            active.getAttribute('data-e2e') === 'feed-live'
-            || active.querySelector('[data-e2e="feed-live"], [data-e2e="live-room-entry"], [class*="live-card"], [class*="living"]')
-        );
-        const authorEl = active.querySelector('[data-e2e="feed-video-nickname"], [data-e2e="video-author-name"], a[href*="/user/"]');
-        const authorHref = authorEl ? (authorEl.getAttribute('href') || (authorEl.closest('a[href*="/user/"]') ? authorEl.closest('a[href*="/user/"]').getAttribute('href') : '') || '') : '';
-        const secM = authorHref.match(/\\/user\\/([^/?#]+)/);
-        const descEl = active.querySelector('[data-e2e="video-desc"]');
-        const diggEl = active.querySelector('[data-e2e="video-player-digg"]');
-        const collectEl = active.querySelector('[data-e2e="video-player-collect"]');
-        const commentEl = active.querySelector('[data-e2e="feed-comment-icon"]');
-        const shareEl = active.querySelector('[data-e2e="video-player-share"]');
-        const vidEl = active.querySelector('video');
-        const domDur = (vidEl && Number.isFinite(vidEl.duration) && vidEl.duration > 0)
-            ? +vidEl.duration.toFixed(2)
-            : null;
-        const hasCarousel = Boolean(active.querySelector('.dySwiperSlide, [data-e2e="note-detail"]'));
-        const bodyTxt = safe((active.innerText || '').trim(), 240);
-        return {
-            found: true,
-            url: location.href,
-            fiber,
-            aweme_id: vid,
-            duration: domDur,
-            has_live_el: isLiveEl,
-            live_hint_text: bodyTxt,
-            author: authorEl ? safe((authorEl.innerText || '').trim().replace(/^@/, ''), 60) : '',
-            author_sec_uid: (secM && secM[1] !== 'self') ? decodeURIComponent(secM[1]) : '',
-            title: descEl ? safe((descEl.innerText || '').trim(), 200) : '',
-            is_note: hasCarousel,
-            digg_state: diggEl ? (diggEl.getAttribute('data-e2e-state') || '') : '',
-            digg_count: diggEl ? safe((diggEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
-            collect_state: collectEl ? (collectEl.getAttribute('data-e2e-state') || '') : '',
-            collect_count: collectEl ? safe((collectEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
-            comment_count: commentEl ? safe((commentEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
-            share_count: shareEl ? safe((shareEl.innerText || '').trim().replace(/\\s+/g, ' '), 30) : '',
-        };
-    })()""") or {"found": False}
-
+    raw = call_js_asset(cdp, "fiber_reader.js", args={"action": "read_active_feed_item"}) or {"found": False}
     return parse_feed_item_snapshot(raw)
 
 
@@ -321,7 +216,7 @@ def _advance_one_feed_item(cdp: cdpmod.CDPClient, direction: str = "next") -> Tu
     sig_before = _feed_item_signature(before)
 
     try:
-        cdp.eval_js("if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); true;")
+        call_js_asset(cdp, "page_probe.js", args={"action": "blur_active"})
     except Exception:
         pass
 
@@ -344,15 +239,10 @@ def _advance_one_feed_item(cdp: cdpmod.CDPClient, direction: str = "next") -> Tu
         return True, f"key_{key}", cur
 
     arrow_e2e = "video-switch-next-arrow" if direction == "next" else "video-switch-prev-arrow"
-    arrow_pt = cdp.call_js_fn(
-        """(function(args) {
-        const el = document.querySelector('[data-e2e="' + args.arrow_e2e + '"]');
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        if (r.width <= 4 || r.height <= 4) return null;
-        return {x: +(r.x + r.width / 2).toFixed(1), y: +(r.y + r.height / 2).toFixed(1)};
-    })""",
-        args={"arrow_e2e": arrow_e2e},
+    arrow_pt = call_js_asset(
+        cdp,
+        "locator.js",
+        args={"action": "feed_arrow_btn", "arrow_e2e": arrow_e2e},
     )
     if arrow_pt:
         cdp.human_click(arrow_pt["x"], arrow_pt["y"])
@@ -492,12 +382,7 @@ def run_feed(
                     if source == "recommend" and not clicked_nav:
                         u_now = str(cdp.eval_js("location.href") or "")
                         if "/jingxuan" in u_now:
-                            nav_pt = cdp.eval_js("""(() => {
-                                const a = [...document.querySelectorAll('a[href]')].find(e => (e.innerText || '').trim() === '推荐' && e.getBoundingClientRect().left < 200);
-                                if (!a) return null;
-                                const r = a.getBoundingClientRect();
-                                return {x: r.x + r.width/2, y: r.y + r.height/2};
-                            })()""")
+                            nav_pt = call_js_asset(cdp, "locator.js", args={"action": "feed_recommend_nav"})
                             if nav_pt:
                                 cdp.human_click(nav_pt["x"], nav_pt["y"])
                                 clicked_nav = True
@@ -749,30 +634,7 @@ def _read_hotboard_dom_fallback(
     cdp: cdpmod.CDPClient,
     limit: int = DEFAULT_HOTBOARD_LIMIT,
 ) -> List[Dict[str, Any]]:
-    raw_links = cdp.eval_js("""(() => {
-        const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
-        const container = document.querySelector('[data-e2e="feed-right-list-container"]');
-        const links = container
-            ? [...container.querySelectorAll('li a[href*="/hot/"]')]
-            : [...document.querySelectorAll('a[href*="/hot/"]')].filter(
-                a => !a.closest('#douyin-header, header, nav, [data-e2e="douyin-navigation"]')
-              );
-        const out = [];
-        for (let i = 0; i < links.length; i++) {
-            const a = links[i];
-            const href = a.getAttribute('href') || '';
-            const li = a.closest('li') || a;
-            const text = safe((a.innerText || '').trim().replace(/\\s+/g, ' '), 160);
-            const rowText = safe((li.innerText || '').trim().replace(/\\s+/g, ' '), 220);
-            out.push({
-                dom_index: i,
-                href,
-                text,
-                row_text: rowText,
-            });
-        }
-        return out;
-    })()""")
+    raw_links = call_js_asset(cdp, "locator.js", args={"action": "hotboard_dom_links"})
     if not isinstance(raw_links, list):
         return []
     return parse_hotboard_dom_links(raw_links, limit=limit)

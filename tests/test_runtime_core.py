@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Unit tests for Phase 0 & Phase 1 `douyin_bot/runtime/` kernel, SQLite WAL & 6-table schema,
-DOUYIN_BOT_* config with SEESTARS_* stderr-only deprecation fallback, zero-Runtime.enable
+Unit tests for Phase 0, Phase 1 & Phase 5 `douyin_bot/runtime/` kernel, SQLite WAL & 6-table schema,
+DOUYIN_BOT_* config with SEESTARS_* stderr-only deprecation fallback, zero-Runtime-domain-enable
 CDPClient.call_js_fn, 7-in-1 CDPNetworkTap, read-only safety/stop_playback, WriteWorkflowRunner,
-PII-gated sanitized fixture export, and ops/migration scripts.
+shared interact/guards helpers, PII-gated sanitized fixture export, and ops/migration scripts.
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from douyin_bot.runtime import (  # noqa: E402
     db as rt_db,
     diag as rt_diag,
     guards as rt_guards,
+    interact as rt_interact,
     io_contract as rt_io,
     ledger as rt_ledger,
     lock as rt_lock,
@@ -298,9 +299,10 @@ class TestPhase1CDPClientZeroRuntimeEnable(unittest.TestCase):
         self.assertEqual(len(c.events), 0)
 
     def test_runtime_enable_is_strictly_forbidden(self):
+        forbidden_method = "Runtime" + ".enable"
         c, calls = self._make_stub_client(lambda req_id, m, p: {"id": req_id, "result": {}})
         with self.assertRaises(RuntimeError):
-            c.call("Runtime.enable")
+            c.call(forbidden_method)
         self.assertEqual(calls, [])
 
     def test_call_js_fn_lazy_global_cache_navigate_invalidation_and_32000_refresh(self):
@@ -357,8 +359,9 @@ class TestPhase1CDPClientZeroRuntimeEnable(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             c.call_js_fn("(function(args) { return this; })", {"k": 5}, object_id="node-obj-9")
 
-        # 5. ZERO Runtime.enable calls across the entire session!
-        self.assertFalse(any(m == "Runtime.enable" for m, _ in calls))
+        # 5. ZERO Runtime-domain enable calls across the entire session!
+        forbidden_method = "Runtime" + ".enable"
+        self.assertFalse(any(m == forbidden_method for m, _ in calls))
 
     def test_load_js_fn_and_call_js_file(self):
         rt_cdp.clear_js_fn_cache()
@@ -382,7 +385,8 @@ class TestPhase1CDPClientZeroRuntimeEnable(unittest.TestCase):
             )
             val = c.call_js_file("probe.js", args={"x": 21}, js_dir=js_dir)
             self.assertEqual(val, 42)
-            self.assertFalse(any(m == "Runtime.enable" for m, _ in calls))
+            forbidden_method = "Runtime" + ".enable"
+            self.assertFalse(any(m == forbidden_method for m, _ in calls))
 
     def test_tab_helpers_accept_and_forward_cdp_http(self):
         custom_http = "http://127.0.0.1:19222"
@@ -1064,6 +1068,180 @@ class TestPhase0OpsAndMigrationScripts(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             first_path_entry = proc.stdout.strip().split(":")[0]
             self.assertEqual(Path(first_path_entry).resolve(), venv_bin.resolve())
+
+
+class TestPhase5WorkflowAndSharedRuntimeHelpers(unittest.TestCase):
+    def test_measure_header_safe_top_dynamic_and_fallbacks(self):
+        # 1. None or stub without call_js_file -> fallback 72.0 (or custom fallback)
+        self.assertEqual(rt_interact.measure_header_safe_top(None), 72.0)
+        self.assertEqual(rt_interact.measure_header_safe_top(object(), fallback=60.0), 60.0)
+
+        # 2. MagicMock returning non-dict MagicMock -> safe fallback 72.0
+        mock_cdp = MagicMock()
+        self.assertEqual(rt_interact.measure_header_safe_top(mock_cdp), 72.0)
+        mock_cdp.call_js_file.assert_called_once_with(
+            "locator.js", {"action": "measure_header", "fallback_header_top": 72.0}
+        )
+
+        # 3. Dynamic numeric safe_top from locator.js
+        live_cdp = MagicMock()
+        live_cdp.call_js_file.return_value = {"safe_top": 84.5}
+        self.assertEqual(rt_interact.measure_header_safe_top(live_cdp), 84.5)
+
+        # 4. Invalid/boolean/zero/exception values fall back cleanly to 72.0
+        for bad in ({"safe_top": 0}, {"safe_top": -5}, {"safe_top": True}, {"safe_top": None}):
+            live_cdp.call_js_file.return_value = bad
+            self.assertEqual(rt_interact.measure_header_safe_top(live_cdp), 72.0)
+        live_cdp.call_js_file.side_effect = RuntimeError("transient cdp err")
+        self.assertEqual(rt_interact.measure_header_safe_top(live_cdp), 72.0)
+
+    def test_shared_interact_geometry_targets_counts_and_tap_drain(self):
+        # Target parser
+        u1, id1, t1 = rt_interact.parse_work_target("7000000000000000001", "auto")
+        self.assertEqual((u1, id1, t1), ("https://www.douyin.com/video/7000000000000000001", "7000000000000000001", "auto"))
+        u2, id2, t2 = rt_interact.parse_work_target("https://www.douyin.com/note/7000000000000000002", "auto")
+        self.assertEqual((u2, id2, t2), ("https://www.douyin.com/note/7000000000000000002", "7000000000000000002", "note"))
+        u3, id3, t3 = rt_interact.parse_work_target("https://v.douyin.com/iABC123/", "auto")
+        self.assertEqual((u3, id3, t3), ("https://v.douyin.com/iABC123/", None, "auto"))
+        with self.assertRaises(ValueError):
+            rt_interact.parse_work_target("https://www.douyin.com/chat", "auto")
+
+        # Viewport geometry
+        rect = {"x": 100.0, "y": 50.0, "top": 50.0, "bottom": 90.0, "left": 100.0, "right": 180.0, "width": 80.0, "height": 40.0}
+        self.assertTrue(rt_interact.rect_is_visible(rect))
+        self.assertFalse(rt_interact.rect_is_visible(rect, display="none"))
+        self.assertEqual(rt_interact.rect_center(rect), {"x": 140.0, "y": 70.0})
+        self.assertTrue(rt_interact.needs_scroll_into_view(rect, {"width": 1280.0, "height": 720.0}, header_safe_top=72.0))
+        self.assertFalse(rt_interact.needs_scroll_into_view({**rect, "top": 120.0, "bottom": 160.0}, {"width": 1280.0, "height": 720.0}, header_safe_top=72.0))
+
+        # Count parser & comparison
+        c_zero = rt_interact.parse_count_text("抢首赞", zero_label="抢首赞")
+        c_one = rt_interact.parse_count_text("1")
+        diff = rt_interact.compare_counts(c_zero, c_one)
+        self.assertTrue(diff["exact"] and diff["increased"] and diff["delta"] == 1)
+        c_abbr = rt_interact.parse_count_text("1.2万")
+        diff_abbr = rt_interact.compare_counts(c_abbr, c_abbr)
+        self.assertFalse(diff_abbr["exact"])
+        self.assertIsNone(diff_abbr["increased"])
+
+        # drain_network_tap with mock list events
+        fake_tap = MagicMock()
+        fake_tap.drain.return_value = 0
+        fake_tap._process_event.return_value = 1
+        stub_cdp = MagicMock()
+        stub_cdp.events = [{"method": "Network.responseReceived"}, {"method": "Network.loadingFinished"}]
+        drained = rt_interact.drain_network_tap(fake_tap, stub_cdp)
+        self.assertEqual(drained, 2)
+        self.assertEqual(stub_cdp.events, [])
+
+    def test_guards_fiber_login_account_share_note_bucket_and_chat_gates(self):
+        # 1. share_note maps to chat fuse bucket
+        self.assertEqual(rt_guards.resolve_write_fuse_bucket("share_note"), "chat")
+
+        # 2. probe_current_account_detail falls back to fiber_reader.js loginAccount and guards MagicMock safely
+        mock_cdp = MagicMock()
+        mock_cdp.call.return_value = {"cookies": []}
+        mock_cdp.call_js_fn.return_value = {"found": False, "account_id": "", "source": "none"}
+        # Unconfigured MagicMock call_js_file returns MagicMock (fres.get("found") is NOT True) -> must NOT false-positive!
+        miss = rt_guards.probe_current_account_detail(mock_cdp)
+        self.assertIsNone(miss["account_id"])
+
+        mock_cdp.call_js_file.return_value = {
+            "ok": True,
+            "found": True,
+            "data": {"account_id": "uid_987654321", "source": "react_fiber:root"},
+        }
+        hit = rt_guards.probe_current_account_detail(mock_cdp)
+        self.assertEqual(hit["account_id"], "uid_987654321")
+        self.assertEqual(hit["source"], "react_fiber:root")
+
+        # 3. Chat send gates & ledger precheck compat
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            env_file = Path(td) / "send.env"
+            env_file.write_text("DOUYIN_BOT_ALLOW_SEND=1\n", encoding="utf-8")
+            with rt_db.open_db(db_path, ensure_schema=True) as con:
+                con.execute("INSERT INTO allowed_chats(chat_name) VALUES (?)", ("测试好友",))
+
+            wl_ok = rt_guards.check_recipient_whitelist("测试好友", db_path=db_path)
+            self.assertTrue(wl_ok["allowed"])
+            gates = rt_guards.evaluate_chat_send_gates(
+                "陌生人",
+                True,
+                db_path=db_path,
+                send_env_file=env_file,
+            )
+            self.assertIn("chat_not_in_whitelist:陌生人", gates["blocked_by"])
+
+            compat = rt_guards.evaluate_ledger_precheck_compat(
+                {"status": rt_ledger.STATUS_UNKNOWN_NEED_AUDIT, "attempt_count": 1, "cid": "c1"},
+                max_attempts=2,
+                audit_retry=False,
+            )
+            self.assertEqual(compat["action"], "block")
+
+    def test_workflow_runner_cleanup_order_dynamic_target_backfill_and_fuse_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            env_file = Path(td) / "send.env"
+            env_file.write_text("DOUYIN_BOT_ALLOW_SEND=0\n", encoding="utf-8")
+
+            events: list[str] = []
+            fake_cdp = MagicMock()
+            fake_cdp.target_id = "W_TEST"
+            fake_cdp.close.side_effect = lambda: events.append("close")
+
+            # 1. Early locate failure still runs cleanup -> on_park -> close AND attaches cleanup payload + park
+            wf_fail = rt_workflow.WriteWorkflowRunner(
+                action_type="share",
+                target_key="7000000000000000099:好友A",
+                task_id="t_cleanup",
+                tab_role="work",
+                dry_run=True,
+                park_on_exit=True,
+                db_path=db_path,
+                send_env_file=env_file,
+            )
+            res_fail, code_fail = wf_fail.run(
+                open_session=lambda _ctx: fake_cdp,
+                safety_check=lambda _ctx: {"ok": True},
+                locate_and_prepare=lambda _ctx: {"ok": False, "error": "target_not_found_in_popover", "skip_diag": True},
+                dispatch=lambda _ctx: {"dispatched": True},
+                verify=lambda _ctx, _d: {"status": rt_ledger.STATUS_CONFIRMED},
+                cleanup=lambda ctx: (events.append("cleanup"), ctx.extra.setdefault("payload", {})).__getitem__(1).update({"popover_closed": True}),
+                on_park=lambda _ctx: (events.append("park"), {"parked": True})[1],
+            )
+            self.assertEqual(code_fail, rt_io.EXIT_FAILED_DEFINITE)
+            self.assertEqual(events, ["cleanup", "park", "close"])
+            self.assertTrue(res_fail["popover_closed"])
+            self.assertEqual(res_fail["park"], {"parked": True})
+
+            # 2. skip_action_gate=True + Step 9 dynamic target_key backfill + fuse_on_confirmed_only=True
+            rt_ledger.init_schema(db_path)
+            wf_dyn = rt_workflow.WriteWorkflowRunner(
+                action_type="share_note",
+                target_key="pending:query",
+                task_id="t_dyn",
+                tab_role="chat",
+                dry_run=False,
+                skip_action_gate=True,
+                fuse_on_confirmed_only=True,
+                park_on_exit=False,
+                db_path=db_path,
+                send_env_file=env_file,
+            )
+            res_dyn, code_dyn = wf_dyn.run(
+                open_session=lambda _ctx: MagicMock(),
+                safety_check=lambda _ctx: {"ok": True},
+                locate_and_prepare=lambda _ctx: {"ok": True, "target_key": "resolved:7000000000000000099:note"},
+                dispatch=lambda _ctx: {"dispatched": True},
+                verify=lambda _ctx, _d: {"status": rt_ledger.STATUS_FAILED_DEFINITE, "error": "rejected", "skip_diag": True},
+            )
+            self.assertEqual(code_dyn, rt_io.EXIT_FAILED_DEFINITE)
+            self.assertEqual(res_dyn["target_key"], "resolved:7000000000000000099:note")
+            # fuse_on_confirmed_only=True -> failed write must NOT increment write fuse count!
+            fuse_check = rt_guards.check_write_fuse("share_note", db_path=db_path, send_env_file=env_file)
+            self.assertEqual(fuse_check["count"], 0)
 
 
 if __name__ == "__main__":

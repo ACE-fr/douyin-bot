@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.js import call_js_asset
 from .comments import extract_hot_comments
 from .common import (
     ARTICLE_NOISE_LINE_RE,
@@ -383,139 +384,12 @@ def merge_article_data(
 
 def _extract_article_dom(cdp: CDPClient) -> Dict[str, Any]:
     """Extract structured title, author, publish_time, paragraphs, and inline images from /article/ DOM."""
-    return cdp.eval_js("""(() => {
-        const pickText = (sels, root = document) => {
-            for (const s of sels) {
-                const el = root.querySelector(s);
-                if (el && (el.innerText || '').trim()) return (el.innerText || '').trim();
-            }
-            return '';
-        };
-
-        // Locate main article container (explicit semantic selectors first, then largest text block excluding comments/header/sidebar)
-        let container = document.querySelector(
-            'article, [data-e2e="article-detail"], [data-e2e="article-content"], '
-            + '[class*="article-detail"], [class*="articleDetail"], [class*="article-content"], [class*="articleContent"]'
-        );
-        if (!container) {
-            const cands = [...document.querySelectorAll('main, section, div')].filter(el => {
-                if (el.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container')) return false;
-                const r = el.getBoundingClientRect();
-                if (r.width < 320 || r.height < 120) return false;
-                const ps = el.querySelectorAll('p, h1, h2, h3');
-                const txt = (el.innerText || '').trim();
-                return (ps.length >= 2 || txt.length >= 180) && txt.length < 100000;
-            }).sort((a, b) => {
-                const pa = a.querySelectorAll('p').length, pb = b.querySelectorAll('p').length;
-                if (pb !== pa) return pb - pa;
-                return (a.innerText || '').length - (b.innerText || '').length;
-            });
-            container = cands[0] || document.body;
-        }
-
-        const title = pickText([
-            '[data-e2e="article-title"]',
-            '[class*="article-title"]',
-            '[class*="articleTitle"]',
-            'article h1',
-            'h1',
-        ]);
-
-        let author = '';
-        const userInfo = document.querySelector('[data-e2e="user-info"], [data-e2e="article-author"]');
-        if (userInfo) {
-            const a = userInfo.querySelector('a[href*="/user/"]');
-            author = (a && (a.innerText || '').trim()) || ((userInfo.innerText || '').split(/\\n+/)[0] || '').trim();
-        }
-        if (!author) {
-            const authorLink = [...document.querySelectorAll('a[href*="/user/"]')].find(a => {
-                const href = a.getAttribute('href') || '';
-                if (href.includes('/user/self')) return false;
-                if (a.closest('[data-e2e="comment-list"], #merge-all-comment-container')) return false;
-                const r = a.getBoundingClientRect();
-                return r.width > 0 && r.height > 0 && (a.innerText || '').trim().length > 0;
-            });
-            if (authorLink) author = (authorLink.innerText || '').trim();
-        }
-
-        // Publish time
-        let publishTime = '';
-        const timeEl = [...document.querySelectorAll('span, div, time')].find(el => {
-            if (el.children.length > 0) return false;
-            if (el.closest('[data-e2e="comment-list"], #merge-all-comment-container')) return false;
-            const t = (el.textContent || '').trim();
-            return /^发布时间[:：]?/.test(t) || /^\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}/.test(t);
-        });
-        if (timeEl) publishTime = (timeEl.textContent || '').trim();
-
-        // Extract clean body paragraphs from container while strictly excluding comment section & headers.
-        // Live /article/ pages render wide body <p> elements (~802px) directly above [data-e2e="comment-list"].
-        const paragraphs = [];
-        let rawText = '';
-        if (container) {
-            const clone = container.cloneNode(true);
-            clone.querySelectorAll(
-                '[data-e2e="comment-list"], #merge-all-comment-container, #comment-input-container, '
-                + '.comment-input-container, [data-e2e="user-info"], nav, header, footer, script, style'
-            ).forEach(n => n.remove());
-
-            const blockEls = [...clone.querySelectorAll('p, h1, h2, h3, h4, li, blockquote')].filter(el => {
-                return !el.querySelector('p, h1, h2, h3, h4, blockquote');
-            });
-            for (const b of blockEls) {
-                const t = (b.innerText || b.textContent || '').trim();
-                if (t) paragraphs.push(t);
-            }
-            rawText = (clone.innerText || '').trim();
-        }
-        if (!paragraphs.length) {
-            const liveParas = [...document.querySelectorAll('p')].filter(p => {
-                if (p.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container, [data-e2e="user-info"]')) return false;
-                const r = p.getBoundingClientRect();
-                return r.width >= 260 && r.height > 0 && (p.innerText || '').trim().length > 0;
-            });
-            for (const p of liveParas) {
-                paragraphs.push((p.innerText || '').trim());
-            }
-        }
-
-        // Extract meaningful inline images (exclude avatars / icons / comment images)
-        const inlineImages = [];
-        const seenSrc = new Set();
-        const imgRoot = container || document;
-        for (const img of imgRoot.querySelectorAll('img')) {
-            if (img.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container, [data-e2e="user-info"]')) {
-                continue;
-            }
-            const src = img.currentSrc || img.src || '';
-            if (!src || src.startsWith('data:') || seenSrc.has(src)) continue;
-            const r = img.getBoundingClientRect();
-            const nw = img.naturalWidth || 0;
-            const nh = img.naturalHeight || 0;
-            if (nw < 120 && r.width < 120) continue;
-            if (nh > 0 && nh < 60 && r.height < 60) continue;
-            seenSrc.add(src);
-            inlineImages.push({
-                index: inlineImages.length + 1,
-                url: src,
-                alt: (img.alt || '').trim(),
-                natural_size: [nw, nh],
-                rect: {x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height)},
-            });
-        }
-
-        return {
-            url: location.href,
-            page_title: document.title || '',
-            title,
-            author,
-            publish_time: publishTime,
-            paragraphs,
-            raw_text: rawText.slice(0, 60000),
-            inline_images: inlineImages,
-            has_container: Boolean(container && container !== document.body),
-        };
-    })()""") or {}
+    return call_js_asset(
+        cdp,
+        "media_probe.js",
+        args={"action": "article_dom"},
+        prefer_eval_for_stub=True,
+    ) or {}
 
 
 def _capture_article_inline_screenshots(
@@ -536,16 +410,10 @@ def _capture_article_inline_screenshots(
         src = img.get("url") or ""
         if not src:
             continue
-        scrolled = cdp.call_js_fn(
-            """(function(args) {
-            const targetSrc = String((args && args.src) || '');
-            const el = [...document.querySelectorAll('img')].find(i => (i.currentSrc || i.src) === targetSrc);
-            if (!el) return null;
-            el.scrollIntoView({block: 'center', inline: 'nearest'});
-            const r = el.getBoundingClientRect();
-            return {x: r.x, y: r.y, width: r.width, height: r.height};
-        })""",
-            args={"src": src},
+        scrolled = call_js_asset(
+            cdp,
+            "media_probe.js",
+            args={"action": "article_scroll_image", "src": src},
         )
         if not scrolled:
             continue
@@ -753,12 +621,7 @@ def _read_article_on_page(
         while time.time() < deadline_c and not budget.expired():
             cdp.pump_events(0.25)
             net.collect(cdp)
-            c_ready = cdp.eval_js("""(() => {
-                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
-                if (!list) return false;
-                if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
-                return /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
-            })()""")
+            c_ready = call_js_asset(cdp, "media_probe.js", args={"action": "comment_list_ready"})
             if c_ready:
                 break
 

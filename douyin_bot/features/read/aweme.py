@@ -49,65 +49,17 @@ from .common import (
 from .note import _read_note_on_page, run_read_note
 from .replies import _read_comments_on_page, run_comments
 from .video import _read_video_on_page, run_read_video
+from douyin_bot.js import call_js_asset
 from .article import run_read_article
 
 
 def _probe_page_type_dom(cdp: CDPClient) -> Dict[str, Any]:
-    return cdp.eval_js("""(() => {
-        const url = location.href || '';
-        const pathname = location.pathname || '';
-        const v = [...document.querySelectorAll('video')].find(x => {
-            const r = x.getBoundingClientRect();
-            return r.width > 100 && r.height > 100;
-        });
-        const hasVideoReady = Boolean(v && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 1);
-        const pc = document.querySelector('[data-e2e="player-container"]');
-        const hasNoteDetail = Boolean(document.querySelector('[data-e2e="note-detail"]'));
-        let hasCarouselCounter = false;
-        let hasNoteImages = false;
-        if (pc) {
-            hasNoteImages = [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100);
-            if (pc.querySelector('.dySwiperSlide')) hasCarouselCounter = true;
-            if (!hasCarouselCounter) {
-                for (const el of pc.querySelectorAll('div,span')) {
-                    const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-                    if (/^\\d+\\/\\d+$/.test(txt)) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0 && r.width <= 180 && r.height <= 80) {
-                            hasCarouselCounter = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        const articleEl = document.querySelector('article, [data-e2e="article-detail"], [data-e2e="article-content"], [class*="article-content"], [class*="articleContent"]');
-        const wideParas = [...document.querySelectorAll('p')].filter(p => {
-            if (p.closest('#douyin-header, header, nav, [data-e2e="comment-list"], #merge-all-comment-container')) return false;
-            const r = p.getBoundingClientRect();
-            return r.width >= 300 && (p.innerText || '').trim().length >= 15;
-        });
-        const articleTextLen = articleEl
-            ? (articleEl.innerText || '').trim().length
-            : wideParas.reduce((acc, p) => acc + (p.innerText || '').trim().length, 0);
-        // Live gotcha: /article/ pages can still contain BGM/mini-player <video> elements!
-        // Always prioritize pathname '/article/' before checking video elements.
-        const hasArticleDom = Boolean(
-            pathname.startsWith('/article/')
-            || (articleEl && articleTextLen > 60 && !hasVideoReady && !hasNoteDetail)
-        );
-        return {
-            url,
-            ready_state: document.readyState || '',
-            has_video_el: Boolean(v),
-            has_video_ready: hasVideoReady,
-            has_note_detail: hasNoteDetail,
-            has_carousel_counter: hasCarouselCounter,
-            has_note_images: hasNoteImages,
-            has_article_dom: hasArticleDom,
-            article_text_len: articleTextLen,
-        };
-    })()""") or {}
+    return call_js_asset(
+        cdp,
+        "page_probe.js",
+        args={"action": "page_type_dom"},
+        prefer_eval_for_stub=True,
+    ) or {}
 
 
 def _summarize_detect_info(detect_info: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:

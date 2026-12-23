@@ -7,6 +7,7 @@ import json
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.js import call_js_asset
 from .parsers_common import (
     NOTIFICATIONS_URL_RE,
     ListNetworkCapture,
@@ -38,40 +39,7 @@ def _trigger_notifications_panel(
     containing [data-e2e="cur-filter"]. Polls up to ~2.5s after hover before falling back to click.
     """
     def _probe_notice_btn() -> Dict[str, Any]:
-        raw_pt = cdp.eval_js("""(() => {
-            const hdr = document.querySelector('#douyin-header, header') || document;
-            const maxHdrBottom = (hdr !== document ? Math.max(80, (hdr.getBoundingClientRect().bottom || 56) + 40) : Math.max(80, (window.innerHeight || 720) * 0.16));
-            const matchNotice = (el) => {
-                const r = el.getBoundingClientRect();
-                if (r.width < 16 || r.height < 16 || r.width > 140 || r.height > 80 || r.bottom > maxHdrBottom) return false;
-                const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-                return txt === '通知' || /^通知\\d*\\+?$/.test(txt);
-            };
-            let target = [...hdr.querySelectorAll('[data-e2e="something-button"]')].find(matchNotice) || null;
-            if (!target) {
-                for (const sel of ['[data-e2e="douyin-header-notice"]', '[data-e2e="header-notice"]', '[aria-label*="通知"]']) {
-                    const cands = [...hdr.querySelectorAll(sel)].filter(el => {
-                        const r = el.getBoundingClientRect();
-                        return r.width >= 16 && r.height >= 16 && r.top >= 0 && r.bottom <= maxHdrBottom;
-                    });
-                    if (cands.length) { target = cands[0]; break; }
-                }
-            }
-            if (!target) {
-                const cands = [...hdr.querySelectorAll('div, span, button, a')].filter(matchNotice);
-                cands.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
-                target = cands[0] || null;
-            }
-            if (!target) return {found: false};
-            const r = target.getBoundingClientRect();
-            return {
-                found: true,
-                e2e: target.getAttribute('data-e2e') || '',
-                x: +(r.x + r.width / 2).toFixed(1),
-                y: +(r.y + r.height / 2).toFixed(1),
-                text: (target.innerText || '').trim().slice(0, 30),
-            };
-        })()""")
+        raw_pt = call_js_asset(cdp, "locator.js", args={"action": "notice_probe_btn"})
         return raw_pt if isinstance(raw_pt, dict) else {"found": False}
 
     pt = _probe_notice_btn()
@@ -80,12 +48,7 @@ def _trigger_notifications_panel(
 
     def _is_panel_open() -> bool:
         try:
-            return bool(cdp.eval_js("""(() => {
-                const cf = document.querySelector('[data-e2e="cur-filter"]');
-                if (!cf) return false;
-                const r = cf.getBoundingClientRect();
-                return r.width > 4 && r.height > 4;
-            })()"""))
+            return bool(call_js_asset(cdp, "locator.js", args={"action": "notice_panel_open"}))
         except Exception:
             return False
 
@@ -145,18 +108,7 @@ def _select_notifications_filter(cdp: cdpmod.CDPClient, category: str) -> Dict[s
     if not label or category == "all":
         return {"switched": False, "reason": "all_default"}
 
-    raw_cur = cdp.eval_js("""(() => {
-        const el = document.querySelector('[data-e2e="cur-filter"]');
-        if (!el) return {found: false};
-        const r = el.getBoundingClientRect();
-        if (r.width <= 4 || r.height <= 4) return {found: false};
-        return {
-            found: true,
-            text: (el.innerText || '').trim(),
-            x: +(r.x + r.width / 2).toFixed(1),
-            y: +(r.y + r.height / 2).toFixed(1),
-        };
-    })()""")
+    raw_cur = call_js_asset(cdp, "locator.js", args={"action": "notice_cur_filter"})
     cur_pt = raw_cur if isinstance(raw_cur, dict) else {"found": False}
     if not cur_pt.get("found"):
         return {"switched": False, "reason": "cur_filter_not_found"}
@@ -166,32 +118,10 @@ def _select_notifications_filter(cdp: cdpmod.CDPClient, category: str) -> Dict[s
     cdp.human_click(cur_pt["x"], cur_pt["y"])
     time.sleep(0.35)
 
-    raw_opt = cdp.call_js_fn(
-        """(function(args) {
-        const label = String((args && args.label) || '');
-        const isVis = (el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 10 && r.height > 10 && r.top >= 0 && r.bottom <= window.innerHeight;
-        };
-        const matchOpt = (el) => isVis(el) && (el.innerText || '').trim().replace(/\\s+/g, '') === label;
-        // Zero obfuscated hashes: use ARIA/semantic dropdown options first, then scoped text match near cur-filter
-        let opt = [...document.querySelectorAll('[role="option"], [role="menuitem"], li')].find(matchOpt) || null;
-        if (!opt) {
-            const cf = document.querySelector('[data-e2e="cur-filter"]');
-            const root = (cf && (cf.closest('[class*="popover"], [role="dialog"]') || cf.parentElement)) || document;
-            const cands = [...root.querySelectorAll('div, span, li')].filter(el => el !== cf && matchOpt(el));
-            cands.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
-            opt = cands[0] || null;
-        }
-        if (!opt) return {found: false};
-        const r = opt.getBoundingClientRect();
-        return {
-            found: true,
-            x: +(r.x + r.width / 2).toFixed(1),
-            y: +(r.y + r.height / 2).toFixed(1),
-        };
-    })""",
-        args={"label": label},
+    raw_opt = call_js_asset(
+        cdp,
+        "locator.js",
+        args={"action": "notice_filter_option", "label": label},
     )
     opt_pt = raw_opt if isinstance(raw_opt, dict) else {"found": False}
     if not opt_pt.get("found"):
@@ -208,76 +138,10 @@ def _read_notifications_dom_fallback(
     limit: int = 20,
     unread_only: bool = False,
 ) -> Dict[str, Any]:
-    raw_items = cdp.call_js_fn(
-        """(function(args) {
-        const maxOut = Number((args && args.max_out) || 40);
-        const safe = (s, n) => Array.from(String(s || '')).slice(0, n).join('');
-        const nameCards = [...document.querySelectorAll('[data-e2e="user-name-card"]')];
-        const out = [];
-        const seenCards = new Set();
-        if (nameCards.length) {
-            for (let i = 0; i < nameCards.length && out.length < maxOut; i++) {
-                const nc = nameCards[i];
-                const card = nc.closest('li') || (nc.parentElement && nc.parentElement.parentElement) || nc.parentElement || nc;
-                if (seenCards.has(card)) continue;
-                seenCards.add(card);
-                const txt = safe((card.innerText || '').trim().replace(/\\s+/g, ' '), 240);
-                if (!txt) continue;
-                const userA = card.querySelector('a[href*="/user/"]');
-                const workA = card.querySelector('a[href*="/video/"], a[href*="/note/"], a[href*="/article/"]');
-                const secM = userA ? (userA.getAttribute('href') || '').match(/\\/user\\/([^/?#]+)/) : null;
-                const workM = workA ? (workA.getAttribute('href') || '').match(/\\/(video|note|article)\\/(\\d{15,22})/) : null;
-                const unreadDot = Boolean(card.querySelector('[class*="unread"], [class*="badge"], [class*="dot"]'));
-                const hasFollowBtn = Boolean(card.querySelector('[data-e2e="notice-follow-button"]'));
-                out.push({
-                    notice_id: card.getAttribute('data-notice-id') || ('dom_' + (i + 1)),
-                    type: hasFollowBtn && /关注/.test(txt) ? 'follow' : undefined,
-                    from_user: {
-                        nickname: safe((nc.innerText || '').trim(), 60),
-                        sec_uid: secM ? decodeURIComponent(secM[1]) : '',
-                        unique_id: '',
-                    },
-                    content: txt,
-                    aweme_id: workM ? workM[2] : '',
-                    work_url: workM ? ('https://www.douyin.com/' + workM[1] + '/' + workM[2]) : '',
-                    cid: '',
-                    time: '',
-                    is_unread: unreadDot,
-                });
-            }
-            return out;
-        }
-        const pop = document.querySelector('[data-e2e="notice-list"], [class*="notice-list"], [class*="NoticeList"], [class*="notification"]')
-            || document.querySelector('[role="dialog"], [class*="popover"]');
-        if (!pop) return [];
-        const rows = [...pop.querySelectorAll('li, [class*="notice-item"], [class*="NoticeItem"]')];
-        for (let i = 0; i < rows.length && out.length < maxOut; i++) {
-            const row = rows[i];
-            const txt = safe((row.innerText || '').trim().replace(/\\s+/g, ' '), 240);
-            if (!txt) continue;
-            const userA = row.querySelector('a[href*="/user/"]');
-            const workA = row.querySelector('a[href*="/video/"], a[href*="/note/"], a[href*="/article/"]');
-            const secM = userA ? (userA.getAttribute('href') || '').match(/\\/user\\/([^/?#]+)/) : null;
-            const workM = workA ? (workA.getAttribute('href') || '').match(/\\/(video|note|article)\\/(\\d{15,22})/) : null;
-            const unreadDot = Boolean(row.querySelector('[class*="unread"], [class*="badge"], [class*="dot"]'));
-            out.push({
-                notice_id: row.getAttribute('data-notice-id') || ('dom_' + (i + 1)),
-                from_user: {
-                    nickname: userA ? safe((userA.innerText || '').trim(), 60) : '',
-                    sec_uid: secM ? decodeURIComponent(secM[1]) : '',
-                    unique_id: '',
-                },
-                content: txt,
-                aweme_id: workM ? workM[2] : '',
-                work_url: workM ? ('https://www.douyin.com/' + workM[1] + '/' + workM[2]) : '',
-                cid: '',
-                time: '',
-                is_unread: unreadDot,
-            });
-        }
-        return out;
-    })""",
-        args={"max_out": int(limit * 2)},
+    raw_items = call_js_asset(
+        cdp,
+        "locator.js",
+        args={"action": "notice_dom_fallback", "max_out": int(limit * 2)},
     ) or []
 
     parsed: List[Dict[str, Any]] = []
@@ -305,134 +169,7 @@ def _read_notifications_dom_online_map(cdp: cdpmod.CDPClient) -> Dict[str, str]:
     Walks up from each matched badge to its enclosing notification card and extracts the clean sibling nickname.
     """
     try:
-        res = cdp.eval_js("""(() => {
-            const out = {};
-            const isVis = (el) => {
-                if (!el) return false;
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            };
-            const findPanelRoot = () => {
-                const anchor =
-                    [...document.querySelectorAll('[data-e2e="cur-filter"]')].find(isVis)
-                    || [...document.querySelectorAll('[data-e2e="user-name-card"]')].find(isVis)
-                    || [...document.querySelectorAll('[data-e2e="notice-list"], [class*="notice-list"], [class*="NoticeList"]')].find(isVis);
-                if (!anchor) return null;
-                let best = anchor.closest('[data-e2e="notice-list"], [class*="popover"], [role="dialog"]');
-                if (best && isVis(best)) {
-                    const br = best.getBoundingClientRect();
-                    if (br.width <= 820) return best;
-                }
-                let cur = anchor.parentElement;
-                let chosen = anchor.parentElement || anchor;
-                for (let i = 0; i < 8 && cur && cur !== document.body && cur !== document.documentElement; i++) {
-                    const r = cur.getBoundingClientRect();
-                    if (r.width >= 220 && r.width <= 760 && r.height >= 120 && r.height <= window.innerHeight) {
-                        chosen = cur;
-                    }
-                    if (r.width > 820) break;
-                    cur = cur.parentElement;
-                }
-                return chosen;
-            };
-
-            const panelRoot = findPanelRoot();
-            if (!panelRoot) return out;
-
-            const ONLINE_EXACT_RE = /^(?:刚刚在线|刚刚活跃|\\d+(?:分钟|小时|天)前(?:在线|活跃)|当前在线|在线)$/;
-            const ONLINE_STRIP_RE = /(?:刚刚在线|刚刚活跃|\\d+\\s*(?:分钟|小时|天)前(?:在线|活跃)|当前在线)/g;
-            const BADGE_ONLY_RE = /^(?:朋友|互相关注|相互关注|粉丝|作者|刚刚在线|刚刚活跃|\\d+(?:分钟|小时|天)前(?:在线|活跃)|当前在线|在线|回关|已关注|关注)$/;
-
-            const cleanNick = (raw) => {
-                if (!raw) return '';
-                const lines = String(raw).split(/[\\r\\n]+/).map(s => s.trim()).filter(Boolean);
-                for (const ln of lines) {
-                    let s = ln
-                        .replace(ONLINE_STRIP_RE, '')
-                        .replace(/(?:\\s+(?:朋友|互相关注|相互关注|粉丝|作者))+$/g, '')
-                        .trim();
-                    if (s && !BADGE_ONLY_RE.test(s)) return s.slice(0, 60);
-                }
-                return '';
-            };
-
-            const extractCleanText = (rootEl, skipEl) => {
-                const parts = [];
-                const walk = (node) => {
-                    if (!node || node === skipEl) return;
-                    if (node.nodeType === 3) {
-                        const t = (node.nodeValue || '').trim();
-                        if (t) parts.push(t);
-                        return;
-                    }
-                    if (node.nodeType === 1) {
-                        const nt = (node.innerText || '').trim().replace(/^[\\s·•・]+|[\\s·•・]+$/g, '').replace(/\\s+/g, '');
-                        if (nt && nt.length <= 24 && ONLINE_EXACT_RE.test(nt)) return;
-                        for (const ch of node.childNodes) walk(ch);
-                    }
-                };
-                walk(rootEl);
-                return cleanNick(parts.join('\\n'));
-            };
-
-            const seenEls = new Set();
-            // Zero obfuscated hashes: scan leaf nodes semantically matching ONLINE_EXACT_RE inside panelRoot
-            const cands = [...panelRoot.querySelectorAll('div, span, p, em, i')].filter(el => {
-                if (seenEls.has(el)) return false;
-                seenEls.add(el);
-                if (!isVis(el)) return false;
-                const hasTextChild = [...el.children].some(ch => (ch.innerText || '').trim().length > 0);
-                if (hasTextChild) return false;
-                const rawT = (el.innerText || '').trim().replace(/^[\\s·•・]+|[\\s·•・]+$/g, '').replace(/\\s+/g, '');
-                if (!rawT || rawT.length > 24) return false;
-                return ONLINE_EXACT_RE.test(rawT);
-            });
-
-            for (const badge of cands) {
-                const rawT = (badge.innerText || '').trim().replace(/^[\\s·•・]+|[\\s·•・]+$/g, '').replace(/\\s+/g, '');
-                const m = rawT.match(ONLINE_EXACT_RE);
-                if (!m) continue;
-                const status = m[0];
-
-                let child = badge;
-                let cur = badge.parentElement;
-                let nick = '';
-                for (let depth = 0; depth < 7 && cur && cur !== panelRoot && cur !== document.body; depth++) {
-                    const cr = cur.getBoundingClientRect();
-                    if (cr.height > 220) break;
-
-                    const ncs = [...cur.querySelectorAll('[data-e2e="user-name-card"]')];
-                    if (ncs.length === 1) {
-                        nick = extractCleanText(ncs[0], badge);
-                        if (nick) break;
-                    } else if (ncs.length > 1) {
-                        break;
-                    }
-
-                    const userLinks = [...cur.querySelectorAll('a[href*="/user/"]')].filter(a => !a.contains(badge));
-                    if (userLinks.length >= 1) {
-                        for (const a of userLinks) {
-                            const cand = extractCleanText(a, badge);
-                            if (cand) { nick = cand; break; }
-                        }
-                        if (nick) break;
-                    }
-
-                    let prev = child.previousElementSibling;
-                    while (prev && !nick) {
-                        const cand = extractCleanText(prev, badge);
-                        if (cand) { nick = cand; break; }
-                        prev = prev.previousElementSibling;
-                    }
-                    if (nick) break;
-
-                    child = cur;
-                    cur = cur.parentElement;
-                }
-                if (nick && !out[nick]) out[nick] = status;
-            }
-            return out;
-        })()""", timeout=3.0)
+        res = call_js_asset(cdp, "locator.js", args={"action": "notice_dom_online_map"}, timeout=3.0)
         return res if isinstance(res, dict) else {}
     except Exception:
         return {}
@@ -469,20 +206,7 @@ def run_notifications(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             cdp.pump_events(0.30)
             net.collect(cdp)
             try:
-                ready = cdp.eval_js("""(() => {
-                    if (document.readyState !== 'complete') return false;
-                    const hdr = document.querySelector('#douyin-header, header');
-                    if (!hdr) return false;
-                    const matchNotice = (el) => {
-                        const r = el.getBoundingClientRect();
-                        if (r.width < 16 || r.height < 16 || r.width > 140 || r.bottom > 110) return false;
-                        const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-                        return txt === '通知' || /^通知\\d*\\+?$/.test(txt);
-                    };
-                    const hasE2eBell = [...hdr.querySelectorAll('[data-e2e="something-button"]')].some(matchNotice);
-                    const hasProfile = Boolean(document.querySelector('[data-e2e="user-info"]'));
-                    return hasE2eBell && hasProfile;
-                })()""")
+                ready = call_js_asset(cdp, "locator.js", args={"action": "notice_header_ready"})
                 if ready:
                     stable_ticks += 1
                     if stable_ticks >= 2:
@@ -674,194 +398,23 @@ def _match_notice_card_for_comment(
 
 def _scan_notification_popover_cards(cdp: cdpmod.CDPClient) -> Dict[str, Any]:
     """Read visible notification cards and their React Fiber notice metadata inside the open popover."""
-    res = cdp.eval_js("""(() => {
-        const cf = document.querySelector('[data-e2e="cur-filter"]');
-        if (!cf) return {found_panel: false, reached_end: false, cards: []};
-        let box = cf;
-        for (let i = 0; i < 8 && box.parentElement; i++) {
-            const r = box.getBoundingClientRect();
-            if (r.width >= 260 && r.height >= 200 && r.width < 650) break;
-            box = box.parentElement;
-        }
-        const br = box.getBoundingClientRect();
-        const reachedEnd = /暂时没有更多了|没有更多/.test(box.innerText || '');
-
-        const extractNoticeMeta = (cand) => {
-            if (!cand || typeof cand !== 'object') return null;
-            if (!cand.nid && !cand.nid_str && !cand.at && !cand.comment && !cand.digg && !cand.general_notice) {
-                return null;
-            }
-            const sub = cand.comment || cand.at || cand.digg || cand.interactive_notice || {};
-            const gn = (cand.general_notice && typeof cand.general_notice === 'object') ? cand.general_notice : {};
-            const cids = [];
-            const addCid = (v) => {
-                const s = String(v || '').trim();
-                if (s && s !== '0' && /^\\d{10,25}$/.test(s) && !cids.includes(s)) cids.push(s);
-            };
-            const parseSchema = (u) => {
-                const s = String(u || '').trim();
-                if (!s) return {cid: '', aid: ''};
-                let cid = '', aid = '';
-                const cm = s.match(/[?&](?:cid|comment_id|real_cid)=(\\d{10,25})/);
-                if (cm) cid = cm[1];
-                const am = s.match(/aweme\\/detail\\/(\\d{15,22})/) || s.match(/[?&](?:aweme_id|item_id|gid)=(\\d{15,22})/);
-                if (am) aid = am[1];
-                return {cid, aid};
-            };
-            if (sub.comment && typeof sub.comment === 'object') addCid(sub.comment.cid);
-            addCid(sub.real_cid);
-            addCid(sub.cid);
-            addCid(sub.comment_id);
-            addCid(cand.cid);
-            if (cand.at && typeof cand.at === 'object') {
-                if (cand.at.reply_comment && typeof cand.at.reply_comment === 'object') addCid(cand.at.reply_comment.cid);
-                if (cand.at.level1_comment && typeof cand.at.level1_comment === 'object') addCid(cand.at.level1_comment.cid);
-            }
-            let aid = String(
-                (sub.aweme && sub.aweme.aweme_id)
-                || sub.aweme_id
-                || (sub.comment && sub.comment.aweme_id)
-                || cand.aweme_id
-                || ''
-            ).trim();
-            for (const su of [sub.schema_url, gn.schema_url, cand.schema_url]) {
-                const ps = parseSchema(su);
-                if (ps.cid) addCid(ps.cid);
-                if (!aid && ps.aid) aid = ps.aid;
-            }
-            let uObj = sub.from_user || sub.user_info || sub.user || (sub.comment && sub.comment.user) || cand.from_user || cand.user_info || cand.user;
-            if (Array.isArray(uObj)) uObj = uObj[0];
-            const author = (uObj && typeof uObj === 'object') ? String(uObj.nickname || '').trim().slice(0, 60) : '';
-            return {
-                nid: String(cand.nid_str || cand.nid || ''),
-                aweme_id: aid,
-                cids,
-                author,
-            };
-        };
-
-        const cards = [];
-        const seenKey = new Set();
-        const divs = [...box.querySelectorAll('div, li')];
-        for (let idx = 0; idx < divs.length; idx++) {
-            const el = divs[idx];
-            const r = el.getBoundingClientRect();
-            if (r.width < 220 || r.width > 420 || r.height < 48 || r.height > 150) continue;
-            const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
-            if (!fk) continue;
-            let cur = el[fk];
-            let meta = null;
-            for (let d = 0; d < 12 && cur; d++) {
-                const p = cur.memoizedProps || cur.pendingProps || {};
-                const cand = p.notice || p.noticeInfo || p.data || p.item;
-                meta = extractNoticeMeta(cand);
-                if (meta) break;
-                cur = cur.return;
-            }
-            if (!meta) continue;
-            const key = meta.nid || (meta.aweme_id + ':' + (meta.cids[0] || '') + ':' + Math.round(r.top));
-            if (seenKey.has(key)) continue;
-            seenKey.add(key);
-            cards.push({
-                ...meta,
-                dom_idx: idx,
-                txt: String(el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 120),
-                x: Math.round((r.left + r.width / 2) * 10) / 10,
-                y: Math.round((r.top + r.height / 2) * 10) / 10,
-                in_view: (r.top >= br.top + 30 && r.bottom <= br.bottom + 4),
-            });
-        }
-        return {found_panel: true, reached_end: reachedEnd, cards};
-    })()""")
+    res = call_js_asset(cdp, "fiber_reader.js", args={"action": "scan_notice_cards"})
     return res if isinstance(res, dict) else {"found_panel": False, "reached_end": False, "cards": []}
 
 
 def _prepare_notification_card_click(cdp: cdpmod.CDPClient, nid: str = "", target_cid: str = "") -> Optional[Dict[str, float]]:
     """Scroll the matched notification card into the visible popover viewport and return fresh click coordinates."""
-    res = cdp.call_js_fn(
-        """(function(args) {
-        const wantNid = String((args && args.nid) || '');
-        const wantCid = String((args && args.target_cid) || '');
-        const cf = document.querySelector('[data-e2e="cur-filter"]');
-        if (!cf) return null;
-        let box = cf;
-        for (let i = 0; i < 8 && box.parentElement; i++) {
-            const r = box.getBoundingClientRect();
-            if (r.width >= 260 && r.height >= 200 && r.width < 650) break;
-            box = box.parentElement;
-        }
-        for (const el of box.querySelectorAll('div, li')) {
-            const r = el.getBoundingClientRect();
-            if (r.width < 220 || r.width > 420 || r.height < 48 || r.height > 150) continue;
-            const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
-            if (!fk) continue;
-            let cur = el[fk];
-            let matched = false;
-            for (let d = 0; d < 12 && cur; d++) {
-                const p = cur.memoizedProps || cur.pendingProps || {};
-                const cand = p.notice || p.noticeInfo || p.data || p.item;
-                if (cand && typeof cand === 'object') {
-                    const cnid = String(cand.nid_str || cand.nid || '');
-                    if (wantNid && cnid === wantNid) { matched = true; break; }
-                    if (wantCid) {
-                        const sub = cand.comment || cand.at || cand.digg || {};
-                        const gn = cand.general_notice || {};
-                        const blob = JSON.stringify([
-                            sub.cid, sub.real_cid, sub.comment_id, sub.schema_url,
-                            sub.comment && sub.comment.cid, gn.schema_url, cand.cid, cand.schema_url,
-                        ]);
-                        if (blob.includes(wantCid)) { matched = true; break; }
-                    }
-                }
-                cur = cur.return;
-            }
-            if (!matched) continue;
-            el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
-            const r2 = el.getBoundingClientRect();
-            const br = box.getBoundingClientRect();
-            const cy = Math.max(br.top + 40, Math.min(br.bottom - 12, r2.top + r2.height / 2));
-            const cx = Math.max(br.left + 20, Math.min(br.right - 20, r2.left + r2.width / 2));
-            return {x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10};
-        }
-        return null;
-    })""",
-        args={"nid": str(nid or ""), "target_cid": str(target_cid or "")},
+    res = call_js_asset(
+        cdp,
+        "fiber_reader.js",
+        args={"action": "prepare_notice_click", "nid": str(nid or ""), "target_cid": str(target_cid or "")},
     )
     return res if isinstance(res, dict) and "x" in res and "y" in res else None
 
 
 def _scroll_notifications_popover(cdp: cdpmod.CDPClient, delta_y: int = 360) -> Dict[str, Any]:
     """Scroll the inner scrollable list inside the open notifications popover."""
-    res = cdp.call_js_fn(
-        """(function(args) {
-        const deltaY = Number((args && args.delta_y) || 360);
-        const cf = document.querySelector('[data-e2e="cur-filter"]');
-        if (!cf) return {moved: false, reached_end: true};
-        let box = cf;
-        for (let i = 0; i < 8 && box.parentElement; i++) {
-            const r = box.getBoundingClientRect();
-            if (r.width >= 260 && r.height >= 200 && r.width < 650) break;
-            box = box.parentElement;
-        }
-        const sc = [...box.querySelectorAll('div')].find(el => {
-            const cs = getComputedStyle(el);
-            return /(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 8;
-        }) || box;
-        const before = sc.scrollTop || 0;
-        const maxT = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
-        if (maxT <= before + 2) return {moved: false, reached_end: true, top: Math.round(before), max_top: Math.round(maxT)};
-        sc.scrollTop = Math.min(maxT, before + deltaY);
-        sc.dispatchEvent(new Event('scroll', {bubbles: true}));
-        const after = sc.scrollTop || 0;
-        return {
-            moved: after !== before,
-            reached_end: after >= maxT - 4 || /暂时没有更多了/.test(box.innerText || ''),
-            top: Math.round(after),
-            max_top: Math.round(maxT),
-        };
-    })""",
-        args={"delta_y": int(delta_y)},
-    )
+    res = call_js_asset(cdp, "locator.js", args={"action": "notice_scroll_popover", "delta_y": int(delta_y)})
     return res if isinstance(res, dict) else {"moved": False, "reached_end": True}
 
 
@@ -911,18 +464,7 @@ def jump_to_comment_via_notification(
         cdp.pump_events(0.25)
         notice_net.collect(cdp)
         try:
-            ready = cdp.eval_js("""(() => {
-                if (document.readyState !== 'complete') return false;
-                const hdr = document.querySelector('#douyin-header, header');
-                if (!hdr) return false;
-                const okBell = [...hdr.querySelectorAll('[data-e2e="something-button"]')].some(el => {
-                    const r = el.getBoundingClientRect();
-                    const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-                    const maxHdrBottom = Math.max(80, (hdr.getBoundingClientRect().bottom || 56) + 40);
-                    return r.width >= 16 && r.height >= 16 && r.bottom <= maxHdrBottom && (txt === '通知' || /^通知\\d*\\+?$/.test(txt));
-                });
-                return okBell && Boolean(document.querySelector('[data-e2e="user-info"]'));
-            })()""")
+            ready = call_js_asset(cdp, "locator.js", args={"action": "notice_header_ready"})
             if ready:
                 stable_ticks += 1
                 if stable_ticks >= 2:
@@ -1049,15 +591,7 @@ def jump_to_comment_via_notification(
             except Exception:
                 pass
         try:
-            st = cdp.eval_js("""(() => {
-                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-                    const r = el.getBoundingClientRect();
-                    const cs = getComputedStyle(el);
-                    return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-                });
-                const items = list ? list.querySelectorAll('[data-e2e="comment-item"]').length : 0;
-                return {href: location.href, has_list: Boolean(list), items};
-            })()""") or {}
+            st = call_js_asset(cdp, "locator.js", args={"action": "notice_modal_ready"}) or {}
         except Exception:
             st = {}
         cur_url = str(st.get("href") or "")

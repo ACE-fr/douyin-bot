@@ -40,6 +40,25 @@
     };
   };
 
+  const toFullRectObj = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    const r = el.getBoundingClientRect();
+    const x = Number(r.x !== undefined ? r.x : r.left) || 0;
+    const y = Number(r.y !== undefined ? r.y : r.top) || 0;
+    const w = Number(r.width) || 0;
+    const h = Number(r.height) || 0;
+    return {
+      x: x,
+      y: y,
+      width: w,
+      height: h,
+      top: Number(r.top !== undefined ? r.top : y) || 0,
+      bottom: Number(r.bottom !== undefined ? r.bottom : y + h) || 0,
+      left: Number(r.left !== undefined ? r.left : x) || 0,
+      right: Number(r.right !== undefined ? r.right : x + w) || 0
+    };
+  };
+
   const isSearchInput = (el) => {
     if (!el) return false;
     const ph = safeStr((el.getAttribute && (el.getAttribute("placeholder") || el.getAttribute("aria-label"))) || "", 80);
@@ -63,7 +82,7 @@
     if (el.getAttribute && el.getAttribute("data-slate-editor") === "true") return "slate";
     if (cls.includes("editor-kit-container") || (el.querySelector && el.querySelector(".ace-line"))) return "slate_editor_kit";
     if (el.getAttribute && el.getAttribute("data-lexical-editor") === "true") return "lexical";
-    if (cls.includes("public-DraftEditor-content") || (el.closest && el.closest(".DraftEditor-root"))) return "draftjs";
+    if (cls.includes("public-DraftEditor-content") || cls.includes("DraftEditor") || (el.closest && el.closest(".DraftEditor-root"))) return "draftjs";
     if (el.getAttribute && el.getAttribute("role") === "textbox") return "aria_textbox";
     if (el.isContentEditable || (el.getAttribute && el.getAttribute("contenteditable") === "true")) return "contenteditable";
     return "unknown";
@@ -80,6 +99,223 @@
     '[contenteditable="true"]',
     'textarea'
   ];
+
+  const findEditorInContainer = (container, el) => {
+    for (const sel of EDITOR_SELECTORS) {
+      let ed = null;
+      try { ed = (container && container.querySelector(sel)) || (el && el.querySelector(sel)); } catch (_) { ed = null; }
+      if (ed) return ed;
+    }
+    return null;
+  };
+
+  const readEditorText = (el) => {
+    if (!el) return "";
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "INPUT") {
+      return String(el.value || "");
+    }
+    return String(el.innerText !== undefined ? el.innerText : (el.textContent || ""));
+  };
+
+  const resolveCommentBox = () => {
+    const attr = opts.attr ? String(opts.attr) : "";
+    const nonce = opts.nonce ? String(opts.nonce) : "";
+    let el = null;
+    if (nonce && attr) {
+      try { el = document.querySelector("[" + attr + '="' + nonce + '"]'); } catch (_) { el = null; }
+    }
+    if (!el) {
+      const idx = Number(opts.idx) || 0;
+      try { el = Array.from(document.querySelectorAll(".comment-input-inner-container"))[idx] || null; } catch (_) { el = null; }
+    }
+    return el;
+  };
+
+  const inspectCommentBox = (el) => {
+    const container = (el.closest && el.closest(".comment-input-container")) || el;
+    const focusClass = Boolean(
+      (container.classList && container.classList.contains("comment-input-container-focus"))
+      || (el.classList && el.classList.contains("comment-input-container-focus"))
+      || (el.closest && el.closest(".comment-input-container-focus"))
+    );
+    const editor = findEditorInContainer(container, el);
+    const editorEngine = detectEngine(editor);
+    const mounted = Boolean(editor);
+    const ae = document.activeElement;
+    const activeFocused = Boolean(editor && ae && (ae === editor || (editor.contains && editor.contains(ae))));
+    const draftText = editor ? readEditorText(editor) : "";
+    const phEl = (container.querySelector && container.querySelector('[class*="Placeholder"], [data-placeholder], [placeholder]'))
+      || (el.querySelector && el.querySelector('[class*="Placeholder"], [data-placeholder], [placeholder]'));
+    const placeholder = String(
+      (phEl ? ((phEl.getAttribute && (phEl.getAttribute("placeholder") || phEl.getAttribute("data-placeholder"))) || phEl.innerText) : "") || ""
+    ).replace(/\s+/g, " ").trim().slice(0, 80);
+    const ctText = String(container.innerText || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const replyBannerMatch = ctText.match(/回复\s*@[^\n]{1,40}/);
+    const replyBanner = replyBannerMatch ? replyBannerMatch[0].trim() : "";
+    const inModal = Boolean(window.location && String(window.location.search || "").includes("modal_id="));
+    const universalReady = Boolean(
+      mounted && activeFocused &&
+      ["slate", "slate_editor_kit", "lexical", "aria_textbox", "textarea"].includes(editorEngine)
+    );
+    const editorRect = editor ? (() => {
+      const r = editor.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height };
+    })() : null;
+    return {
+      container: container,
+      editor: editor,
+      focusClass: focusClass,
+      mounted: mounted,
+      editorEngine: editorEngine,
+      activeFocused: activeFocused,
+      draftText: draftText,
+      placeholder: placeholder,
+      replyBanner: replyBanner,
+      inModal: inModal,
+      universalReady: universalReady,
+      editorRect: editorRect,
+      activeTag: ae ? safeStr(ae.tagName || "", 24) : ""
+    };
+  };
+
+  // Comment-scoped action: read_comment_signals (shared by comment/reply_modal.py)
+  if (action === "read_comment_signals") {
+    const el = resolveCommentBox();
+    if (!el) {
+      return {
+        exists: false,
+        focus_class: false,
+        draft_mounted: false,
+        editor_mounted: false,
+        editor_engine: "none",
+        active_focused: false,
+        draft_text: ""
+      };
+    }
+    const st = inspectCommentBox(el);
+    return {
+      exists: true,
+      focus_class: st.focusClass,
+      draft_mounted: st.mounted,
+      editor_mounted: st.mounted,
+      editor_engine: st.editorEngine,
+      active_focused: st.activeFocused,
+      reply_banner: st.replyBanner,
+      in_modal: st.inModal,
+      draft_text: st.draftText,
+      active_tag: st.activeTag,
+      editor_rect: st.editorRect
+    };
+  }
+
+  // Comment-scoped action: select_all_comment (shared by comment/reply_modal.py)
+  if (action === "select_all_comment") {
+    const el = resolveCommentBox();
+    const container = el ? ((el.closest && el.closest(".comment-input-container")) || el) : null;
+    if (!container) return false;
+    const ed = findEditorInContainer(container, el);
+    if (!ed) return false;
+    try { ed.focus(); } catch (_) {}
+    if (String(ed.tagName || "").toUpperCase() === "TEXTAREA") {
+      if (typeof ed.select === "function") ed.select();
+      return true;
+    }
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(ed);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  // Comment-scoped action: probe_reply_composer (3-priority: inline / shared / note_main)
+  if (action === "probe_reply_composer") {
+    const allowNoteMain = Boolean(opts.allow_note_main);
+    const attr = opts.attr ? String(opts.attr) : "";
+    const itemNonce = opts.item_nonce ? String(opts.item_nonce) : "";
+    const minW = Number(opts.min_w) || 120;
+    const minH = Number(opts.min_h) || 24;
+    const maxH = Number(opts.max_h) || 200;
+    let item = null;
+    if (attr && itemNonce) {
+      try { item = document.querySelector("[" + attr + '="' + itemNonce + '"]'); } catch (_) { item = null; }
+    }
+    const allInputs = Array.from(document.querySelectorAll(".comment-input-inner-container"));
+    const isVisBox = (el) => {
+      const r = el.getBoundingClientRect();
+      const cs = getStyle(el);
+      return r.width >= minW && r.height >= minH && r.height <= maxH
+        && cs.display !== "none" && cs.visibility !== "hidden";
+    };
+
+    let box = null;
+    let replyMode = "";
+    if (item) {
+      const inlines = Array.from(item.querySelectorAll(".comment-input-inner-container")).filter(isVisBox);
+      if (inlines.length) {
+        box = inlines[0];
+        replyMode = "inline";
+      }
+    }
+    if (!box) {
+      for (const cand of allInputs) {
+        if (!isVisBox(cand)) continue;
+        const ct = (cand.closest && cand.closest(".comment-input-container")) || cand;
+        const ctTxt = String(ct.innerText || "").trim();
+        const candTxt = String(cand.innerText || "").trim();
+        if (/回复/.test(candTxt) || /回复\s*@/.test(ctTxt)) {
+          box = cand;
+          replyMode = "shared";
+          break;
+        }
+      }
+    }
+    if (!box && allowNoteMain) {
+      const visCands = allInputs.filter(isVisBox);
+      for (const cand of visCands) {
+        const st = inspectCommentBox(cand);
+        if ((st.focusClass || st.replyBanner || st.inModal || st.universalReady) && st.mounted && st.activeFocused) {
+          box = cand;
+          replyMode = "note_main";
+          break;
+        }
+      }
+    }
+    if (!box) {
+      return { mounted: false, ready: false, focus_class: false, draft_mounted: false, active_focused: false, mode: "", placeholder: "" };
+    }
+    const idx = allInputs.indexOf(box);
+    const st = inspectCommentBox(box);
+    const effectivePlaceholder = /回复/.test(st.placeholder) ? st.placeholder : (st.replyBanner || st.placeholder);
+    const focusOk = Boolean(st.focusClass || st.replyBanner || st.inModal || st.universalReady);
+    const replyModeOk = (replyMode === "inline")
+      || /回复/.test(effectivePlaceholder)
+      || (replyMode === "note_main" && focusOk && st.mounted && st.activeFocused);
+    const rect = toFullRectObj(box);
+    const rightCt = box.querySelector ? box.querySelector(".commentInput-right-ct") : null;
+    const rr = rightCt ? rightCt.getBoundingClientRect() : null;
+    return {
+      mounted: true,
+      idx: idx,
+      mode: replyMode,
+      placeholder: effectivePlaceholder,
+      reply_banner: st.replyBanner,
+      in_modal: st.inModal,
+      editor_engine: st.editorEngine,
+      reply_mode_ok: replyModeOk,
+      focus_class: st.focusClass,
+      draft_mounted: st.mounted,
+      active_focused: st.activeFocused,
+      ready: Boolean(replyModeOk && focusOk && st.mounted && st.activeFocused),
+      rect: rect,
+      right_ct_rect: rr ? { x: rr.x, y: rr.y, width: rr.width, height: rr.height, left: rr.left, right: rr.right } : null
+    };
+  }
 
   const resolveScopeRoot = () => {
     if (opts.scope_selector) {
@@ -135,15 +371,6 @@
       }
     }
     return null;
-  };
-
-  const readEditorText = (el) => {
-    if (!el) return "";
-    const tag = String(el.tagName || "").toUpperCase();
-    if (tag === "TEXTAREA" || tag === "INPUT") {
-      return String(el.value || "");
-    }
-    return String(el.innerText !== undefined ? el.innerText : (el.textContent || ""));
   };
 
   const findLazyTrigger = (scopeRoot) => {

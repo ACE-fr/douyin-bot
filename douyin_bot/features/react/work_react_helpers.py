@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from douyin_bot.adapters.douyin import evidence as dy_evidence
+from douyin_bot.runtime import interact
 from .common import (
     BUTTON_MIN_SIZE,
     ReactNetworkCapture,
@@ -183,29 +184,10 @@ def evaluate_action_state(
 
 
 def _rect_is_visible(rect: Optional[Dict[str, Any]], display: str = "block", visibility: str = "visible", opacity: Any = 1.0) -> bool:
-    if not rect:
-        return False
-    w = float(rect.get("width") or 0.0)
-    h = float(rect.get("height") or 0.0)
-    try:
-        op = float(opacity)
-    except Exception:
-        op = 1.0
-    return (
-        w >= BUTTON_MIN_SIZE
-        and h >= BUTTON_MIN_SIZE
-        and (display or "").lower() != "none"
-        and (visibility or "").lower() not in ("hidden", "collapse")
-        and op > 0.0
-    )
+    return interact.rect_is_visible(rect, min_w=BUTTON_MIN_SIZE, min_h=BUTTON_MIN_SIZE, display=display, visibility=visibility, opacity=opacity)
 
 
-def _rect_center(rect: Dict[str, Any]) -> Dict[str, float]:
-    x = float(rect.get("x", rect.get("left", 0.0)))
-    y = float(rect.get("y", rect.get("top", 0.0)))
-    w = float(rect.get("width", 0.0))
-    h = float(rect.get("height", 0.0))
-    return {"x": round(x + w / 2.0, 1), "y": round(y + h / 2.0, 1)}
+_rect_center = interact.rect_center
 
 
 def select_click_target(

@@ -80,7 +80,7 @@ WRITE_FUSE_BUCKETS: Dict[str, Dict[str, Any]] = {
         "default_limit": 60,
         "window_sec": 3600,
         "window_label": "1h",
-        "actions": ("chat", "chat_send", "chat_react", "chat_recall"),
+        "actions": ("chat", "chat_send", "chat_react", "chat_recall", "share_note"),
     },
 }
 
@@ -121,36 +121,6 @@ _PROBE_ACCOUNT_JS = """(() => {
         const cur = window.userInfoStore && window.userInfoStore.curLoginUserInfo;
         const id = pickStr(cur && (cur.uid || cur.secUid || cur.sec_uid || cur.user_id));
         if (id) return {account_id: id, source: 'window:userInfoStore'};
-    } catch (_) {}
-    try {
-        const root = document.querySelector('#root') || document.body;
-        if (root) {
-            const fk = Object.keys(root).find(k => k.startsWith('__reactFiber') || k.startsWith('__reactContainer'));
-            let f = fk ? root[fk] : null;
-            const queue = f ? [f] : [];
-            let visited = 0;
-            while (queue.length && visited < 40) {
-                const node = queue.shift();
-                visited++;
-                const p = (node && node.memoizedProps) || {};
-                const ui = p.userInfo;
-                if (ui && typeof ui === 'object' && ui.isLogin === true) {
-                    const info = ui.info || ui;
-                    const id = pickStr(info.uid || info.secUid || info.sec_uid);
-                    if (id) return {account_id: id, source: 'react_fiber:root'};
-                }
-                if (node && node.child) queue.push(node.child);
-                if (node && node.sibling) queue.push(node.sibling);
-            }
-        }
-    } catch (_) {}
-    try {
-        const ip = window.__INIT_PROPS__;
-        if (ip && typeof ip === 'object') {
-            const u = ip.userInfo || ip.user || {};
-            const id = pickStr(u.uid || u.secUid || u.sec_uid || (ip.odin && ip.odin.user_id));
-            if (id) return {account_id: id, source: 'window:__INIT_PROPS__'};
-        }
     } catch (_) {}
     return {account_id: null, source: ''};
 })()"""
@@ -500,6 +470,21 @@ def probe_current_account_detail(cdp: Any) -> Dict[str, Any]:
                     "account_id": js_res["account_id"].strip(),
                     "source": str(js_res.get("source") or "js"),
                 }
+    except Exception:
+        pass
+
+    # 3. Packaged fiber_reader.js loginAccount fallback
+    try:
+        call_file_fn = getattr(cdp, "call_js_file", None)
+        if callable(call_file_fn):
+            fres = call_file_fn("fiber_reader.js", {"kind": "loginAccount"})
+            if isinstance(fres, dict) and fres.get("found") is True and isinstance(fres.get("data"), dict):
+                fid = fres["data"].get("account_id")
+                if isinstance(fid, str) and fid.strip():
+                    return {
+                        "account_id": fid.strip(),
+                        "source": str(fres["data"].get("source") or "react_fiber:root"),
+                    }
     except Exception:
         pass
 
@@ -939,6 +924,218 @@ def evaluate_write_safety_guards(
     }
 
 
+# ---------------------------------------------------------------------------
+# Shared Recipient / Chat Gate & Ledger Precheck Helpers
+# ---------------------------------------------------------------------------
+
+def normalize_recipient_name(name: str) -> str:
+    """Normalize recipient/chat display name (strip zero-width chars, collapse whitespace)."""
+    if not name:
+        return ""
+    s = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", str(name))
+    s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def check_recipient_whitelist(
+    recipient: str,
+    db_path: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """Read-only check against allowed_chats whitelist in state.db (exact/normalized match or '*')."""
+    import sqlite3
+
+    raw = (recipient or "").strip()
+    norm = normalize_recipient_name(raw)
+    resolved = db._resolve_db_path(db_path)
+    if not raw:
+        return {
+            "allowed": False,
+            "recipient": raw,
+            "matched_entry": None,
+            "wildcard": False,
+            "reason": "empty_recipient",
+        }
+    if not resolved.exists():
+        return {
+            "allowed": False,
+            "recipient": raw,
+            "matched_entry": None,
+            "wildcard": False,
+            "reason": "state_db_missing",
+        }
+    try:
+        with db.open_db(resolved, ensure_schema=False) as con:
+            rows = con.execute(
+                "SELECT chat_name FROM allowed_chats WHERE chat_name IN (?, ?, '*')",
+                (raw, norm),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {
+            "allowed": False,
+            "recipient": raw,
+            "matched_entry": None,
+            "wildcard": False,
+            "reason": "allowed_chats_table_missing",
+        }
+
+    names = [str(r["chat_name"]) for r in rows if r["chat_name"] is not None]
+    for exact_cand in (raw, norm):
+        if exact_cand in names:
+            return {
+                "allowed": True,
+                "recipient": raw,
+                "matched_entry": exact_cand,
+                "wildcard": False,
+                "reason": "exact_match",
+            }
+    if "*" in names:
+        return {
+            "allowed": True,
+            "recipient": raw,
+            "matched_entry": "*",
+            "wildcard": True,
+            "reason": "wildcard_match",
+        }
+    return {
+        "allowed": False,
+        "recipient": raw,
+        "matched_entry": None,
+        "wildcard": False,
+        "reason": "not_in_whitelist",
+    }
+
+
+def evaluate_chat_send_gates(
+    chat: str,
+    send_flag: bool,
+    text: str = "",
+    *,
+    db_path: Optional[Union[Path, str]] = None,
+    send_env_file: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate all 3 chat write gates (--send, send.env allow switch, allowed_chats whitelist)
+    plus sensitive content patterns. Shared by reply/say, chat-react, chat-recall, and share_note.
+    """
+    env_file = Path(send_env_file) if send_env_file is not None else config.SEND_ENV_FILE
+    env = config.load_send_env(env_file)
+    blocked_by: List[str] = []
+    if not send_flag:
+        blocked_by.append("missing_--send_flag")
+    if not config.is_send_allowed(env_file):
+        blocked_by.append("send.env_SEESTARS_ALLOW_SEND!=1")
+    if text:
+        hit = check_sensitive_text(text, send_env_file=env_file)
+        if hit:
+            blocked_by.append(hit)
+    last_sec = None
+    with db.open_db(db_path) as con:
+        allowed = con.execute(
+            "SELECT 1 FROM allowed_chats WHERE chat_name IN (?, '*')",
+            (chat,),
+        ).fetchone()
+        if not allowed:
+            blocked_by.append(f"chat_not_in_whitelist:{chat}")
+        row = con.execute(
+            "SELECT CAST((julianday('now') - julianday(MAX(sent_at))) * 86400 AS INT) s FROM send_log"
+        ).fetchone()
+        last_sec = row["s"] if row else None
+    return {"blocked_by": blocked_by, "env": env, "last_sec": last_sec}
+
+
+def evaluate_ledger_precheck_compat(
+    row: Optional[Dict[str, Any]],
+    max_attempts: int = 2,
+    audit_retry: bool = False,
+) -> Dict[str, Any]:
+    """Legacy-compatible pre-browser 5-state ledger classifier (`action` in proceed/skip_confirmed/audit_then_release/block)."""
+    from . import ledger as ledger_mod
+
+    if row is None:
+        return {
+            "action": "proceed",
+            "would_can_send": True,
+            "current_status": None,
+            "attempt_count": 0,
+            "cid": None,
+            "reason": "new_action",
+        }
+    status = str(row.get("status") or "")
+    attempts = int(row.get("attempt_count") or 0)
+    cid = row.get("cid")
+    if status == ledger_mod.STATUS_CONFIRMED:
+        return {
+            "action": "skip_confirmed",
+            "would_can_send": False,
+            "current_status": status,
+            "attempt_count": attempts,
+            "cid": cid,
+            "reason": "blocked_by_CONFIRMED",
+        }
+    if status in (ledger_mod.STATUS_SENDING, ledger_mod.STATUS_UNKNOWN_NEED_AUDIT):
+        if not audit_retry:
+            return {
+                "action": "block",
+                "would_can_send": False,
+                "current_status": status,
+                "attempt_count": attempts,
+                "cid": cid,
+                "reason": f"blocked_by_{status}",
+            }
+        if attempts >= max_attempts:
+            return {
+                "action": "block",
+                "would_can_send": False,
+                "current_status": status,
+                "attempt_count": attempts,
+                "cid": cid,
+                "reason": f"max_attempts_reached:{attempts}/{max_attempts}",
+            }
+        return {
+            "action": "audit_then_release",
+            "would_can_send": True,
+            "current_status": status,
+            "attempt_count": attempts,
+            "cid": cid,
+            "reason": f"audit_retry_from_{status}",
+        }
+    if status == ledger_mod.STATUS_FAILED_DEFINITE:
+        if attempts >= max_attempts:
+            return {
+                "action": "block",
+                "would_can_send": False,
+                "current_status": status,
+                "attempt_count": attempts,
+                "cid": cid,
+                "reason": f"max_attempts_reached:{attempts}/{max_attempts}",
+            }
+        return {
+            "action": "proceed",
+            "would_can_send": True,
+            "current_status": status,
+            "attempt_count": attempts,
+            "cid": cid,
+            "reason": "retry_from_FAILED_DEFINITE",
+        }
+    if status == ledger_mod.STATUS_PENDING:
+        return {
+            "action": "proceed",
+            "would_can_send": True,
+            "current_status": status,
+            "attempt_count": attempts,
+            "cid": cid,
+            "reason": "from_PENDING",
+        }
+    return {
+        "action": "block",
+        "would_can_send": False,
+        "current_status": status,
+        "attempt_count": attempts,
+        "cid": cid,
+        "reason": f"unexpected_status:{status}",
+    }
+
+
 __all__ = [
     "SENSITIVE_PATTERNS",
     "COOLDOWN_BACKOFF_SECONDS",
@@ -970,4 +1167,8 @@ __all__ = [
     "record_write_fuse_event",
     "get_write_fuse_summary",
     "evaluate_write_safety_guards",
+    "normalize_recipient_name",
+    "check_recipient_whitelist",
+    "evaluate_chat_send_gates",
+    "evaluate_ledger_precheck_compat",
 ]

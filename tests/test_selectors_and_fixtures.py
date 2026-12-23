@@ -49,7 +49,14 @@ from douyin_bot.adapters.douyin.endpoints import (
     parse_im_send_response,
     parse_share_work_content,
 )
-from douyin_bot.js import JS_DIR, JS_MODULES, list_js_files, load_js_source, validate_js_wrapper
+from douyin_bot.js import (
+    JS_DIR,
+    JS_MODULES,
+    call_js_asset,
+    list_js_files,
+    load_js_source,
+    validate_js_wrapper,
+)
 from douyin_bot.runtime.diag import scan_text_for_pii
 from douyin_bot.runtime.io_contract import (
     EXIT_CAPTCHA_OR_AUTH,
@@ -675,6 +682,468 @@ console.log(JSON.stringify({{
         self.assertEqual(peer_msg["text"], "去美术馆看展")
         self.assertEqual(peer_msg["center"], {"x": 450.0, "y": 464.0})
         self.assertEqual(peer_msg["rect"]["width"], 160.0)
+
+    def test_node_vm_executes_fiber_reader_batch_share_login_notice_and_feed_actions(self) -> None:
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+        js_path = str(JS_DIR / "fiber_reader.js")
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(js_path)}, 'utf8');
+
+function mkEl(cfg) {{
+  const attrs = cfg.attrs || {{}};
+  const el = {{
+    nodeType: 1,
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    children: cfg.children || [],
+    firstElementChild: (cfg.children && cfg.children[0]) || null,
+    parentElement: null,
+    style: cfg.style || {{ display: 'block', visibility: 'visible', opacity: '1' }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    getBoundingClientRect: () => cfg.rect || {{ x: 10, y: 10, width: 320, height: 80, top: 10, bottom: 90, left: 10, right: 330 }},
+    querySelector: (s) => (cfg.qs && cfg.qs[s]) || null,
+    querySelectorAll: (s) => (cfg.qsa && cfg.qsa[s]) || [],
+    closest: (s) => (cfg.closest && cfg.closest[s]) || null,
+    cloneNode: () => ({{
+      innerText: cfg.cloneText !== undefined ? cfg.cloneText : (cfg.text || ''),
+      querySelectorAll: () => []
+    }}),
+    scrollIntoView: () => {{}}
+  }};
+  if (cfg.fiber) el.__reactFiber$t = cfg.fiber;
+  if (cfg.container) el.__reactContainer$t = cfg.container;
+  for (const ch of el.children) ch.parentElement = el;
+  return el;
+}}
+
+// 1. shareTarget batch items (group + 1:1 user + missing)
+const shareRow1 = mkEl({{
+  fiber: {{ memoizedProps: {{ isGroup: true, conversationShortId: '7000000000000000088' }}, return: null }}
+}});
+const shareRow2 = mkEl({{
+  fiber: {{ memoizedProps: {{ friend: {{ uid: '10000012', isGroup: false, conversationId: '0:1:10:12' }} }}, return: null }}
+}});
+const shareRow3 = mkEl({{}});
+const shareScope = mkEl({{ qsa: {{ '.share-btn': [shareRow1, shareRow2, shareRow3] }} }});
+
+// 2. loginAccount BFS on #root (__reactContainer$ FiberRootNode -> current -> child -> sibling)
+const loginFiberNode = {{
+  memoizedProps: {{ userInfo: {{ isLogin: true, info: {{ uid: '10000077', secUid: 'MS4wLjAB_test_77' }} }} }},
+  child: null,
+  sibling: null
+}};
+const rootEl = mkEl({{
+  container: {{
+    current: {{
+      memoizedProps: {{}},
+      child: {{ memoizedProps: {{}}, child: null, sibling: loginFiberNode }},
+      sibling: null
+    }}
+  }}
+}});
+
+// 3. noticeCard scan + prepare_notice_click
+const noticeCardEl = mkEl({{
+  text: 'SampleUser 评论了你',
+  rect: {{ x: 10, y: 60, width: 320, height: 72, top: 60, bottom: 132, left: 10, right: 330 }},
+  fiber: {{
+    memoizedProps: {{
+      notice: {{
+        nid_str: '7000000000000000301',
+        comment: {{
+          aweme: {{ aweme_id: '7000000000000000001' }},
+          comment: {{ cid: '7000000000000000101' }},
+          from_user: {{ nickname: 'SampleUser' }}
+        }}
+      }}
+    }},
+    return: null
+  }}
+}});
+const noticeBox = mkEl({{
+  text: 'SampleUser 评论了你',
+  rect: {{ x: 0, y: 0, width: 380, height: 420, top: 0, bottom: 420, left: 0, right: 380 }},
+  qsa: {{ 'div, li': [noticeCardEl] }}
+}});
+const curFilterEl = mkEl({{ rect: {{ x: 10, y: 10, width: 80, height: 24, top: 10, bottom: 34, left: 10, right: 90 }} }});
+curFilterEl.parentElement = noticeBox;
+
+// 4. comment-list + comment-item for read_dom_comments & find_comment_index_by_cid
+const svgP = mkEl({{
+  tag: 'P',
+  qs: {{ 'svg[viewBox="0 0 20 20"]': mkEl({{ tag: 'SVG' }}) }},
+  fiber: {{
+    memoizedProps: {{
+      isDigged: true,
+      commentInfo: {{
+        cid: '7000000000000000201',
+        text: '测试纤维评论',
+        diggCount: 9,
+        replyTotal: 2,
+        user: {{ nickname: 'CommentUserA', sec_uid: 'sec_a', uid: '1001' }}
+      }}
+    }},
+    return: null
+  }}
+}});
+const commentItemEl = mkEl({{
+  attrs: {{ 'data-e2e': 'comment-item' }},
+  text: 'CommentUserA\\n测试纤维评论',
+  rect: {{ x: 10, y: 100, width: 300, height: 60, top: 100, bottom: 160, left: 10, right: 310 }},
+  qsa: {{ p: [svgP], '[data-e2e="comment-item"]': [], 'a[href*="/user/"]': [] }},
+  fiber: svgP.__reactFiber$t
+}});
+svgP.closest = (s) => (s === '[data-e2e="comment-item"]' ? commentItemEl : null);
+const commentListEl = mkEl({{
+  attrs: {{ 'data-e2e': 'comment-list' }},
+  text: 'CommentUserA\\n测试纤维评论',
+  rect: {{ x: 800, y: 100, width: 420, height: 500, top: 100, bottom: 600, left: 800, right: 1220 }},
+  qsa: {{ '[data-e2e="comment-item"]': [commentItemEl] }}
+}});
+commentItemEl.parentElement = commentListEl;
+
+// 5. active feed video with awemeItem Fiber (duration_ms, follow_status)
+const feedActiveEl = mkEl({{
+  attrs: {{ 'data-e2e': 'feed-active-video', 'data-e2e-vid': '7000000000000000055' }},
+  rect: {{ x: 0, y: 0, width: 900, height: 700, top: 0, bottom: 700, left: 0, right: 900 }},
+  fiber: {{
+    memoizedProps: {{
+      item: {{
+        awemeId: '7000000000000000055',
+        awemeType: 0,
+        desc: '推荐流测试视频',
+        duration: 15400,
+        userDigged: 0,
+        stats: {{ diggCount: 42, commentCount: 7, collectCount: 3, shareCount: 1 }},
+        authorInfo: {{ nickname: 'FeedAuthor', secUid: 'sec_feed_1', followStatus: 1, followerStatus: 0 }}
+      }}
+    }},
+    return: null
+  }}
+}});
+
+const sandbox = {{
+  window: {{ innerWidth: 1280, innerHeight: 720, getComputedStyle: (el) => el.style || {{}} }},
+  location: {{ href: 'https://www.douyin.com/?recommend=1' }},
+  document: {{
+    body: rootEl,
+    querySelector(sel) {{
+      if (sel === '#root') return rootEl;
+      if (sel === '#share-scope') return shareScope;
+      if (sel === '[data-e2e="cur-filter"]') return curFilterEl;
+      if (sel === '[data-e2e="feed-active-video"]') return feedActiveEl;
+      return null;
+    }},
+    querySelectorAll(sel) {{
+      if (sel === '.share-btn') return [shareRow1, shareRow2, shareRow3];
+      if (sel === '[data-e2e="comment-list"]') return [commentListEl];
+      if (sel === '[data-e2e="feed-active-video"]') return [feedActiveEl];
+      return [];
+    }}
+  }}
+}};
+
+const fn = vm.runInNewContext(src, sandbox);
+console.log(JSON.stringify({{
+  shareBatch: fn({{ selector: '.share-btn', scope_selector: '#share-scope', kind: 'shareTarget', all: true }}),
+  shareSingle: fn({{ selector: '.share-btn', index: 0, kind: 'shareTarget' }}),
+  loginAcc: fn({{ kind: 'loginAccount' }}),
+  noticeScan: fn({{ action: 'scan_notice_cards' }}),
+  noticeClick: fn({{ action: 'prepare_notice_click', nid: '7000000000000000301' }}),
+  domRead: fn({{ action: 'read_dom_comments', mode: 'read', limit: 10 }}),
+  domCollect: fn({{ action: 'read_dom_comments', mode: 'collect', include_nested: true }}),
+  findCid: fn({{ action: 'find_comment_index_by_cid', want_cid: '7000000000000000201' }}),
+  feedItem: fn({{ action: 'read_active_feed_item' }})
+}}));
+"""
+        res = _run_node_eval(harness)
+        # Batch shareTarget contract
+        self.assertTrue(res["shareBatch"]["ok"])
+        self.assertTrue(res["shareBatch"]["found"])
+        self.assertEqual(res["shareBatch"]["kind"], "shareTarget")
+        self.assertEqual(len(res["shareBatch"]["items"]), 3)
+        self.assertTrue(res["shareBatch"]["items"][0]["found"])
+        self.assertIs(res["shareBatch"]["items"][0]["data"]["is_group"], True)
+        self.assertEqual(res["shareBatch"]["items"][0]["data"]["conversation_id"], "7000000000000000088")
+        self.assertIs(res["shareBatch"]["items"][1]["data"]["is_group"], False)
+        self.assertEqual(res["shareBatch"]["items"][1]["data"]["uid"], "10000012")
+        self.assertFalse(res["shareBatch"]["items"][2]["found"])
+        # Single-element backward compatibility
+        self.assertTrue(res["shareSingle"]["ok"])
+        self.assertEqual(res["shareSingle"]["data"]["conversation_id"], "7000000000000000088")
+        # loginAccount BFS contract
+        self.assertTrue(res["loginAcc"]["ok"])
+        self.assertTrue(res["loginAcc"]["found"])
+        self.assertEqual(res["loginAcc"]["kind"], "loginAccount")
+        self.assertEqual(res["loginAcc"]["data"], {"account_id": "10000077", "source": "react_fiber:root"})
+        # noticeCard scan & click
+        self.assertTrue(res["noticeScan"]["found_panel"])
+        self.assertEqual(res["noticeScan"]["cards"][0]["nid"], "7000000000000000301")
+        self.assertEqual(res["noticeScan"]["cards"][0]["cids"], ["7000000000000000101"])
+        self.assertIsNotNone(res["noticeClick"])
+        self.assertIn("x", res["noticeClick"])
+        # read_dom_comments (read + collect) & find_comment_index_by_cid
+        self.assertTrue(res["domRead"]["found_visible_list"])
+        self.assertEqual(res["domRead"]["items"][0]["cid"], "7000000000000000201")
+        self.assertEqual(res["domRead"]["items"][0]["digg_count"], 9)
+        self.assertTrue(res["domCollect"]["found_list"])
+        self.assertIs(res["domCollect"]["items"][0]["is_digged"], True)
+        self.assertTrue(res["findCid"]["found"])
+        self.assertEqual(res["findCid"]["index"], 0)
+        # read_active_feed_item
+        self.assertTrue(res["feedItem"]["found"])
+        self.assertEqual(res["feedItem"]["fiber"]["aweme_id"], "7000000000000000055")
+        self.assertEqual(res["feedItem"]["fiber"]["duration_ms"], 15400)
+        self.assertEqual(res["feedItem"]["fiber"]["follow_status"], 1)
+
+    def test_node_vm_executes_locator_header_72_fallback_and_unified_actions(self) -> None:
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+        loc_path = str(JS_DIR / "locator.js")
+        comp_path = str(JS_DIR / "composer.js")
+        media_path = str(JS_DIR / "media_probe.js")
+        page_path = str(JS_DIR / "page_probe.js")
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const locSrc = fs.readFileSync({json.dumps(loc_path)}, 'utf8');
+const compSrc = fs.readFileSync({json.dumps(comp_path)}, 'utf8');
+const mediaSrc = fs.readFileSync({json.dumps(media_path)}, 'utf8');
+const pageSrc = fs.readFileSync({json.dumps(page_path)}, 'utf8');
+
+function mkEl(cfg) {{
+  const attrs = cfg.attrs || {{}};
+  const clsSet = new Set((cfg.className || '').split(/\\s+/).filter(Boolean));
+  let scrolledEvents = 0;
+  const el = {{
+    tagName: (cfg.tag || 'DIV').toUpperCase(),
+    className: cfg.className || '',
+    classList: {{ contains: (c) => clsSet.has(c) }},
+    innerText: cfg.text || '',
+    textContent: cfg.text || '',
+    value: cfg.value || '',
+    children: cfg.children || [],
+    parentElement: null,
+    scrollTop: cfg.scrollTop || 0,
+    scrollHeight: cfg.scrollHeight || 0,
+    clientHeight: cfg.clientHeight || 0,
+    style: cfg.style || {{ display: 'block', visibility: 'visible', opacity: '1', overflowY: cfg.overflowY || 'visible' }},
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => (k in attrs),
+    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+    getBoundingClientRect: () => cfg.rect || {{ x: 10, y: 10, width: 200, height: 40, top: 10, bottom: 50, left: 10, right: 210 }},
+    querySelector: (s) => (cfg.qs && cfg.qs[s]) || null,
+    querySelectorAll: (s) => (cfg.qsa && cfg.qsa[s]) || [],
+    closest: (s) => (cfg.closest && cfg.closest[s]) || null,
+    matches: (s) => Boolean(cfg.matches && cfg.matches.includes(s)),
+    contains: (n) => n === el || (cfg.contains && cfg.contains.includes(n)),
+    focus() {{ if (cfg.onFocus) cfg.onFocus(); }},
+    blur() {{ if (cfg.onBlur) cfg.onBlur(); }},
+    click() {{ if (cfg.onClick) cfg.onClick(); }},
+    scrollIntoView() {{}},
+    dispatchEvent() {{ scrolledEvents++; return true; }},
+    get _scrollEvents() {{ return scrolledEvents; }}
+  }};
+  for (const ch of el.children) ch.parentElement = el;
+  return el;
+}}
+
+// 1. Header fallback checks (work -> 72.0, /chat -> 60.0, explicit -> 84.0)
+const makeLoc = (pathname) => vm.runInNewContext(locSrc, {{
+  window: {{ innerWidth: 1280, innerHeight: 720, location: {{ pathname, search: '', href: 'https://www.douyin.com' + pathname }}, getComputedStyle: (e) => e.style || {{}} }},
+  document: {{ querySelector: () => null, querySelectorAll: () => [] }},
+  Event: function(t) {{ this.type = t; }}
+}});
+const hdrWorkFallback = makeLoc('/video/7000000000000000001')({{ action: 'measure_header' }});
+const hdrChatFallback = makeLoc('/chat')({{ action: 'measure_header' }});
+const hdrExplicitFallback = makeLoc('/chat')({{ action: 'measure_header', fallback_header_top: 84.0 }});
+
+// 2. Locator scrolltop_fallback + locate_expand_reply_btn + hotboard_dom_links
+const expandSpan = mkEl({{ tag: 'SPAN', text: '展开3条回复', rect: {{ x: 120, y: 300, width: 88, height: 22, top: 300, bottom: 322, left: 120, right: 208 }} }});
+const expandBtn = mkEl({{
+  tag: 'BUTTON',
+  text: '展开3条回复',
+  matches: ['button.comment-reply-expand-btn'],
+  qs: {{ span: expandSpan }},
+  rect: {{ x: 100, y: 300, width: 400, height: 28, top: 300, bottom: 328, left: 100, right: 500 }}
+}});
+const topComment = mkEl({{
+  attrs: {{ 'data-e2e': 'comment-item' }},
+  text: 'UserA 评论正文',
+  qsa: {{ 'button.comment-reply-expand-btn': [expandBtn], 'button, span, div': [expandBtn] }}
+}});
+const scrollList = mkEl({{
+  attrs: {{ 'data-e2e': 'comment-list' }},
+  overflowY: 'auto',
+  scrollTop: 0,
+  scrollHeight: 1600,
+  clientHeight: 500,
+  rect: {{ x: 800, y: 80, width: 420, height: 500, top: 80, bottom: 580, left: 800, right: 1220 }},
+  qsa: {{ '[data-e2e="comment-item"]': [topComment] }}
+}});
+topComment.parentElement = scrollList;
+const hotLink = mkEl({{ tag: 'A', attrs: {{ href: '/hot/50001/topic' }}, text: '热点话题1' }});
+const hotContainer = mkEl({{ qsa: {{ 'li a[href*="/hot/"]': [hotLink] }} }});
+
+const locFnRich = vm.runInNewContext(locSrc, {{
+  window: {{ innerWidth: 1280, innerHeight: 720, location: {{ pathname: '/video/7000000000000000001', search: '' }}, getComputedStyle: (e) => e.style || {{}} }},
+  document: {{
+    querySelector(s) {{
+      if (s === '[data-e2e="feed-right-list-container"]') return hotContainer;
+      return null;
+    }},
+    querySelectorAll(s) {{
+      if (s === '[data-e2e="comment-list"]') return [scrollList];
+      return [];
+    }}
+  }},
+  Event: function(t) {{ this.type = t; }}
+}});
+const scrollFb = locFnRich({{ action: 'scrolltop_fallback', delta_y: 400 }});
+const expandLoc = locFnRich({{ action: 'locate_expand_reply_btn', matched_idx: 0 }});
+const hotLinks = locFnRich({{ action: 'hotboard_dom_links' }});
+
+// 3. Composer read_comment_signals & probe_reply_composer
+let blurred = false;
+const slateEd = mkEl({{
+  className: 'editor-kit-container',
+  attrs: {{ 'data-slate-editor': 'true', contenteditable: 'true' }},
+  text: '草稿内容',
+  rect: {{ x: 900, y: 640, width: 280, height: 32, top: 640, bottom: 672, left: 900, right: 1180 }},
+  onBlur: () => {{ blurred = true; }}
+}});
+const commentBox = mkEl({{
+  className: 'comment-input-inner-container comment-input-container-focus',
+  text: '回复 @测试用户',
+  rect: {{ x: 900, y: 636, width: 300, height: 44, top: 636, bottom: 680, left: 900, right: 1200 }},
+  qs: {{ '[data-slate-editor="true"][contenteditable="true"]': slateEd }}
+}});
+const compSandbox = {{
+  window: {{ innerWidth: 1280, innerHeight: 720, location: {{ pathname: '/video/7000000000000000001', search: '?modal_id=7000000000000000001' }}, getComputedStyle: (e) => e.style || {{}} }},
+  document: {{
+    activeElement: slateEd,
+    querySelector: () => null,
+    querySelectorAll: (s) => (s === '.comment-input-inner-container' ? [commentBox] : [])
+  }}
+}};
+const compFn = vm.runInNewContext(compSrc, compSandbox);
+const compSig = compFn({{ action: 'read_comment_signals', idx: 0 }});
+const replyProbe = compFn({{ action: 'probe_reply_composer', allow_note_main: true, min_w: 120, min_h: 24, max_h: 200 }});
+
+// 4. media_probe comment_list_ready & video_hydrate & page_probe page_type_dom + blur_active
+const bgmVideo = mkEl({{ tag: 'VIDEO', rect: {{ x: 0, y: 0, width: 320, height: 180, top: 0, bottom: 180, left: 0, right: 320 }} }});
+bgmVideo.duration = 25.0;
+bgmVideo.readyState = 4;
+const mediaFn = vm.runInNewContext(mediaSrc, {{
+  window: {{ getComputedStyle: (e) => e.style || {{}} }},
+  location: {{ href: 'https://www.douyin.com/video/7000000000000000001' }},
+  document: {{
+    querySelector: () => null,
+    querySelectorAll(s) {{
+      if (s === 'video') return [bgmVideo];
+      if (s === '[data-e2e="comment-list"]') return [scrollList];
+      return [];
+    }}
+  }}
+}});
+const vidHyd = mediaFn({{ action: 'video_hydrate' }});
+const listReadyCnt = mediaFn({{ action: 'comment_list_ready', min_w: 100, min_h: 100, count_mode: true }});
+
+const pageFn = vm.runInNewContext(pageSrc, {{
+  location: {{ href: 'https://www.douyin.com/article/7000000000000000005', pathname: '/article/7000000000000000005' }},
+  document: {{
+    readyState: 'complete',
+    activeElement: slateEd,
+    querySelector: () => null,
+    querySelectorAll(s) {{
+      if (s === 'video') return [bgmVideo];
+      return [];
+    }}
+  }}
+}});
+const articlePage = pageFn({{ action: 'page_type_dom' }});
+const didBlur = pageFn({{ action: 'blur_active' }});
+
+console.log(JSON.stringify({{
+  hdrWorkFallback,
+  hdrChatFallback,
+  hdrExplicitFallback,
+  scrollFb,
+  scrollEvents: scrollList._scrollEvents,
+  expandLoc,
+  hotLinks,
+  compSig,
+  replyProbe,
+  vidHyd,
+  listReadyCnt,
+  articlePage,
+  didBlur,
+  blurred
+}}));
+"""
+        res = _run_node_eval(harness)
+        # Dynamic HEADER_SAFE_TOP fallback contract (work=72.0, /chat=60.0, explicit=84.0)
+        self.assertFalse(res["hdrWorkFallback"]["exists"])
+        self.assertTrue(res["hdrWorkFallback"]["fallback_used"])
+        self.assertFalse(res["hdrWorkFallback"]["is_chat_path"])
+        self.assertEqual(res["hdrWorkFallback"]["safe_top"], 72.0)
+        self.assertTrue(res["hdrChatFallback"]["is_chat_path"])
+        self.assertEqual(res["hdrChatFallback"]["safe_top"], 60.0)
+        self.assertEqual(res["hdrExplicitFallback"]["safe_top"], 84.0)
+        # Locator actions
+        self.assertTrue(res["scrollFb"]["moved"])
+        self.assertEqual(res["scrollFb"]["top"], 400)
+        self.assertGreaterEqual(res["scrollEvents"], 1)
+        self.assertTrue(res["expandLoc"]["found"])
+        self.assertEqual(res["expandLoc"]["label"], "展开3条回复")
+        self.assertEqual(res["expandLoc"]["x"], 164.0)
+        self.assertEqual(len(res["hotLinks"]), 1)
+        self.assertEqual(res["hotLinks"][0]["href"], "/hot/50001/topic")
+        # Composer comment actions
+        self.assertTrue(res["compSig"]["exists"])
+        self.assertEqual(res["compSig"]["editor_engine"], "slate")
+        self.assertTrue(res["compSig"]["in_modal"])
+        self.assertEqual(res["compSig"]["reply_banner"], "回复 @测试用户")
+        self.assertTrue(res["replyProbe"]["ready"])
+        self.assertEqual(res["replyProbe"]["mode"], "shared")
+        # Media & page probes
+        self.assertTrue(res["vidHyd"]["vOk"])
+        self.assertEqual(res["listReadyCnt"], 1)
+        self.assertTrue(res["articlePage"]["has_article_dom"])
+        self.assertTrue(res["didBlur"])
+        self.assertTrue(res["blurred"])
+
+    def test_call_js_asset_dispatches_real_cdp_and_legacy_mocks_cleanly(self) -> None:
+        from unittest import mock
+
+        class _RealLikeCDP:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def call_js_file(self, js_name, args=None, timeout=15.0):
+                self.calls.append((js_name, args, timeout))
+                return {"ok": True, "via": "call_js_file"}
+
+        real_cdp = _RealLikeCDP()
+        out = call_js_asset(real_cdp, "locator.js", args={"action": "measure_header"}, timeout=7.5)
+        self.assertEqual(out, {"ok": True, "via": "call_js_file"})
+        self.assertEqual(real_cdp.calls, [("locator.js", {"action": "measure_header"}, 7.5)])
+
+        mock_fn_cdp = mock.MagicMock()
+        mock_fn_cdp.call_js_fn.return_value = {"ok": True, "via": "call_js_fn"}
+        out_fn = call_js_asset(mock_fn_cdp, "composer.js", args={"action": "probe"})
+        self.assertEqual(out_fn, {"ok": True, "via": "call_js_fn"})
+        mock_fn_cdp.call_js_fn.assert_called_once()
+
+        mock_eval_cdp = mock.MagicMock()
+        mock_eval_cdp.eval_js.return_value = {"ok": True, "via": "eval_js"}
+        out_ev = call_js_asset(mock_eval_cdp, "page_probe.js", args={"action": "page_type_dom"})
+        self.assertEqual(out_ev, {"ok": True, "via": "eval_js"})
+        mock_eval_cdp.eval_js.assert_called_once()
 
 
 class TestAdaptersAndFixtures(unittest.TestCase):

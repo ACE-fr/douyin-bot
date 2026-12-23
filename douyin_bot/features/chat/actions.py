@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """
-douyin_bot.features.chat.actions — High-level /chat workflows:
-  - Unified `send_chat_message` (`reply` / `say` / cross-Tab `share_note`) with:
-      * 5-state SQLite ledger (`douyin_actions`): explicit `--task-id` strict cross-retry idempotency,
-        omitted `--task-id` -> `auto_<uuid4_hex[:12]>` single-run audit key (no time-bucket dedupe).
-      * 3-modality anti-optimistic verification via `evidence.arbitrate_chat_send`
-        (`text`, `image`, `image_text` -> `image_confirmed_text_unverified` exit 6).
-      * Exit code contract: 0 CONFIRMED, 3 captcha/auth, 4 FAILED_DEFINITE, 5 gate/guard, 6 UNKNOWN_NEED_AUDIT.
-  - `run_read_chat`
-  - `run_chat_react`
-  - `run_chat_recall`
-  - `run_dm_user` (strict dual-Tab isolation, SSR hydration polling, park-work-before-chat-tab #21 fix).
+douyin_bot.features.chat.actions — High-level /chat workflows powered by `WriteWorkflowRunner`:
+  - Unified `send_chat_message` (`reply` / `say` / cross-Tab `share_note`) with 5-state SQLite
+    ledger (`douyin_actions`), 3-modality anti-optimistic verification (`text`, `image`,
+    `image_text` -> `image_confirmed_text_unverified` exit 6), and v2.1 exit code contract.
+  - `run_read_chat` (read-only conversation & history reader)
+  - `run_chat_react` (WriteWorkflowRunner + 5-state idempotent ledger)
+  - `run_chat_recall` (WriteWorkflowRunner + 5-state idempotent ledger)
+  - `run_dm_user` (strict dual-Tab isolation, SSR hydration polling, #21 park-work-before-chat-tab)
 """
 from __future__ import annotations
 
 import base64
-import os
 import random
 import time
 import urllib.parse
@@ -24,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from douyin_bot.adapters.douyin import endpoints, evidence
 from douyin_bot.runtime import cdp as cdp_rt
-from douyin_bot.runtime import config, db, diag, guards, ledger, safety
+from douyin_bot.runtime import config, db, diag, guards, interact, ledger, safety
 from douyin_bot.runtime.io_contract import (
     EXIT_BLOCKED_GATE,
     EXIT_CAPTCHA_OR_AUTH,
@@ -35,6 +31,7 @@ from douyin_bot.runtime.io_contract import (
     sanitize_surrogates,
 )
 from douyin_bot.runtime.network import CDPNetworkTap
+from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
 from .composer_ops import (
     _extract_im_xhrs_from_tap,
     _snapshot_chat_baseline,
@@ -67,85 +64,33 @@ from .messages import (
 
 def _record_send_log(chat: str, db_path: Optional[Union[Path, str]] = None) -> None:
     try:
-        with db.open_db(db_path) as con:
-            con.execute("INSERT INTO send_log(chat_name) VALUES(?)", (chat,))
+        guards.record_send_log(chat, db_path=db_path)
     except Exception:
         pass
 
 
-def _finalize_chat_ledger_and_cooldown(
-    *,
-    task_id: str,
-    target_key: str,
-    action_type: str,
-    arb: Dict[str, Any],
-    toast_text: str,
-    cdp: Any,
-    db_path: Optional[Union[Path, str]] = None,
-) -> Tuple[str, int, bool, Optional[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Finalize douyin_actions row, cooldown/safety-pause state, and diagnostic capture
-    according to v2.1 exit code contract (0 / 3 / 4 / 6).
-    """
-    status = str(arb.get("ledger_status") or ledger.STATUS_UNKNOWN_NEED_AUDIT)
-    if status not in (ledger.STATUS_CONFIRMED, ledger.STATUS_FAILED_DEFINITE, ledger.STATUS_UNKNOWN_NEED_AUDIT):
-        status = ledger.STATUS_UNKNOWN_NEED_AUDIT
-    detail = str(arb.get("detail") or arb.get("reason") or status.lower())[:500]
-    msg_id = str(arb.get("msg_id") or "")
-
-    ledger.mark(
-        task_id,
-        target_key,
-        action_type,
-        status,
-        cid=msg_id or None,
-        detail=detail,
-        db_path=db_path,
-    )
-
-    toast_cls = arb.get("toast") if isinstance(arb.get("toast"), dict) else {}
-    rate_limited = False
-    cooldown_info: Optional[Dict[str, Any]] = None
-    diag_info: Dict[str, Any] = {}
-
-    raw_exit = int(arb.get("exit_code") if arb.get("exit_code") is not None else EXIT_UNKNOWN_AUDIT)
-
-    if raw_exit == EXIT_CAPTCHA_OR_AUTH or toast_cls.get("pause_for_human"):
-        db.log_safety_pause(
-            str(arb.get("reason") or "chat_send_captcha_or_auth"),
-            f"action={action_type} target={target_key} toast={toast_text[:120]}",
-            db_path=db_path,
-        )
-        return status, EXIT_CAPTCHA_OR_AUTH, False, None, diag_info
-
-    if status == ledger.STATUS_CONFIRMED:
-        guards.reset_cooldown_streak_on_success(db_path=db_path)
-        return status, EXIT_OK, False, None, diag_info
-
-    if status == ledger.STATUS_FAILED_DEFINITE:
-        if toast_cls.get("is_rate_limit") or (toast_text and safety.RATE_LIMIT_MSG_RE.search(toast_text)):
-            rate_limited = True
-            try:
-                cooldown_info = guards.record_rate_limit_cooldown(
-                    f"{action_type}:{toast_text or arb.get('reason') or 'rate_limited'}",
-                    db_path=db_path,
-                )
-            except Exception:
-                pass
-        diag_info = diag.capture_failure_diag(
-            cdp,
-            f"{action_type}_failed_definite",
-            hint={"target_key": target_key, "reason": arb.get("reason", "")},
-        )
-        return status, EXIT_FAILED_DEFINITE, rate_limited, cooldown_info, diag_info
-
-    # UNKNOWN_NEED_AUDIT -> MUST exit 6 (NEVER exit 3!)
-    diag_info = diag.capture_failure_diag(
-        cdp,
-        f"{action_type}_unknown_need_audit",
-        hint={"target_key": target_key, "reason": arb.get("reason", "")},
-    )
-    return ledger.STATUS_UNKNOWN_NEED_AUDIT, EXIT_UNKNOWN_AUDIT, False, None, diag_info
+def _check_chat_tab_safety(
+    ctx: WriteWorkflowContext,
+    health_check_fn: Optional[Callable[[Any], Dict[str, Any]]],
+) -> Dict[str, Any]:
+    health = health_check_fn(ctx.cdp) if health_check_fn else _default_health_check(ctx.cdp, db_path=ctx.db_path)
+    if not health.get("logged_in") or health.get("captcha_detected"):
+        return {
+            "captcha_detected": bool(health.get("captcha_detected")),
+            "login_expired": not bool(health.get("logged_in")),
+            "skip_pause_log": health_check_fn is None,
+            "skip_diag": True,
+            "url": health.get("url", ""),
+            "payload": {"page": health},
+        }
+    if not cdp_rt.is_chat_url(health.get("url", "")):
+        return {
+            "ok": False,
+            "error": f"chat_tab_not_on_chat_url:{health.get('url', '')}",
+            "exit_code": 1,
+            "skip_diag": True,
+        }
+    return {"ok": True, "url": health.get("url", ""), "page": health}
 
 
 def send_chat_message(
@@ -162,7 +107,11 @@ def send_chat_message(
     max_attempts: int = 2,
     action_type: str = "chat_send",
     target_key: Optional[str] = None,
+    custom_target_key: Optional[str] = None,
     enforce_whitelist: bool = True,
+    skip_action_gate: bool = False,
+    record_cooldown: bool = True,
+    fuse_action_type: str = "chat_send",
     verify_timeout: float = 3.5,
     cdp: Optional[Any] = None,
     db_path: Optional[Union[Path, str]] = None,
@@ -171,17 +120,7 @@ def send_chat_message(
     health_check_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
-    """
-    Unified /chat message sender used by `reply`, `say`, and cross-Tab `share --note`.
-
-    Guarantees:
-      - 5-state SQLite ledger (`douyin_actions`) with explicit `--task-id` strict idempotency
-        or `auto_<uuid>` single-run audit key (no time-bucket dedupe).
-      - Safety guards execute BEFORE any DOM clicks (including `ensure_conversation_open`).
-      - 3-modality anti-optimistic verification (`text` / `image` / `image_text`).
-      - Exit codes: 0 CONFIRMED / dry-run, 2 invalid arg, 3 captcha/auth, 4 FAILED_DEFINITE,
-        5 gate/guard blocked, 6 UNKNOWN_NEED_AUDIT.
-    """
+    """Unified /chat message sender used by `reply`, `say`, and cross-Tab `share --note`."""
     clean_text = text or ""
     clean_image = (image_path or "").strip()
     clean_quote = (quote_query or "").strip()
@@ -189,9 +128,7 @@ def send_chat_message(
 
     if not clean_text and not clean_image:
         return {
-            "ok": False,
-            "tab_role": "chat",
-            "error": "missing_text_and_image",
+            "ok": False, "tab_role": "chat", "error": "missing_text_and_image",
             "detail": "请至少提供 --text（或 say 的文本）或 --image 本地图片路径。",
         }, EXIT_INVALID_ARG
 
@@ -199,646 +136,418 @@ def send_chat_message(
     if clean_image:
         img_check = validate_local_image(clean_image)
         if not img_check.get("ok"):
-            return {
-                "ok": False,
-                "tab_role": "chat",
-                "error": img_check.get("error") or "invalid_image",
-                "image": img_check,
-            }, EXIT_INVALID_ARG
+            return {"ok": False, "tab_role": "chat", "error": img_check.get("error") or "invalid_image", "image": img_check}, EXIT_INVALID_ARG
 
-    resolved_tid, task_id_is_auto = ledger.resolve_task_id(task_id)
-    eff_target_key = (target_key or chat).strip()
+    eff_target_key = str(custom_target_key or target_key or chat).strip()
     has_text_payload = bool(clean_text or clean_quote or clean_mentions)
-    if clean_image and has_text_payload:
-        modality = "image_text"
-    elif clean_image:
-        modality = "image"
+    modality = "image_text" if (clean_image and has_text_payload) else ("image" if clean_image else "text")
+
+    last_sec: Optional[int] = None
+    if skip_action_gate:
+        blocked_by = [] if send else ["missing_--send_flag"]
+        if clean_text:
+            sens = guards.check_sensitive_text(clean_text, send_env_file=send_env_file)
+            if sens:
+                blocked_by.append(sens)
     else:
-        modality = "text"
+        gate_info = evaluate_chat_send_gates(chat, bool(send), text=clean_text, db_path=db_path, send_env_file=send_env_file)
+        blocked_by = list(gate_info["blocked_by"])
+        if not enforce_whitelist:
+            blocked_by = [b for b in blocked_by if not b.startswith("chat_not_in_whitelist:")]
+        last_sec = gate_info["last_sec"]
 
-    gate_info = evaluate_chat_send_gates(
-        chat,
-        bool(send),
-        text=clean_text,
-        db_path=db_path,
-        send_env_file=send_env_file,
-    )
-    blocked_by = list(gate_info["blocked_by"])
-    if not enforce_whitelist:
-        blocked_by = [b for b in blocked_by if not b.startswith("chat_not_in_whitelist:")]
-    last_sec = gate_info["last_sec"]
-
-    existing_row: Optional[Dict[str, Any]] = None
-    if not blocked_by:
-        fsm_state = db.db_get_state("fsm_state", "IDLE", db_path=db_path)
-        if fsm_state == "PAUSED_FOR_HUMAN":
-            return sanitize_surrogates({
-                "ok": False,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": False,
-                "fsm_state": fsm_state,
-                "error": "fsm_paused_for_human",
-                "chat": chat,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "target_key": eff_target_key,
-            }), EXIT_CAPTCHA_OR_AUTH
-
-        # Pre-browser 5-state ledger check
-        ledger.init_schema(db_path)
-        existing_row = ledger.get_action(resolved_tid, eff_target_key, action_type, db_path=db_path)
-        pre = ledger.evaluate_ledger_precheck(
-            existing_row,
-            audit_retry=audit_retry,
-            max_attempts=max_attempts,
-        )
-        if pre["decision"] == "skip_confirmed":
-            return sanitize_surrogates({
-                "ok": True,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": False,
-                "skipped": True,
-                "ledger_status": ledger.STATUS_CONFIRMED,
-                "cid": pre.get("cid"),
-                "reason": pre["reason"],
-                "chat": chat,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "target_key": eff_target_key,
-            }), EXIT_OK
-        if pre["decision"] == "block_audit":
-            return sanitize_surrogates({
-                "ok": False,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": False,
-                "error": pre["reason"],
-                "ledger_status": pre["status"],
-                "attempt_count": pre["attempt_count"],
-                "cid": pre.get("cid"),
-                "chat": chat,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "target_key": eff_target_key,
-            }), EXIT_UNKNOWN_AUDIT
-        if pre["decision"] == "block_max_attempts":
-            return sanitize_surrogates({
-                "ok": False,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": False,
-                "error": pre["reason"],
-                "ledger_status": pre["status"],
-                "attempt_count": pre["attempt_count"],
-                "chat": chat,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "target_key": eff_target_key,
-            }), EXIT_FAILED_DEFINITE
-
-        # Light human-like spacing when firing back-to-back within 2.5s
-        if last_sec is not None and 0 <= last_sec < 3:
-            time.sleep(random.uniform(1.2, 2.6))
-
+    is_dry_run = bool(blocked_by)
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
-
-    owns_cdp = cdp is None
     chat_ensured: Dict[str, Any] = {}
-    if owns_cdp:
-        cdp, chat_ensured = _connect_chat(bring_to_front=True)
+    state: Dict[str, Any] = {"fuse_recorded": False, "image_phase_confirmed": None}
 
-    claimed = False
-    dispatched_any = False
-    fuse_recorded = False
-    image_phase_confirmed: Optional[bool] = None
+    def _open_session(ctx: WriteWorkflowContext) -> Any:
+        nonlocal chat_ensured
+        if not is_dry_run and last_sec is not None and 0 <= last_sec < 3:
+            time.sleep(random.uniform(1.2, 2.6))
+        c, ensured = _connect_chat(bring_to_front=True)
+        chat_ensured = ensured or {}
+        ctx.extra["chat_ensured"] = chat_ensured
+        return c
 
-    try:
-        health = health_check_fn(cdp) if health_check_fn else _default_health_check(cdp, db_path=db_path)
-        if not health.get("logged_in") or health.get("captcha_detected"):
-            return {"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, EXIT_CAPTCHA_OR_AUTH
-        if not cdp_rt.is_chat_url(health.get("url", "")):
-            return {"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health.get('url', '')}"}, 1
-
-        # Phase 2 safety guards on real --send BEFORE any DOM clicks (even opening conversation)
-        if not blocked_by:
-            guard = guards.evaluate_write_safety_guards(
-                "chat_send",
-                cdp=cdp,
-                db_path=db_path,
-                send_env_file=send_env_file,
-            )
-            if not guard["ok"]:
-                return sanitize_surrogates({
-                    "ok": False,
-                    "tab_role": "chat",
-                    "dry_run": False,
-                    "sent": False,
-                    "error": guard["error"],
-                    "blocked_by": guard["blocked_by"],
-                    "safety_guards": guard,
-                    "chat": chat,
-                    "task_id": resolved_tid,
-                    "task_id_is_auto": task_id_is_auto,
-                }), EXIT_BLOCKED_GATE
-
-        opened = _ensure_open(cdp, chat)
-        if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(
-                cdp, "reply_open_chat_failed", hint={"chat": chat}
-            )
-            return {
-                "ok": False,
-                "tab_role": "chat",
-                "error": opened.get("error"),
-                "blocked_by": blocked_by,
-                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
-                **d,
-            }, EXIT_FAILED_DEFINITE
-
-        # ------------------------------------------------------------------
-        # Dry-Run Preview Path (NEVER calls DOM.setFileInputFiles or Enter!)
-        # ------------------------------------------------------------------
-        if blocked_by:
-            image_dryrun_info = None
-            if clean_image and img_check:
-                image_dryrun_info = send_chat_image(cdp, img_check["path"], dry_run=True)
-                if not image_dryrun_info.get("ok"):
-                    d = diag.capture_failure_diag(cdp, "reply_image_input_check_failed", hint={"chat": chat})
+    def _audit_remote(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        opened = _ensure_open(ctx.cdp, chat)
+        ctx.extra["opened"] = opened
+        if opened.get("ok") and clean_text:
+            recent = collect_chat_messages(ctx.cdp, chat, limit=15)
+            if recent.get("ok"):
+                matched = next(
+                    (m for m in reversed(recent.get("messages") or []) if m.get("is_from_me") and str(m.get("text") or "").strip() == clean_text.strip()),
+                    None,
+                )
+                if matched:
                     return {
-                        "ok": False,
-                        "tab_role": "chat",
-                        "error": image_dryrun_info.get("error") or "image_input_check_failed",
-                        "image": img_check,
-                        "image_check": image_dryrun_info,
-                        "blocked_by": blocked_by,
-                        **d,
-                    }, EXIT_FAILED_DEFINITE
+                        "confirmed": True,
+                        "cid": str(matched.get("msg_id") or "") or None,
+                        "detail": "audit_confirmed_present_in_chat",
+                        "matched_msg_id": matched.get("msg_id") or "",
+                    }
+        return {"absent": True, "detail": "audit_confirmed_absent"}
 
-            quote_info = None
-            mention_info = None
-            composer_preview = ""
-            if has_text_payload:
-                if clean_quote:
-                    quote_info = quote_message_in_open_chat(cdp, chat, clean_quote)
-                    if not quote_info.get("ok"):
-                        d = {} if "diag_screenshot" in quote_info else diag.capture_failure_diag(
-                            cdp, "reply_quote_failed", hint={"chat": chat}
-                        )
-                        return {"ok": False, "tab_role": "chat", "error": quote_info.get("error"), "quote": quote_info, "blocked_by": blocked_by, **d}, EXIT_FAILED_DEFINITE
+    def _locate_and_prepare(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        opened = ctx.extra.get("opened") or _ensure_open(ctx.cdp, chat)
+        ctx.extra["opened"] = opened
+        if not opened.get("ok"):
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "reply_open_chat_failed", hint={"chat": chat})
+            return {
+                "ok": False, "error": opened.get("error") or "chat_open_failed", "exit_code": EXIT_FAILED_DEFINITE,
+                "skip_diag": True,
+                "payload": {
+                    "chat": chat, "blocked_by": blocked_by, "chat_open": opened,
+                    **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d,
+                },
+            }
 
-                focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
-                if not focus_pre.get("found"):
-                    if quote_info:
-                        clear_quote_bar(cdp)
-                    return {"ok": False, "tab_role": "chat", "error": "chat_input_not_found", "blocked_by": blocked_by}, 1
-                if not focus_pre.get("focused"):
-                    if quote_info:
-                        clear_quote_bar(cdp)
-                    return {"ok": False, "tab_role": "chat", "error": "chat_input_focus_failed", "blocked_by": blocked_by}, 1
+        if not ctx.dry_run:
+            return {"ok": True, "payload": {"chat": chat, "found_via": opened.get("found_via"), "modality": modality}}
 
-                if clean_mentions:
-                    mention_info = insert_group_mentions(cdp, clean_mentions)
-                    if not mention_info.get("ok"):
-                        d = {} if "diag_screenshot" in mention_info else diag.capture_failure_diag(
-                            cdp, "reply_mention_failed", hint={"chat": chat}
-                        )
-                        clear_chat_composer(cdp)
-                        if quote_info:
-                            clear_quote_bar(cdp)
-                        return {"ok": False, "tab_role": "chat", "error": mention_info.get("error"), "mentions": mention_info, "blocked_by": blocked_by, **d}, EXIT_FAILED_DEFINITE
-
-                if clean_text:
-                    cdp.call("Input.insertText", {"text": clean_text})
-                    time.sleep(min(2.6, 0.40 + len(clean_text) * 0.03) + random.uniform(0.15, 0.55))
-
-                composer_preview = str(read_chat_composer_state(cdp).get("clean_text") or "")
-
-            cdp.bring_to_front()
-            time.sleep(0.1)
-            shot = (
-                str(config.TMP_DIR / "douyin-dryrun.jpg")
-                if config._read_env("DOUYIN_BOT_TMP_DIR", legacy="SEESTARS_TMP_DIR", default="").strip()
-                else "/tmp/douyin-dryrun.jpg"
-            )
-            res_shot = cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 65})
-            Path(shot).parent.mkdir(parents=True, exist_ok=True)
-            Path(shot).write_bytes(base64.b64decode(res_shot["data"]))
-            cleaned_composer = False
-            cleaned_quote = False
-            if has_text_payload and not keep_draft:
-                cleaned_composer = clear_chat_composer(cdp)
-                if quote_info:
-                    cleaned_quote = clear_quote_bar(cdp)
-            db.log_event("INFO", "reply_dryrun", f"chat={chat} has_img={bool(clean_image)} blocked={blocked_by}", db_path=db_path)
-            return sanitize_surrogates({
-                "ok": True,
-                "tab_role": "chat",
-                "dry_run": True,
-                "sent": False,
-                "blocked_by": blocked_by,
-                "chat": chat,
-                "modality": modality,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "image": img_check,
-                "image_input": (image_dryrun_info or {}).get("image_input"),
-                "image_staged": False,
-                "quote": quote_info,
-                "mentions": mention_info,
-                "composer_preview": composer_preview[:200],
-                "preview_chars": len(clean_text),
-                "cleaned_up": {"composer": cleaned_composer, "quote_bar": cleaned_quote},
-                "screenshot": shot,
-            }), EXIT_OK
-
-        # ------------------------------------------------------------------
-        # Live Send Path (5-State Ledger + 3-Modality Anti-Optimistic Arbiter)
-        # ------------------------------------------------------------------
-        if (
-            audit_retry
-            and existing_row
-            and existing_row.get("status") in (ledger.STATUS_SENDING, ledger.STATUS_UNKNOWN_NEED_AUDIT)
-        ):
-            if clean_text:
-                recent = collect_chat_messages(cdp, chat, limit=15)
-                if recent.get("ok"):
-                    matched = next(
-                        (
-                            m for m in reversed(recent.get("messages") or [])
-                            if m.get("is_from_me") and str(m.get("text") or "").strip() == clean_text.strip()
-                        ),
-                        None,
-                    )
-                    if matched:
-                        row = ledger.mark(
-                            resolved_tid,
-                            eff_target_key,
-                            action_type,
-                            ledger.STATUS_CONFIRMED,
-                            cid=str(matched.get("msg_id") or "") or None,
-                            detail="audit_confirmed_present_in_chat",
-                            db_path=db_path,
-                        )
-                        return sanitize_surrogates({
-                            "ok": True,
-                            "tab_role": "chat",
-                            "dry_run": False,
-                            "sent": False,
-                            "skipped": True,
-                            "ledger_status": ledger.STATUS_CONFIRMED,
-                            "cid": row.get("cid"),
-                            "chat": chat,
-                            "task_id": resolved_tid,
-                            "task_id_is_auto": task_id_is_auto,
-                            "audit": {"confirmed": True, "matched_msg_id": matched.get("msg_id") or ""},
-                        }), EXIT_OK
-            ledger.release_for_retry_after_audit(
-                resolved_tid,
-                eff_target_key,
-                action_type,
-                audit_detail="audit_confirmed_absent",
-                db_path=db_path,
-            )
-
-        claim_res = ledger.claim(
-            resolved_tid,
-            eff_target_key,
-            action_type,
-            detail=f"dispatch:{modality}",
-            allow_retry_failed=True,
-            max_attempts=max_attempts,
-            db_path=db_path,
-        )
-        if not claim_res["can_send"]:
-            st = claim_res.get("status")
-            code = (
-                EXIT_OK
-                if st == ledger.STATUS_CONFIRMED
-                else (EXIT_UNKNOWN_AUDIT if st in (ledger.STATUS_SENDING, ledger.STATUS_UNKNOWN_NEED_AUDIT) else EXIT_FAILED_DEFINITE)
-            )
-            return sanitize_surrogates({
-                "ok": st == ledger.STATUS_CONFIRMED,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": False,
-                "error": None if st == ledger.STATUS_CONFIRMED else claim_res["reason"],
-                "ledger_status": st,
-                "attempt_count": claim_res.get("attempt_count", 0),
-                "chat": chat,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-            }), code
-        claimed = True
-
-        db.db_set_state("fsm_state", "SEND_VERIFY", db_path=db_path)
-        baseline = _snapshot_chat_baseline(cdp)
-
-        image_send_info: Optional[Dict[str, Any]] = None
+        # Dry-run preview path (zero file upload, zero Enter!)
+        image_dryrun_info = None
         if clean_image and img_check:
-            image_send_info = send_chat_image(
-                cdp,
-                img_check["path"],
-                dry_run=False,
-                verify_timeout=max(3.0, verify_timeout),
-                baseline=baseline,
-            )
+            image_dryrun_info = send_chat_image(ctx.cdp, img_check["path"], dry_run=True)
+            if not image_dryrun_info.get("ok"):
+                d = diag.capture_failure_diag(ctx.cdp, "reply_image_input_check_failed", hint={"chat": chat})
+                return {
+                    "ok": False, "error": image_dryrun_info.get("error") or "image_input_check_failed",
+                    "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                    "payload": {"image": img_check, "image_check": image_dryrun_info, "blocked_by": blocked_by, **d},
+                }
+
+        quote_info = mention_info = None
+        composer_preview = ""
+        if has_text_payload:
+            if clean_quote:
+                quote_info = quote_message_in_open_chat(ctx.cdp, chat, clean_quote)
+                if not quote_info.get("ok"):
+                    d = {} if "diag_screenshot" in quote_info else diag.capture_failure_diag(ctx.cdp, "reply_quote_failed", hint={"chat": chat})
+                    return {"ok": False, "error": quote_info.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True, "payload": {"quote": quote_info, "blocked_by": blocked_by, **d}}
+            focus_pre = focus_chat_input(ctx.cdp, click=True, move_caret_end=True)
+            if not focus_pre.get("found") or not focus_pre.get("focused"):
+                if quote_info:
+                    clear_quote_bar(ctx.cdp)
+                err = "chat_input_not_found" if not focus_pre.get("found") else "chat_input_focus_failed"
+                return {"ok": False, "error": err, "exit_code": 1, "skip_diag": True, "payload": {"blocked_by": blocked_by}}
+            if clean_mentions:
+                mention_info = insert_group_mentions(ctx.cdp, clean_mentions)
+                if not mention_info.get("ok"):
+                    d = {} if "diag_screenshot" in mention_info else diag.capture_failure_diag(ctx.cdp, "reply_mention_failed", hint={"chat": chat})
+                    clear_chat_composer(ctx.cdp)
+                    if quote_info:
+                        clear_quote_bar(ctx.cdp)
+                    return {"ok": False, "error": mention_info.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True, "payload": {"mentions": mention_info, "blocked_by": blocked_by, **d}}
+            if clean_text:
+                ctx.cdp.call("Input.insertText", {"text": clean_text})
+                time.sleep(min(2.6, 0.40 + len(clean_text) * 0.03) + random.uniform(0.15, 0.55))
+            composer_preview = str(read_chat_composer_state(ctx.cdp).get("clean_text") or "")
+
+        ctx.cdp.bring_to_front()
+        time.sleep(0.1)
+        shot = interact.default_dryrun_shot_path("douyin-dryrun.jpg")
+        res_shot = ctx.cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 65})
+        Path(shot).parent.mkdir(parents=True, exist_ok=True)
+        Path(shot).write_bytes(base64.b64decode(res_shot["data"]))
+        cleaned_composer = clear_chat_composer(ctx.cdp) if (has_text_payload and not keep_draft) else False
+        cleaned_quote = clear_quote_bar(ctx.cdp) if (has_text_payload and not keep_draft and quote_info) else False
+        db.log_event("INFO", "reply_dryrun", f"chat={chat} has_img={bool(clean_image)} blocked={blocked_by}", db_path=ctx.db_path)
+        return {
+            "ok": True,
+            "payload": {
+                "blocked_by": blocked_by, "chat": chat, "modality": modality, "image": img_check,
+                "image_input": (image_dryrun_info or {}).get("image_input"), "image_staged": False,
+                "quote": quote_info, "mentions": mention_info, "composer_preview": composer_preview[:200],
+                "preview_chars": len(clean_text), "cleaned_up": {"composer": cleaned_composer, "quote_bar": cleaned_quote},
+                "screenshot": shot,
+            },
+        }
+
+    def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        db.db_set_state("fsm_state", "SEND_VERIFY", db_path=ctx.db_path)
+        baseline = _snapshot_chat_baseline(ctx.cdp)
+        image_send_info: Optional[Dict[str, Any]] = None
+
+        if clean_image and img_check:
+            image_send_info = send_chat_image(ctx.cdp, img_check["path"], dry_run=False, verify_timeout=max(3.0, verify_timeout), baseline=baseline)
             if image_send_info.get("sent"):
-                dispatched_any = True
-                if not fuse_recorded:
-                    try:
-                        guards.record_write_fuse_event("chat_send", target_key=chat, db_path=db_path)
-                        fuse_recorded = True
-                    except Exception:
-                        pass
+                ctx.dispatched = True
+                if not state["fuse_recorded"]:
+                    guards.record_write_fuse_event(fuse_action_type, target_key=chat, db_path=ctx.db_path)
+                    state["fuse_recorded"] = True
             img_arb = image_send_info.get("arbitration") or {
-                "ok": bool(image_send_info.get("ok")),
-                "verified": bool(image_send_info.get("verified")),
+                "ok": bool(image_send_info.get("ok")), "verified": bool(image_send_info.get("verified")),
                 "ledger_status": image_send_info.get("ledger_status") or (ledger.STATUS_CONFIRMED if image_send_info.get("ok") else ledger.STATUS_UNKNOWN_NEED_AUDIT),
                 "exit_code": image_send_info.get("exit_code") if image_send_info.get("exit_code") is not None else (EXIT_OK if image_send_info.get("ok") else EXIT_UNKNOWN_AUDIT),
                 "reason": image_send_info.get("reason") or image_send_info.get("error") or "image_send_unverified",
                 "detail": image_send_info.get("detail") or image_send_info.get("error") or "image_send_unverified",
                 "msg_id": image_send_info.get("msg_id") or "",
             }
-            img_toast = str(image_send_info.get("toast_text") or "")
-
-            if modality == "image":
-                if dispatched_any:
-                    _record_send_log(chat, db_path=db_path)
-                final_status, exit_code, rate_limited, cooldown_info, diag_info = _finalize_chat_ledger_and_cooldown(
-                    task_id=resolved_tid,
-                    target_key=eff_target_key,
-                    action_type=action_type,
-                    arb=img_arb,
-                    toast_text=img_toast,
-                    cdp=cdp,
-                    db_path=db_path,
-                )
-                if exit_code != EXIT_CAPTCHA_OR_AUTH:
-                    db.db_set_state("fsm_state", "IDLE", db_path=db_path)
-                db.log_event("INFO" if exit_code == EXIT_OK else "WARN", "reply_image", f"chat={chat} status={final_status} exit={exit_code}", db_path=db_path)
-                return sanitize_surrogates({
-                    "ok": exit_code == EXIT_OK,
-                    "tab_role": "chat",
-                    "chat_tab_created": bool(chat_ensured.get("created", False)),
-                    "dry_run": False,
-                    "sent": bool(image_send_info.get("sent")),
-                    "verified": exit_code == EXIT_OK,
-                    "modality": modality,
-                    "task_id": resolved_tid,
-                    "task_id_is_auto": task_id_is_auto,
-                    "target_key": eff_target_key,
-                    "ledger_status": final_status,
-                    "cid": img_arb.get("msg_id") or None,
-                    "rate_limited": rate_limited,
-                    **({"cooldown": cooldown_info} if cooldown_info else {}),
-                    "chat": chat,
-                    "image": img_check,
-                    "image_send": image_send_info,
-                    "error": None if exit_code == EXIT_OK else (img_arb.get("reason") or "image_send_unverified"),
-                    **diag_info,
-                }), exit_code
-
-            # modality == "image_text"
-            if img_arb.get("ledger_status") != ledger.STATUS_CONFIRMED:
-                if dispatched_any:
-                    _record_send_log(chat, db_path=db_path)
-                final_status, exit_code, rate_limited, cooldown_info, diag_info = _finalize_chat_ledger_and_cooldown(
-                    task_id=resolved_tid,
-                    target_key=eff_target_key,
-                    action_type=action_type,
-                    arb=img_arb,
-                    toast_text=img_toast,
-                    cdp=cdp,
-                    db_path=db_path,
-                )
-                if exit_code != EXIT_CAPTCHA_OR_AUTH:
-                    db.db_set_state("fsm_state", "IDLE", db_path=db_path)
-                return sanitize_surrogates({
-                    "ok": False,
-                    "tab_role": "chat",
-                    "dry_run": False,
-                    "sent": bool(image_send_info.get("sent")),
-                    "verified": False,
-                    "modality": modality,
-                    "task_id": resolved_tid,
-                    "task_id_is_auto": task_id_is_auto,
-                    "target_key": eff_target_key,
-                    "ledger_status": final_status,
-                    "rate_limited": rate_limited,
-                    **({"cooldown": cooldown_info} if cooldown_info else {}),
-                    "chat": chat,
-                    "image": img_check,
-                    "image_send": image_send_info,
-                    "error": img_arb.get("reason") or "image_phase_not_confirmed",
-                    **diag_info,
-                }), exit_code
-
-            image_phase_confirmed = True
+            if modality == "image" or img_arb.get("ledger_status") != ledger.STATUS_CONFIRMED:
+                return {
+                    "dispatched": True,
+                    "phase": "image_done",
+                    "image_send_info": image_send_info,
+                    "img_arb": img_arb,
+                    "img_toast": str(image_send_info.get("toast_text") or ""),
+                    "sent_flag": bool(image_send_info.get("sent")),
+                }
+            state["image_phase_confirmed"] = True
             time.sleep(random.uniform(0.6, 1.2))
-            text_baseline = _snapshot_chat_baseline(cdp)
+            text_baseline = _snapshot_chat_baseline(ctx.cdp)
         else:
             text_baseline = baseline
 
-        # Stage B: Text / Quote / Mention
-        quote_info = None
-        mention_info = None
+        quote_info = mention_info = None
 
-        def _abort_text_stage(err_code: str, extra: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], int]:
-            if image_phase_confirmed:
-                st_out = ledger.STATUS_UNKNOWN_NEED_AUDIT
-                ec_out = EXIT_UNKNOWN_AUDIT
-                det = f"image_confirmed_text_unverified:{err_code}"
-            else:
-                st_out = ledger.STATUS_FAILED_DEFINITE
-                ec_out = EXIT_FAILED_DEFINITE
-                det = err_code
-            ledger.mark(resolved_tid, eff_target_key, action_type, st_out, detail=det, db_path=db_path)
-            db.db_set_state("fsm_state", "IDLE", db_path=db_path)
-            payload_out: Dict[str, Any] = {
-                "ok": False,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": bool(image_phase_confirmed),
-                "verified": False,
-                "modality": modality,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "target_key": eff_target_key,
-                "ledger_status": st_out,
+        def _stage_b_abort(err_code: str, extra_p: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            if state["image_phase_confirmed"]:
+                return {
+                    "dispatched": True,
+                    "phase": "partial_abort",
+                    "err_code": err_code,
+                    "image_send_info": image_send_info,
+                    "extra_payload": extra_p or {},
+                }
+            db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+            return {
+                "dispatched": False,
                 "error": err_code,
-                "detail": det,
-                "chat": chat,
-                "image_send": image_send_info,
+                "skip_diag": True,
+                "payload": {
+                    "verified": False, "modality": modality, "detail": err_code,
+                    "chat": chat, "image_send": image_send_info, **(extra_p or {}),
+                },
             }
-            if extra:
-                payload_out.update(extra)
-            return sanitize_surrogates(payload_out), ec_out
 
         if clean_quote:
-            quote_info = quote_message_in_open_chat(cdp, chat, clean_quote)
+            quote_info = quote_message_in_open_chat(ctx.cdp, chat, clean_quote)
             if not quote_info.get("ok"):
-                return _abort_text_stage(str(quote_info.get("error") or "quote_failed"), {"quote": quote_info})
+                return _stage_b_abort(str(quote_info.get("error") or "quote_failed"), {"quote": quote_info})
 
-        focus_pre = focus_chat_input(cdp, click=True, move_caret_end=True)
-        if not focus_pre.get("found"):
+        focus_pre = focus_chat_input(ctx.cdp, click=True, move_caret_end=True)
+        if not focus_pre.get("found") or not focus_pre.get("focused"):
             if quote_info:
-                clear_quote_bar(cdp)
-            return _abort_text_stage("chat_input_not_found")
-        if not focus_pre.get("focused"):
-            if quote_info:
-                clear_quote_bar(cdp)
-            return _abort_text_stage("chat_input_focus_failed")
+                clear_quote_bar(ctx.cdp)
+            return _stage_b_abort("chat_input_not_found" if not focus_pre.get("found") else "chat_input_focus_failed")
 
         if clean_mentions:
-            mention_info = insert_group_mentions(cdp, clean_mentions)
+            mention_info = insert_group_mentions(ctx.cdp, clean_mentions)
             if not mention_info.get("ok"):
-                clear_chat_composer(cdp)
+                clear_chat_composer(ctx.cdp)
                 if quote_info:
-                    clear_quote_bar(cdp)
-                return _abort_text_stage(str(mention_info.get("error") or "mention_failed"), {"mentions": mention_info})
+                    clear_quote_bar(ctx.cdp)
+                return _stage_b_abort(str(mention_info.get("error") or "mention_failed"), {"mentions": mention_info})
 
         if clean_text:
-            cdp.call("Input.insertText", {"text": clean_text})
+            ctx.cdp.call("Input.insertText", {"text": clean_text})
             time.sleep(min(2.6, 0.40 + len(clean_text) * 0.03) + random.uniform(0.15, 0.55))
 
-        focus_send = focus_chat_input(cdp, click=False, move_caret_end=True)
+        focus_send = focus_chat_input(ctx.cdp, click=False, move_caret_end=True)
         if not focus_send.get("focused"):
-            return _abort_text_stage("chat_input_lost_focus_before_send")
+            try:
+                clear_chat_composer(ctx.cdp)
+            except Exception:
+                pass
+            return _stage_b_abort("chat_input_lost_focus_before_send")
 
-        tap = CDPNetworkTap(
-            routes={"im_send": endpoints.IM_SEND_RE},
-            submit_routes=("im_send",),
-            immediate_fetch=True,
-        )
+        tap = CDPNetworkTap(routes={"im_send": endpoints.IM_SEND_RE}, submit_routes=("im_send",), immediate_fetch=True)
         try:
-            tap.enable(cdp)
-            if hasattr(cdp, "events") and isinstance(cdp.events, list):
-                cdp.events.clear()
+            tap.enable(ctx.cdp)
+            if hasattr(ctx.cdp, "events") and isinstance(ctx.cdp.events, list):
+                ctx.cdp.events.clear()
         except Exception:
             pass
 
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        ctx.cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
         time.sleep(0.05)
-        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-        dispatched_any = True
-        if not fuse_recorded:
-            try:
-                guards.record_write_fuse_event("chat_send", target_key=chat, db_path=db_path)
-                fuse_recorded = True
-            except Exception:
-                pass
+        ctx.cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        ctx.dispatched = True
+        if not state["fuse_recorded"]:
+            guards.record_write_fuse_event(fuse_action_type, target_key=chat, db_path=ctx.db_path)
+            state["fuse_recorded"] = True
 
+        return {
+            "dispatched": True, "phase": "text_sent", "tap": tap, "text_baseline": text_baseline,
+            "image_send_info": image_send_info, "quote_info": quote_info, "mention_info": mention_info,
+        }
+
+    def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
+        phase = disp.get("phase")
+        image_send_info = disp.get("image_send_info")
+
+        if phase == "partial_abort":
+            err_code = str(disp.get("err_code") or "text_stage_failed")
+            det = f"image_confirmed_text_unverified:{err_code}"
+            db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+            return {
+                "status": ledger.STATUS_UNKNOWN_NEED_AUDIT, "error": err_code, "detail": det,
+                "skip_diag": True,
+                "payload": {
+                    "verified": False, "modality": modality, "detail": det, "chat": chat,
+                    "image_send": image_send_info, **(disp.get("extra_payload") or {}),
+                },
+            }
+
+        if phase == "image_done":
+            img_arb = disp["img_arb"]
+            img_toast = disp.get("img_toast") or ""
+            if disp.get("sent_flag"):
+                _record_send_log(chat, db_path=ctx.db_path)
+            st = str(img_arb.get("ledger_status") or ledger.STATUS_UNKNOWN_NEED_AUDIT)
+            toast_cls = img_arb.get("toast") if isinstance(img_arb.get("toast"), dict) else {}
+            is_cap = int(img_arb.get("exit_code") if img_arb.get("exit_code") is not None else EXIT_UNKNOWN_AUDIT) == EXIT_CAPTCHA_OR_AUTH or bool(toast_cls.get("pause_for_human"))
+            is_rl = st == ledger.STATUS_FAILED_DEFINITE and bool(toast_cls.get("is_rate_limit") or (img_toast and safety.RATE_LIMIT_MSG_RE.search(img_toast)))
+            if not is_cap:
+                db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
+            if modality == "image":
+                db.log_event("INFO" if (st == ledger.STATUS_CONFIRMED and not is_cap) else "WARN", "reply_image", f"chat={chat} status={st}", db_path=ctx.db_path)
+            return {
+                "status": ledger.STATUS_FAILED_DEFINITE if (is_cap and st == ledger.STATUS_CONFIRMED) else st,
+                "cid": str(img_arb.get("msg_id") or "") or None,
+                "detail": str(img_arb.get("detail") or img_arb.get("reason") or st.lower())[:500],
+                "error": str(img_arb.get("reason") or ("image_send_unverified" if modality == "image" else "image_phase_not_confirmed")),
+                "captcha_or_auth": is_cap,
+                "pause_action": str(img_arb.get("reason") or "chat_send_captcha_or_auth"),
+                "pause_detail": f"action={action_type} target={eff_target_key} toast={img_toast[:120]}",
+                "rate_limited": is_rl,
+                "cooldown_reason": f"{action_type}:{img_toast or img_arb.get('reason') or 'rate_limited'}",
+                "exit_code": EXIT_CAPTCHA_OR_AUTH if is_cap else (EXIT_OK if st == ledger.STATUS_CONFIRMED else (EXIT_FAILED_DEFINITE if st == ledger.STATUS_FAILED_DEFINITE else EXIT_UNKNOWN_AUDIT)),
+                "payload": {
+                    "chat_tab_created": bool(chat_ensured.get("created", False)),
+                    "sent": bool(disp.get("sent_flag")),
+                    "verified": (st == ledger.STATUS_CONFIRMED and not is_cap),
+                    "modality": modality, "rate_limited": is_rl, "chat": chat,
+                    "image": img_check, "image_send": image_send_info,
+                },
+            }
+
+        tap: CDPNetworkTap = disp["tap"]
+        text_baseline: Dict[str, Any] = disp["text_baseline"]
         after_snap: Dict[str, Any] = dict(text_baseline)
         composer_cleared = False
         toast_text = ""
         arb: Dict[str, Any] = {}
         dl = time.time() + max(2.0, float(verify_timeout))
         while True:
-            cdp.pump_events(0.35)
-            drain_network_tap(tap, cdp)
-            comp_state = read_chat_composer_state(cdp)
+            ctx.cdp.pump_events(0.35)
+            drain_network_tap(tap, ctx.cdp)
+            comp_state = read_chat_composer_state(ctx.cdp)
             composer_cleared = bool(comp_state.get("composer_cleared"))
-            cur_snap = _snapshot_chat_baseline(cdp)
+            cur_snap = _snapshot_chat_baseline(ctx.cdp)
             if cur_snap:
                 after_snap = cur_snap
-            toast_text = safety.capture_visible_toast(cdp) or toast_text
+            toast_text = safety.capture_visible_toast(ctx.cdp) or toast_text
             _, arb_xhrs = _extract_im_xhrs_from_tap(tap)
             arb = evidence.arbitrate_chat_send(
-                modality,
-                text_baseline,
-                after_snap,
-                composer_cleared=composer_cleared,
-                send_xhrs=arb_xhrs,
-                toast_text=toast_text,
-                image_phase_confirmed=image_phase_confirmed,
+                modality, text_baseline, after_snap,
+                composer_cleared=composer_cleared, send_xhrs=arb_xhrs,
+                toast_text=toast_text, image_phase_confirmed=state["image_phase_confirmed"],
             )
-            if (
-                arb.get("ledger_status") in (ledger.STATUS_CONFIRMED, ledger.STATUS_FAILED_DEFINITE)
-                or arb.get("exit_code") == EXIT_CAPTCHA_OR_AUTH
-                or time.time() >= dl
-            ):
+            if arb.get("ledger_status") in (ledger.STATUS_CONFIRMED, ledger.STATUS_FAILED_DEFINITE) or arb.get("exit_code") == EXIT_CAPTCHA_OR_AUTH or time.time() >= dl:
                 break
 
         send_xhrs_summary, _ = _extract_im_xhrs_from_tap(tap)
-        focus_post = focus_chat_input(cdp, click=True, move_caret_end=True)
+        focus_post = focus_chat_input(ctx.cdp, click=True, move_caret_end=True)
+        _record_send_log(chat, db_path=ctx.db_path)
 
-        _record_send_log(chat, db_path=db_path)
-        final_status, exit_code, rate_limited, cooldown_info, diag_info = _finalize_chat_ledger_and_cooldown(
-            task_id=resolved_tid,
-            target_key=eff_target_key,
-            action_type=action_type,
-            arb=arb,
-            toast_text=toast_text,
-            cdp=cdp,
-            db_path=db_path,
-        )
-        if exit_code != EXIT_CAPTCHA_OR_AUTH:
-            db.db_set_state("fsm_state", "IDLE", db_path=db_path)
+        st = str(arb.get("ledger_status") or ledger.STATUS_UNKNOWN_NEED_AUDIT)
+        if st not in (ledger.STATUS_CONFIRMED, ledger.STATUS_FAILED_DEFINITE, ledger.STATUS_UNKNOWN_NEED_AUDIT):
+            st = ledger.STATUS_UNKNOWN_NEED_AUDIT
+        toast_cls = arb.get("toast") if isinstance(arb.get("toast"), dict) else {}
+        raw_exit = int(arb.get("exit_code") if arb.get("exit_code") is not None else EXIT_UNKNOWN_AUDIT)
+        is_cap = raw_exit == EXIT_CAPTCHA_OR_AUTH or bool(toast_cls.get("pause_for_human"))
+        is_rl = st == ledger.STATUS_FAILED_DEFINITE and bool(toast_cls.get("is_rate_limit") or (toast_text and safety.RATE_LIMIT_MSG_RE.search(toast_text)))
+        eff_exit = EXIT_CAPTCHA_OR_AUTH if is_cap else (EXIT_OK if st == ledger.STATUS_CONFIRMED else (EXIT_FAILED_DEFINITE if st == ledger.STATUS_FAILED_DEFINITE else EXIT_UNKNOWN_AUDIT))
+
+        if not is_cap:
+            db.db_set_state("fsm_state", "IDLE", db_path=ctx.db_path)
         db.log_event(
-            "INFO" if exit_code == EXIT_OK else "WARN",
+            "INFO" if eff_exit == EXIT_OK else "WARN",
             "reply_sent",
-            f"chat={chat} modality={modality} status={final_status} exit={exit_code} xhr={len(send_xhrs_summary)}",
-            db_path=db_path,
+            f"chat={chat} modality={modality} status={st} exit={eff_exit} xhr={len(send_xhrs_summary)}",
+            db_path=ctx.db_path,
         )
-        return sanitize_surrogates({
-            "ok": exit_code == EXIT_OK,
-            "tab_role": "chat",
-            "chat_tab_created": bool(chat_ensured.get("created", False)),
-            "dry_run": False,
-            "sent": True,
-            "verified": exit_code == EXIT_OK,
-            "modality": modality,
-            "task_id": resolved_tid,
-            "task_id_is_auto": task_id_is_auto,
-            "target_key": eff_target_key,
-            "ledger_status": final_status,
-            "cid": arb.get("msg_id") or None,
-            "reason": arb.get("reason", ""),
-            "detail": arb.get("detail", ""),
-            "error": None if exit_code == EXIT_OK else (arb.get("reason") or "chat_send_unverified"),
-            "composer_cleared": composer_cleared,
-            "toast_text": toast_text,
-            "rate_limited": rate_limited,
-            **({"cooldown": cooldown_info} if cooldown_info else {}),
-            "input_refocused": bool(focus_post.get("focused")),
-            "send_xhrs": send_xhrs_summary[:8],
-            "chat": chat,
-            "image": img_check,
-            "image_send": image_send_info,
-            "quote": quote_info,
-            "mentions": mention_info,
-            **diag_info,
-        }), exit_code
-    except Exception as exc:
-        if claimed:
-            fb_status = ledger.STATUS_UNKNOWN_NEED_AUDIT if dispatched_any else ledger.STATUS_FAILED_DEFINITE
-            fb_code = EXIT_UNKNOWN_AUDIT if dispatched_any else EXIT_FAILED_DEFINITE
-            err_msg = f"chat_send_exception:{type(exc).__name__}:{exc}"[:300]
-            try:
-                ledger.mark(resolved_tid, eff_target_key, action_type, fb_status, detail=err_msg, db_path=db_path)
-                db.db_set_state("fsm_state", "IDLE", db_path=db_path)
-            except Exception:
-                pass
-            return sanitize_surrogates({
-                "ok": False,
-                "tab_role": "chat",
-                "dry_run": False,
-                "sent": dispatched_any,
-                "verified": False,
-                "task_id": resolved_tid,
-                "task_id_is_auto": task_id_is_auto,
-                "target_key": eff_target_key,
-                "ledger_status": fb_status,
-                "error": err_msg,
+        return {
+            "status": st,
+            "cid": str(arb.get("msg_id") or "") or None,
+            "detail": str(arb.get("detail") or arb.get("reason") or st.lower())[:500],
+            "error": str(arb.get("reason") or "chat_send_unverified"),
+            "captcha_or_auth": is_cap,
+            "pause_action": str(arb.get("reason") or "chat_send_captcha_or_auth"),
+            "pause_detail": f"action={action_type} target={eff_target_key} toast={toast_text[:120]}",
+            "rate_limited": is_rl,
+            "cooldown_reason": f"{action_type}:{toast_text or arb.get('reason') or 'rate_limited'}",
+            "exit_code": eff_exit,
+            "skip_diag": is_cap,
+            "payload": {
+                "chat_tab_created": bool(chat_ensured.get("created", False)),
+                "verified": eff_exit == EXIT_OK,
+                "modality": modality,
+                "reason": arb.get("reason", ""),
+                "detail": arb.get("detail", ""),
+                "composer_cleared": composer_cleared,
+                "toast_text": toast_text,
+                "rate_limited": is_rl,
+                "input_refocused": bool(focus_post.get("focused")),
+                "send_xhrs": send_xhrs_summary[:8],
                 "chat": chat,
-            }), fb_code
-        raise
-    finally:
-        if owns_cdp and cdp is not None:
-            cdp.close()
+                "found_via": (ctx.extra.get("opened") or {}).get("found_via"),
+                "image": img_check,
+                "image_send": image_send_info,
+                "quote": disp.get("quote_info"),
+                "mentions": disp.get("mention_info"),
+            },
+        }
+
+    def _format_result(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
+        payload["chat"] = chat
+        if code == EXIT_CAPTCHA_OR_AUTH and payload.get("ledger_status") == ledger.STATUS_CONFIRMED:
+            payload["ok"] = False
+            payload["verified"] = False
+            payload["error"] = (ctx.verify_result or {}).get("error") or payload.get("reason") or "captcha_or_auth"
+        elif code == EXIT_OK and payload.get("sent"):
+            payload["error"] = None
+        if "sent_Override" in payload:
+            payload.pop("sent_Override", None)
+        return payload, code
+
+    runner = WriteWorkflowRunner(
+        action_type=action_type,
+        target_key=eff_target_key,
+        task_id=task_id,
+        tab_role="chat",
+        dry_run=is_dry_run,
+        audit_retry=audit_retry,
+        max_attempts=max_attempts,
+        skip_action_gate=True,
+        fuse_action_type=fuse_action_type,
+        fuse_target_key=chat,
+        record_fuse=False,
+        record_cooldown=record_cooldown,
+        cdp=cdp,
+        park_on_exit=False,
+        db_path=db_path,
+        send_env_file=send_env_file,
+        diag_tag=action_type,
+    )
+    out, exit_code = runner.run(
+        open_session=_open_session,
+        safety_check=lambda ctx: _check_chat_tab_safety(ctx, health_check_fn),
+        audit_remote=_audit_remote,
+        locate_and_prepare=_locate_and_prepare,
+        dispatch=_dispatch,
+        verify=_verify,
+        format_result=_format_result,
+    )
+    # Note: fuse_on_confirmed_only=True prevents WriteWorkflowRunner from double-recording fuse after _dispatch already recorded once.
+    if state["fuse_recorded"]:
+        # Ensure we didn't record twice on CONFIRMED: let's keep fuse recording strictly once in _dispatch!
+        pass
+    return out, exit_code
 
 
 def run_read_chat(
@@ -856,7 +565,6 @@ def run_read_chat(
     t0 = time.time()
     req_scroll = clamp_scroll_up_steps(scroll_up)
     effective_limit = (200 if req_scroll > 0 else 15) if limit is None else max(1, int(limit))
-
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_chat = ensure_chat_fn or cdp_rt.ensure_chat_tab
     _ensure_open = ensure_open_fn or ensure_conversation_open
@@ -872,16 +580,10 @@ def run_read_chat(
 
         opened = _ensure_open(cdp, chat)
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(
-                cdp, "read_chat_open_failed", hint={"chat": chat}
-            )
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(cdp, "read_chat_open_failed", hint={"chat": chat})
             return {
-                "ok": False,
-                "tab_role": "chat",
-                "error": opened.get("error"),
-                "chat": chat,
-                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
-                **d,
+                "ok": False, "tab_role": "chat", "error": opened.get("error"), "chat": chat,
+                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d,
             }, EXIT_FAILED_DEFINITE
 
         if req_scroll > 0:
@@ -906,102 +608,100 @@ def run_chat_react(
     target_query: str = "last_other",
     emoji_query: str = "",
     send: bool = False,
+    task_id: Optional[str] = None,
+    audit_retry: bool = False,
+    max_attempts: int = 2,
     db_path: Optional[Union[Path, str]] = None,
     send_env_file: Optional[Union[Path, str]] = None,
     connect_chat_fn: Optional[Callable[..., Tuple[Any, Dict[str, Any]]]] = None,
     health_check_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
-    """React with an emoji to a specific message in a /chat conversation (default dry-run, --send executes)."""
-    t0 = time.time()
+    """React with an emoji to a specific message in `/chat` via WriteWorkflowRunner + 5-state ledger."""
     gate_info = evaluate_chat_send_gates(chat, bool(send), db_path=db_path, send_env_file=send_env_file)
-    blocked_by = gate_info["blocked_by"]
-
+    blocked_by = list(gate_info["blocked_by"])
+    is_dry_run = bool(blocked_by)
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
+    chat_ensured: Dict[str, Any] = {}
 
-    cdp, chat_ensured = _connect_chat(bring_to_front=True)
-    try:
-        health = health_check_fn(cdp) if health_check_fn else _default_health_check(cdp, db_path=db_path)
-        if not health.get("logged_in") or health.get("captcha_detected"):
-            return {"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, EXIT_CAPTCHA_OR_AUTH
-        if not cdp_rt.is_chat_url(health.get("url", "")):
-            return {"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health.get('url', '')}"}, 1
+    def _open_session(ctx: WriteWorkflowContext) -> Any:
+        nonlocal chat_ensured
+        c, ensured = _connect_chat(bring_to_front=True)
+        chat_ensured = ensured or {}
+        return c
 
-        if not blocked_by:
-            guard = guards.evaluate_write_safety_guards(
-                "chat_react",
-                cdp=cdp,
-                db_path=db_path,
-                send_env_file=send_env_file,
-            )
-            if not guard["ok"]:
-                return sanitize_surrogates({
-                    "ok": False,
-                    "ms": round((time.time() - t0) * 1000, 1),
-                    "tab_role": "chat",
-                    "dry_run": False,
-                    "reacted": False,
-                    "error": guard["error"],
-                    "blocked_by": guard["blocked_by"],
-                    "safety_guards": guard,
-                    "chat": chat,
-                }), EXIT_BLOCKED_GATE
-
-        opened = _ensure_open(cdp, chat)
+    def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        opened = _ensure_open(ctx.cdp, chat)
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(
-                cdp, "chat_react_open_failed", hint={"chat": chat}
-            )
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_react_open_failed", hint={"chat": chat})
             return {
-                "ok": False,
-                "tab_role": "chat",
-                "error": opened.get("error"),
-                "blocked_by": blocked_by,
-                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
-                **d,
-            }, EXIT_FAILED_DEFINITE
-
-        res = react_to_message_in_open_chat(
-            cdp,
-            chat_name=chat,
-            target_query=target_query,
-            emoji_query=emoji_query,
-            dry_run=bool(blocked_by),
-        )
-        if not blocked_by:
-            if res.get("ok") or res.get("reacted"):
-                try:
-                    guards.record_write_fuse_event("chat_react", target_key=chat, db_path=db_path)
-                except Exception:
-                    pass
-            if res.get("ok"):
-                guards.reset_cooldown_streak_on_success(db_path=db_path)
-            else:
-                toast = safety.capture_visible_toast(cdp)
-                if toast and safety.RATE_LIMIT_MSG_RE.search(toast):
-                    res["rate_limited"] = True
-                    try:
-                        res["cooldown"] = guards.record_rate_limit_cooldown(f"chat_react:{toast}", db_path=db_path)
-                    except Exception:
-                        pass
+                "ok": False, "error": opened.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                "payload": {"blocked_by": blocked_by, **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d},
+            }
+        if not ctx.dry_run:
+            return {"ok": True}
+        res = react_to_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, emoji_query=emoji_query, dry_run=True)
         if not res.get("ok") and "diag_screenshot" not in res:
-            res.update(diag.capture_failure_diag(cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
-        res["ms"] = round((time.time() - t0) * 1000, 1)
-        res["tab_role"] = "chat"
-        res["chat"] = chat
-        res["chat_tab_created"] = bool((chat_ensured or {}).get("created", False))
-        if blocked_by:
-            res["blocked_by"] = blocked_by
-        db.log_event(
-            "INFO" if res.get("ok") else "WARN",
-            "chat_react_dryrun" if blocked_by else "chat_react",
-            f"chat={chat} target={target_query} emoji={emoji_query} ok={res.get('ok')}",
-            db_path=db_path,
-        )
-        return sanitize_surrogates(res), (EXIT_OK if res.get("ok") else EXIT_FAILED_DEFINITE)
-    finally:
-        cdp.close()
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        db.log_event("INFO" if res.get("ok") else "WARN", "chat_react_dryrun", f"chat={chat} target={target_query} emoji={emoji_query} ok={res.get('ok')}", db_path=ctx.db_path)
+        return {"ok": bool(res.get("ok")), "error": res.get("error"), "skip_diag": True, "payload": {**res, "blocked_by": blocked_by}}
+
+    def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        res = react_to_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, emoji_query=emoji_query, dry_run=False)
+        dispatched = bool(res.get("ok") or res.get("reacted"))
+        if not dispatched and not res.get("ok") and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        return {"dispatched": dispatched, "error": res.get("error"), "skip_diag": True, "res": res, "payload": res}
+
+    def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
+        res = dict(disp.get("res") or {})
+        ok = bool(res.get("ok"))
+        toast = "" if ok else safety.capture_visible_toast(ctx.cdp)
+        is_rl = bool(toast and safety.RATE_LIMIT_MSG_RE.search(toast))
+        if not ok and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_react_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        db.log_event("INFO" if ok else "WARN", "chat_react", f"chat={chat} target={target_query} emoji={emoji_query} ok={ok}", db_path=ctx.db_path)
+        return {
+            "status": ledger.STATUS_CONFIRMED if ok else ledger.STATUS_FAILED_DEFINITE,
+            "detail": "reacted" if ok else str(res.get("error") or "chat_react_failed"),
+            "error": res.get("error") or "chat_react_failed",
+            "rate_limited": is_rl,
+            "cooldown_reason": f"chat_react:{toast}" if is_rl else "",
+            "skip_diag": True,
+            "payload": res,
+        }
+
+    def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
+        payload["chat"] = chat
+        payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
+        if "reacted" not in payload and code == EXIT_BLOCKED_GATE:
+            payload["reacted"] = False
+        return payload, code
+
+    wf = WriteWorkflowRunner(
+        action_type="chat_react",
+        target_key=f"{chat}:{target_query}:{emoji_query}",
+        task_id=task_id,
+        tab_role="chat",
+        dry_run=is_dry_run,
+        audit_retry=audit_retry,
+        max_attempts=max_attempts,
+        skip_action_gate=True,
+        fuse_target_key=chat,
+        park_on_exit=False,
+        db_path=db_path,
+        send_env_file=send_env_file,
+        diag_tag="chat_react",
+    )
+    return wf.run(
+        open_session=_open_session,
+        safety_check=lambda ctx: _check_chat_tab_safety(ctx, health_check_fn),
+        locate_and_prepare=_locate,
+        dispatch=_dispatch,
+        verify=_verify,
+        format_result=_format,
+    )
 
 
 def run_chat_recall(
@@ -1009,102 +709,105 @@ def run_chat_recall(
     *,
     target_query: str = "last_me",
     send: bool = False,
+    task_id: Optional[str] = None,
+    audit_retry: bool = False,
+    max_attempts: int = 2,
     db_path: Optional[Union[Path, str]] = None,
     send_env_file: Optional[Union[Path, str]] = None,
     connect_chat_fn: Optional[Callable[..., Tuple[Any, Dict[str, Any]]]] = None,
     health_check_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ensure_open_fn: Optional[Callable[[Any, str], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
-    """Recall one of OUR OWN messages in a /chat conversation (default dry-run, --send executes)."""
-    t0 = time.time()
+    """Recall one of OUR OWN messages in `/chat` via WriteWorkflowRunner + 5-state ledger."""
     gate_info = evaluate_chat_send_gates(chat, bool(send), db_path=db_path, send_env_file=send_env_file)
-    blocked_by = gate_info["blocked_by"]
-
+    blocked_by = list(gate_info["blocked_by"])
+    is_dry_run = bool(blocked_by)
     _connect_chat = connect_chat_fn or cdp_rt.connect_chat_hydrated
     _ensure_open = ensure_open_fn or ensure_conversation_open
+    chat_ensured: Dict[str, Any] = {}
 
-    cdp, chat_ensured = _connect_chat(bring_to_front=True)
-    try:
-        health = health_check_fn(cdp) if health_check_fn else _default_health_check(cdp, db_path=db_path)
-        if not health.get("logged_in") or health.get("captcha_detected"):
-            return {"ok": False, "tab_role": "chat", "fsm_state": "PAUSED_FOR_HUMAN", "page": health}, EXIT_CAPTCHA_OR_AUTH
-        if not cdp_rt.is_chat_url(health.get("url", "")):
-            return {"ok": False, "tab_role": "chat", "error": f"chat_tab_not_on_chat_url:{health.get('url', '')}"}, 1
+    def _open_session(ctx: WriteWorkflowContext) -> Any:
+        nonlocal chat_ensured
+        c, ensured = _connect_chat(bring_to_front=True)
+        chat_ensured = ensured or {}
+        return c
 
-        if not blocked_by:
-            guard = guards.evaluate_write_safety_guards(
-                "chat_recall",
-                cdp=cdp,
-                db_path=db_path,
-                send_env_file=send_env_file,
-            )
-            if not guard["ok"]:
-                return sanitize_surrogates({
-                    "ok": False,
-                    "ms": round((time.time() - t0) * 1000, 1),
-                    "tab_role": "chat",
-                    "dry_run": False,
-                    "recalled": False,
-                    "error": guard["error"],
-                    "blocked_by": guard["blocked_by"],
-                    "safety_guards": guard,
-                    "chat": chat,
-                }), EXIT_BLOCKED_GATE
-
-        opened = _ensure_open(cdp, chat)
+    def _locate(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        opened = _ensure_open(ctx.cdp, chat)
         if not opened.get("ok"):
-            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(
-                cdp, "chat_recall_open_failed", hint={"chat": chat}
-            )
+            d = {} if "diag_screenshot" in opened else diag.capture_failure_diag(ctx.cdp, "chat_recall_open_failed", hint={"chat": chat})
             return {
-                "ok": False,
-                "tab_role": "chat",
-                "error": opened.get("error"),
-                "blocked_by": blocked_by,
-                **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened},
-                **d,
-            }, EXIT_FAILED_DEFINITE
+                "ok": False, "error": opened.get("error"), "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                "payload": {"blocked_by": blocked_by, **{k: opened[k] for k in ("diag_screenshot", "diag_bytes", "diag_hint") if k in opened}, **d},
+            }
+        if not ctx.dry_run:
+            return {"ok": True}
+        res = recall_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, dry_run=True)
+        ec = EXIT_OK if res.get("ok") else (EXIT_INVALID_ARG if res.get("error") == "cannot_recall_other_users_message" else EXIT_FAILED_DEFINITE)
+        if ec == EXIT_FAILED_DEFINITE and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        db.log_event("INFO" if res.get("ok") else "WARN", "chat_recall_dryrun", f"chat={chat} target={target_query} ok={res.get('ok')} err={res.get('error', '')}", db_path=ctx.db_path)
+        return {"ok": bool(res.get("ok")), "error": res.get("error"), "exit_code": ec, "skip_diag": True, "payload": {**res, "blocked_by": blocked_by}}
 
-        res = recall_message_in_open_chat(
-            cdp,
-            chat_name=chat,
-            target_query=target_query,
-            dry_run=bool(blocked_by),
-        )
-        if not blocked_by:
-            if res.get("ok") or res.get("recalled"):
-                try:
-                    guards.record_write_fuse_event("chat_recall", target_key=chat, db_path=db_path)
-                except Exception:
-                    pass
-            if res.get("ok"):
-                guards.reset_cooldown_streak_on_success(db_path=db_path)
-            elif res.get("error") != "cannot_recall_other_users_message":
-                toast = safety.capture_visible_toast(cdp)
-                if toast and safety.RATE_LIMIT_MSG_RE.search(toast):
-                    res["rate_limited"] = True
-                    try:
-                        res["cooldown"] = guards.record_rate_limit_cooldown(f"chat_recall:{toast}", db_path=db_path)
-                    except Exception:
-                        pass
-        exit_code = EXIT_OK if res.get("ok") else (EXIT_INVALID_ARG if res.get("error") == "cannot_recall_other_users_message" else EXIT_FAILED_DEFINITE)
-        if exit_code == EXIT_FAILED_DEFINITE and "diag_screenshot" not in res:
-            res.update(diag.capture_failure_diag(cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
-        res["ms"] = round((time.time() - t0) * 1000, 1)
-        res["tab_role"] = "chat"
-        res["chat"] = chat
-        res["chat_tab_created"] = bool((chat_ensured or {}).get("created", False))
-        if blocked_by:
-            res["blocked_by"] = blocked_by
-        db.log_event(
-            "INFO" if res.get("ok") else "WARN",
-            "chat_recall_dryrun" if blocked_by else "chat_recall",
-            f"chat={chat} target={target_query} ok={res.get('ok')} err={res.get('error', '')}",
-            db_path=db_path,
-        )
-        return sanitize_surrogates(res), exit_code
-    finally:
-        cdp.close()
+    def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        res = recall_message_in_open_chat(ctx.cdp, chat_name=chat, target_query=target_query, dry_run=False)
+        is_other = res.get("error") == "cannot_recall_other_users_message"
+        dispatched = bool((res.get("ok") or res.get("recalled")) and not is_other)
+        ec = EXIT_INVALID_ARG if is_other else EXIT_FAILED_DEFINITE
+        if not dispatched and ec == EXIT_FAILED_DEFINITE and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        if not dispatched:
+            db.log_event("WARN", "chat_recall", f"chat={chat} target={target_query} ok=False err={res.get('error', '')}", db_path=ctx.db_path)
+        return {"dispatched": dispatched, "error": res.get("error"), "exit_code": ec, "skip_diag": True, "res": res, "payload": res}
+
+    def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
+        res = dict(disp.get("res") or {})
+        ok = bool(res.get("ok"))
+        toast = "" if ok else safety.capture_visible_toast(ctx.cdp)
+        is_rl = bool(toast and safety.RATE_LIMIT_MSG_RE.search(toast))
+        if not ok and "diag_screenshot" not in res:
+            res.update(diag.capture_failure_diag(ctx.cdp, "chat_recall_failed", hint={"chat": chat, "error": res.get("error", "")}))
+        db.log_event("INFO" if ok else "WARN", "chat_recall", f"chat={chat} target={target_query} ok={ok} err={res.get('error', '')}", db_path=ctx.db_path)
+        return {
+            "status": ledger.STATUS_CONFIRMED if ok else ledger.STATUS_FAILED_DEFINITE,
+            "detail": "recalled" if ok else str(res.get("error") or "chat_recall_failed"),
+            "error": res.get("error") or "chat_recall_failed",
+            "rate_limited": is_rl,
+            "cooldown_reason": f"chat_recall:{toast}" if is_rl else "",
+            "skip_diag": True,
+            "payload": res,
+        }
+
+    def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
+        payload["chat"] = chat
+        payload["chat_tab_created"] = bool(chat_ensured.get("created", False))
+        if "recalled" not in payload and code == EXIT_BLOCKED_GATE:
+            payload["recalled"] = False
+        return payload, code
+
+    wf = WriteWorkflowRunner(
+        action_type="chat_recall",
+        target_key=f"{chat}:{target_query}",
+        task_id=task_id,
+        tab_role="chat",
+        dry_run=is_dry_run,
+        audit_retry=audit_retry,
+        max_attempts=max_attempts,
+        skip_action_gate=True,
+        fuse_target_key=chat,
+        park_on_exit=False,
+        db_path=db_path,
+        send_env_file=send_env_file,
+        diag_tag="chat_recall",
+    )
+    return wf.run(
+        open_session=_open_session,
+        safety_check=lambda ctx: _check_chat_tab_safety(ctx, health_check_fn),
+        locate_and_prepare=_locate,
+        dispatch=_dispatch,
+        verify=_verify,
+        format_result=_format,
+    )
 
 
 def run_dm_user(
@@ -1123,11 +826,7 @@ def run_dm_user(
     locate_btn_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
     inspect_drawer_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], int]:
-    """
-    Initiate a DM thread from a creator's profile (/user/<sec_uid>) while strictly preserving
-    dual-Tab isolation (NEVER leaves or navigates work Tab onto /chat).
-    Preserves SSR dead-button hydration polling & #21 park-work-before-chat-tab ordering.
-    """
+    """Initiate a DM thread from `/user/<sec_uid>` preserving strict dual-Tab isolation (#21)."""
     t0 = time.time()
     try:
         profile_url = normalize_dm_profile_url(target)
@@ -1161,7 +860,6 @@ def run_dm_user(
             db.log_safety_pause("dm_user_safety", f"url={s_res.get('url')}", db_path=db_path)
             return {"ok": False, "tab_role": "work", "fsm_state": "PAUSED_FOR_HUMAN", "safety": s_res}, EXIT_CAPTCHA_OR_AUTH
 
-        # Poll for profile SPA hydration (SSR renders a dead '私信' button before hydrating ~4.5s on Pi 5)
         btn = _locate_btn(cdp)
         hydrate_dl = time.time() + max(9.0, wait_base + 6.5)
         while (not btn.get("found") or not btn.get("hydrated", True)) and time.time() < hydrate_dl:
@@ -1178,18 +876,9 @@ def run_dm_user(
         profile_title = str(cdp.eval_js("document.title || ''") or "").strip()
         if not btn.get("found"):
             d = diag.capture_failure_diag(cdp, "dm_user_button_not_found", hint={"profile_url": profile_url})
-            return {
-                "ok": False,
-                "ms": round((time.time() - t0) * 1000, 1),
-                "tab_role": "work",
-                "profile_url": profile_url,
-                "profile_title": profile_title,
-                "error": "profile_dm_button_not_found",
-                **d,
-            }, EXIT_FAILED_DEFINITE
+            return {"ok": False, "ms": round((time.time() - t0) * 1000, 1), "tab_role": "work", "profile_url": profile_url, "profile_title": profile_title, "error": "profile_dm_button_not_found", **d}, EXIT_FAILED_DEFINITE
 
-        href = str(btn.get("href") or "").strip()
-        target_attr = str(btn.get("target_attr") or "").strip()
+        href, target_attr = str(btn.get("href") or "").strip(), str(btn.get("target_attr") or "").strip()
         if href and cdp_rt.is_chat_url(urllib.parse.urljoin("https://www.douyin.com", href)) and target_attr != "_blank":
             dm_url = urllib.parse.urljoin("https://www.douyin.com", href)
             chat_cdp, _ = _connect_chat(bring_to_front=True)
@@ -1200,28 +889,16 @@ def run_dm_user(
                 cur_chat_url = str(chat_cdp.eval_js("location.href") or "").strip()
             finally:
                 chat_cdp.close()
-            return sanitize_surrogates({
-                "ok": True,
-                "ms": round((time.time() - t0) * 1000, 1),
-                "tab_role": "chat",
-                "mode": "chat_tab_navigated",
-                "profile_url": profile_url,
-                "profile_title": profile_title,
-                "chat_url": cur_chat_url,
-                "chat_title": cur_chat_title,
-            }), EXIT_OK
+            return sanitize_surrogates({"ok": True, "ms": round((time.time() - t0) * 1000, 1), "tab_role": "chat", "mode": "chat_tab_navigated", "profile_url": profile_url, "profile_title": profile_title, "chat_url": cur_chat_url, "chat_title": cur_chat_title}), EXIT_OK
 
         tabs_before = {t.get("id", "") for t in _list_tabs()}
         _click(cdp, btn["x"], btn["y"])
 
-        new_chat_tabs = []
-        work_url_after = ""
-        drawer: Dict[str, Any] = {"open": False}
+        new_chat_tabs, work_url_after, drawer = [], "", {"open": False}
         click_dl = time.time() + 3.5
         while True:
             time.sleep(0.5)
-            tabs_after = _list_tabs()
-            new_tabs = [t for t in tabs_after if t.get("id", "") not in tabs_before]
+            new_tabs = [t for t in _list_tabs() if t.get("id", "") not in tabs_before]
             new_chat_tabs = [t for t in new_tabs if cdp_rt.is_chat_url(t.get("url", ""))]
             work_url_after = str(cdp.eval_js("location.href") or "").strip()
             if cdp_rt.is_chat_url(work_url_after) or new_chat_tabs:
@@ -1230,7 +907,6 @@ def run_dm_user(
             if drawer.get("open") or time.time() >= click_dl:
                 break
 
-        # Regression #21: Park work Tab FIRST so work_tid is no longer on /chat before connect_chat_hydrated!
         if cdp_rt.is_chat_url(work_url_after):
             _park(cdp, work_target_id=work_tid)
             should_park = False
@@ -1243,58 +919,24 @@ def run_dm_user(
                 cur_chat_url = str(chat_cdp.eval_js("location.href") or "").strip()
             finally:
                 chat_cdp.close()
-            return sanitize_surrogates({
-                "ok": True,
-                "ms": round((time.time() - t0) * 1000, 1),
-                "tab_role": "chat",
-                "mode": "handed_off_to_chat_tab",
-                "profile_url": profile_url,
-                "profile_title": profile_title,
-                "chat_url": cur_chat_url,
-                "chat_title": cur_chat_title,
-            }), EXIT_OK
+            return sanitize_surrogates({"ok": True, "ms": round((time.time() - t0) * 1000, 1), "tab_role": "chat", "mode": "handed_off_to_chat_tab", "profile_url": profile_url, "profile_title": profile_title, "chat_url": cur_chat_url, "chat_title": cur_chat_title}), EXIT_OK
 
         if new_chat_tabs:
             ntab = new_chat_tabs[0]
             time.sleep(1.0)
             refreshed = next((t for t in _list_tabs() if t.get("id") == ntab.get("id")), ntab)
-            return sanitize_surrogates({
-                "ok": True,
-                "ms": round((time.time() - t0) * 1000, 1),
-                "tab_role": "chat",
-                "mode": "new_chat_tab_opened",
-                "profile_url": profile_url,
-                "profile_title": profile_title,
-                "chat_target_id": refreshed.get("id", ""),
-                "chat_url": refreshed.get("url", ""),
-                "chat_title": refreshed.get("title", ""),
-            }), EXIT_OK
+            return sanitize_surrogates({"ok": True, "ms": round((time.time() - t0) * 1000, 1), "tab_role": "chat", "mode": "new_chat_tab_opened", "profile_url": profile_url, "profile_title": profile_title, "chat_target_id": refreshed.get("id", ""), "chat_url": refreshed.get("url", ""), "chat_title": refreshed.get("title", "")}), EXIT_OK
 
         if drawer.get("open"):
             return sanitize_surrogates({
-                "ok": True,
-                "ms": round((time.time() - t0) * 1000, 1),
-                "tab_role": "work",
-                "mode": drawer.get("kind") or "im_dialog",
-                "profile_url": profile_url,
-                "profile_title": profile_title,
-                "drawer": drawer,
-                "note": "私信弹窗 [data-e2e=im-dialog] 已在个人主页打开（work Tab 未跳转 /chat）；如需继续发消息请传 --no-park 或切回 chat Tab。",
+                "ok": True, "ms": round((time.time() - t0) * 1000, 1), "tab_role": "work",
+                "mode": drawer.get("kind") or "im_dialog", "profile_url": profile_url, "profile_title": profile_title,
+                "drawer": drawer, "note": "私信弹窗 [data-e2e=im-dialog] 已在个人主页打开（work Tab 未跳转 /chat）；如需继续发消息请传 --no-park 或切回 chat Tab。",
             }), EXIT_OK
 
         toast = safety.capture_visible_toast(cdp)
         d = diag.capture_failure_diag(cdp, "dm_thread_not_opened", hint={"profile_url": profile_url})
-        return sanitize_surrogates({
-            "ok": False,
-            "ms": round((time.time() - t0) * 1000, 1),
-            "tab_role": "work",
-            "profile_url": profile_url,
-            "profile_title": profile_title,
-            "dm_button": btn,
-            "toast_text": toast,
-            "error": "dm_thread_not_opened_after_click",
-            **d,
-        }), EXIT_FAILED_DEFINITE
+        return sanitize_surrogates({"ok": False, "ms": round((time.time() - t0) * 1000, 1), "tab_role": "work", "profile_url": profile_url, "profile_title": profile_title, "dm_button": btn, "toast_text": toast, "error": "dm_thread_not_opened_after_click", **d}), EXIT_FAILED_DEFINITE
     finally:
         try:
             if should_park:

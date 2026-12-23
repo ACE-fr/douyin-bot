@@ -200,25 +200,9 @@ _INSPECT_POPOVER_JS = """(function(args) {
     return !Array.from(el.children).some(ch => btnTextRe.test(String(ch.innerText || "").replace(/\\s+/g, " ").trim()));
   });
 
-  const readFiberMeta = (el) => {
-    try {
-      const fk = Object.keys(el).find(k => k.startsWith("__reactFiber"));
-      let f = fk ? el[fk] : null;
-      for (let d = 0; d < 10 && f; d++, f = f.return) {
-        const p = f.memoizedProps || {};
-        if (p.conversationShortId !== undefined || p.isGroup !== undefined || p.confirmSharee !== undefined || p.friend !== undefined || p.user !== undefined) {
-          const u = p.friend || p.user || p.item || {};
-          return {
-            is_group: typeof p.isGroup === "boolean" ? p.isGroup : (typeof u.isGroup === "boolean" ? u.isGroup : null),
-            conversation_id: String(p.conversationShortId || u.conversationShortId || u.conversationId || "").trim(),
-            uid: String(u.uid || u.sec_uid || u.secUid || "").trim()
-          };
-        }
-      }
-    } catch (_) {}
-    return { is_group: null, conversation_id: "", uid: "" };
-  };
-
+  for (const stale of Array.from(panel.querySelectorAll("[data-douyin-share-row]"))) {
+    stale.removeAttribute("data-douyin-share-row");
+  }
   const rows = [];
   const seenRows = new Set();
   rawBtns.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
@@ -265,7 +249,7 @@ _INSPECT_POPOVER_JS = """(function(args) {
     const name = (lines[0] || "").slice(0, 80);
     const subtext = (lines.slice(1).join(" ") || "").slice(0, 80);
 
-    const fmeta = readFiberMeta(bestRow);
+    bestRow.setAttribute("data-douyin-share-row", String(rows.length));
     const bRect = rectObj(btn);
     const rRect = rectObj(bestRow);
     const bcy = bRect.y + bRect.height / 2;
@@ -282,9 +266,9 @@ _INSPECT_POPOVER_JS = """(function(args) {
       button_text: btnTxt,
       already_shared: alreadyShared,
       disabled,
-      is_group: fmeta.is_group,
-      conversation_id: fmeta.conversation_id,
-      uid: fmeta.uid || dataUserId,
+      is_group: null,
+      conversation_id: "",
+      uid: dataUserId,
       data_userid: dataUserId,
       row_rect: rRect,
       button_rect: bRect,
@@ -782,6 +766,36 @@ def inspect_share_popover(cdp: Any) -> Dict[str, Any]:
     )
     if not isinstance(res, dict):
         return {"open": False, "viewport": {"width": 1280.0, "height": 720.0}, "rows": []}
+    rows = res.get("rows")
+    if res.get("open") and isinstance(rows, list) and rows:
+        try:
+            call_file = getattr(cdp, "call_js_file", None)
+            if callable(call_file):
+                fres = call_file(
+                    "fiber_reader.js",
+                    {
+                        "selector": '[data-e2e="video-share-container"] [data-douyin-share-row]',
+                        "kind": "shareTarget",
+                        "all": True,
+                    },
+                )
+                items = fres.get("items") if isinstance(fres, dict) else None
+                if isinstance(items, list):
+                    for item in items:
+                        if not (isinstance(item, dict) and item.get("found") is True and isinstance(item.get("data"), dict)):
+                            continue
+                        idx = item.get("index")
+                        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(rows):
+                            d = item["data"]
+                            row = rows[idx]
+                            if isinstance(d.get("is_group"), bool):
+                                row["is_group"] = d["is_group"]
+                            if d.get("conversation_id"):
+                                row["conversation_id"] = str(d["conversation_id"]).strip()
+                            if d.get("uid"):
+                                row["uid"] = str(d["uid"]).strip() or row.get("data_userid", "")
+        except Exception:
+            pass
     return res
 
 

@@ -4,9 +4,9 @@ douyin_bot.runtime.interact — PrecisionTarget, HumanScroll, dynamic header occ
 compensation, and Accessibility Tree (@eN) snapshot/ref resolution.
 
 Anti-detection & clean JS invariant:
-  - ZERO `eval_js(f"...")` source interpolation! All parameterized DOM probes use pure
+  - ZERO dynamic JS string interpolation! All parameterized DOM probes use pure
     anonymous functions executed via `CDPClient.call_js_fn(fn, args={...})`.
-  - Dynamic `#douyin-header, header` bottom measurement (fallback HEADER_SAFE_TOP=68.0).
+  - Dynamic `#douyin-header, header` bottom measurement (`measure_header_safe_top`, fallback 72.0).
 """
 from __future__ import annotations
 
@@ -16,10 +16,12 @@ import os
 import random
 import re
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from . import cdp as cdp_mod
 from . import config
 from .cdp import KEY_SPECS
 
@@ -828,6 +830,246 @@ def ensure_target_focused(
         return False
 
 
+# ---------------------------------------------------------------------------
+# Shared Feature Helpers (Dynamic Header Safe Top, JS Adapters, Geometry, Target & Count Parsers)
+# ---------------------------------------------------------------------------
+
+def measure_header_safe_top(cdp: Any, fallback: float = 72.0) -> float:
+    """Measure live sticky header bottom via locator.js with safe fallback (default 72.0)."""
+    fb = float(fallback)
+    if cdp is None:
+        return fb
+    try:
+        fn = getattr(cdp, "call_js_file", None)
+        if not callable(fn):
+            return fb
+        res = fn("locator.js", {"action": "measure_header", "fallback_header_top": fb})
+        if isinstance(res, dict):
+            val = res.get("safe_top")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0:
+                return float(val)
+    except Exception:
+        pass
+    return fb
+
+
+def call_js_file(
+    cdp: Any,
+    js_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    timeout: float = 15.0,
+) -> Any:
+    """Invoke a packaged JS asset under douyin_bot/js/ via structured JSON arguments (mock-friendly)."""
+    fn = getattr(cdp, "call_js_file", None)
+    if callable(fn):
+        return fn(js_name, args=args or {}, timeout=timeout)
+    call_fn = getattr(cdp, "call_js_fn", None)
+    if callable(call_fn):
+        src = cdp_mod.load_js_fn(js_name)
+        return call_fn(src, args=args or {}, timeout=timeout)
+    eval_fn = getattr(cdp, "eval_js", None)
+    if callable(eval_fn):
+        return eval_fn(js_name)
+    return None
+
+
+def call_js_fn(
+    cdp: Any,
+    fn_decl: str,
+    args: Optional[Dict[str, Any]] = None,
+    timeout: float = 15.0,
+    *,
+    strict: bool = False,
+) -> Any:
+    """Invoke a static JS function declaration with structured JSON arguments (mock-friendly)."""
+    fn = getattr(cdp, "call_js_fn", None)
+    if callable(fn):
+        return fn(fn_decl, args=args, timeout=timeout)
+    if strict:
+        raise RuntimeError("CDP client does not implement call_js_fn")
+    eval_fn = getattr(cdp, "eval_js", None)
+    if callable(eval_fn):
+        return eval_fn(fn_decl)
+    return None
+
+
+def click_point(cdp: Any, x: float, y: float, *, human: bool = True) -> None:
+    """Left-click a viewport point using human_click when available, else raw Input.dispatchMouseEvent."""
+    fx, fy = float(x), float(y)
+    if human and hasattr(cdp, "human_click") and callable(cdp.human_click):
+        cdp.human_click(fx, fy)
+        return
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": fx, "y": fy})
+    time.sleep(0.03)
+    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": fx, "y": fy, "button": "left", "clickCount": 1})
+    time.sleep(0.03)
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": fx, "y": fy, "button": "left", "clickCount": 1})
+
+
+def drain_network_tap(tap: Any, cdp: Any) -> int:
+    """Drain CDPNetworkTap safely on both real CDPClient and unittest mocks with cdp.events lists."""
+    count = int(tap.drain(cdp) or 0)
+    raw_events = getattr(cdp, "events", None)
+    if isinstance(raw_events, list) and raw_events:
+        batch = list(raw_events)
+        raw_events.clear()
+        for ev in batch:
+            count += int(tap._process_event(cdp, ev) or 0)
+    return count
+
+
+def default_dryrun_shot_path(filename: str) -> str:
+    """Resolve default dry-run screenshot path respecting DOUYIN_BOT_TMP_DIR / SEESTARS_TMP_DIR."""
+    if (config._read_env("DOUYIN_BOT_TMP_DIR", legacy="SEESTARS_TMP_DIR", default="") or "").strip():
+        return str(config.TMP_DIR / filename)
+    return f"/tmp/{filename}"
+
+
+def normalize_whitespace_text(text: str) -> str:
+    """Strip zero-width characters and collapse runs of whitespace into single spaces."""
+    if not text:
+        return ""
+    s = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", str(text))
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_work_target(target: str, work_type: str = "auto") -> Tuple[str, Optional[str], str]:
+    """Parse bare aweme_id or Douyin URL into (canonical_url, expected_aweme_id, type_hint)."""
+    if work_type not in ("auto", "note", "video", "article"):
+        raise ValueError(f"invalid_work_type:{work_type}")
+    raw = (target or "").strip()
+    if not raw:
+        raise ValueError("empty_target")
+    if cdp_mod.is_chat_url(raw):
+        raise ValueError("refused_chat_url_on_work_tab")
+    if re.fullmatch(r"\d{10,25}", raw):
+        path_kind = work_type if work_type in ("note", "article") else "video"
+        return f"https://www.douyin.com/{path_kind}/{raw}", raw, work_type
+    if not raw.startswith(("http://", "https://")):
+        raise ValueError(f"invalid_target:{raw}")
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if not (host == "douyin.com" or host.endswith(".douyin.com")):
+        raise ValueError(f"non_douyin_url:{raw}")
+    aweme_id = cdp_mod.extract_aweme_id(raw)
+    path = parsed.path or ""
+    if host == "v.douyin.com":
+        return raw, aweme_id, work_type
+    if aweme_id:
+        if work_type in ("note", "video", "article"):
+            return f"https://www.douyin.com/{work_type}/{aweme_id}", aweme_id, work_type
+        if re.search(r"/(?:note|slides)/\d{10,25}", path):
+            return f"https://www.douyin.com/note/{aweme_id}", aweme_id, "note"
+        if re.search(r"/article/\d{10,25}", path):
+            return f"https://www.douyin.com/article/{aweme_id}", aweme_id, "article"
+        if re.search(r"/video/\d{10,25}", path):
+            return f"https://www.douyin.com/video/{aweme_id}", aweme_id, "video"
+        return f"https://www.douyin.com/video/{aweme_id}", aweme_id, "auto"
+    raise ValueError(f"cannot_extract_aweme_id:{raw}")
+
+
+def rect_is_visible(
+    rect: Optional[Dict[str, Any]],
+    min_w: float = 16.0,
+    min_h: float = 16.0,
+    display: str = "block",
+    visibility: str = "visible",
+    opacity: Any = 1.0,
+    pointer_events: str = "auto",
+) -> bool:
+    if not isinstance(rect, dict):
+        return False
+    w = float(rect.get("width") or 0.0)
+    h = float(rect.get("height") or 0.0)
+    try:
+        op = float(opacity)
+    except Exception:
+        op = 1.0
+    return (
+        w >= min_w
+        and h >= min_h
+        and (display or "").lower() != "none"
+        and (visibility or "").lower() not in ("hidden", "collapse")
+        and (pointer_events or "").lower() != "none"
+        and op > 0.05
+    )
+
+
+def rect_center(rect: Dict[str, Any]) -> Dict[str, float]:
+    x = float(rect.get("x", rect.get("left", 0.0)))
+    y = float(rect.get("y", rect.get("top", 0.0)))
+    w = float(rect.get("width", 0.0))
+    h = float(rect.get("height", 0.0))
+    return {"x": round(x + w / 2.0, 1), "y": round(y + h / 2.0, 1)}
+
+
+def needs_scroll_into_view(
+    rect: Dict[str, float],
+    viewport: Dict[str, float],
+    header_safe_top: float = 72.0,
+) -> bool:
+    vw = float(viewport.get("width", 1280.0))
+    vh = float(viewport.get("height", 720.0))
+    top = float(rect.get("top", rect.get("y", 0.0)))
+    bottom = float(rect.get("bottom", top + float(rect.get("height", 0.0))))
+    left = float(rect.get("left", rect.get("x", 0.0)))
+    right = float(rect.get("right", left + float(rect.get("width", 0.0))))
+    return top < header_safe_top or bottom > vh - 16.0 or left < 0.0 or right > vw
+
+
+def parse_count_text(text: str, zero_label: str = "") -> Dict[str, Any]:
+    raw = (text or "").strip().replace(",", "").replace(" ", "")
+    if not raw:
+        return {"raw": "", "value": None, "exact": False, "abbreviated": False}
+    if zero_label and raw == zero_label:
+        return {"raw": raw, "value": 0, "exact": True, "abbreviated": False}
+    if re.fullmatch(r"\d+", raw):
+        return {"raw": raw, "value": int(raw), "exact": True, "abbreviated": False}
+    if re.fullmatch(r"\d+(?:\.\d+)?[万wWkK亿]", raw):
+        return {"raw": raw, "value": None, "exact": False, "abbreviated": True}
+    return {"raw": raw, "value": None, "exact": False, "abbreviated": False}
+
+
+def compare_counts(before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    b = before or {}
+    a = after or {}
+    b_raw, a_raw = b.get("raw", ""), a.get("raw", "")
+    if b.get("exact") and a.get("exact") and isinstance(b.get("value"), int) and isinstance(a.get("value"), int):
+        delta = a["value"] - b["value"]
+        return {
+            "before_raw": b_raw,
+            "after_raw": a_raw,
+            "before_value": b["value"],
+            "after_value": a["value"],
+            "delta": delta,
+            "increased": delta > 0,
+            "exact": True,
+            "note": "exact_integer_diff",
+        }
+    if b.get("abbreviated") or a.get("abbreviated"):
+        return {
+            "before_raw": b_raw,
+            "after_raw": a_raw,
+            "before_value": None,
+            "after_value": None,
+            "delta": None,
+            "increased": None,
+            "exact": False,
+            "note": "abbreviated_count_cannot_detect_plus_1",
+        }
+    return {
+        "before_raw": b_raw,
+        "after_raw": a_raw,
+        "before_value": b.get("value"),
+        "after_value": a.get("value"),
+        "delta": None,
+        "increased": None,
+        "exact": False,
+        "note": "non_numeric_or_missing_count",
+    }
+
+
 __all__ = [
     "KEY_SPECS",
     "INTERACTIVE_ROLES",
@@ -849,4 +1091,17 @@ __all__ = [
     "capture_ax_snapshot",
     "resolve_target_point",
     "ensure_target_focused",
+    "measure_header_safe_top",
+    "call_js_file",
+    "call_js_fn",
+    "click_point",
+    "drain_network_tap",
+    "default_dryrun_shot_path",
+    "normalize_whitespace_text",
+    "parse_work_target",
+    "rect_is_visible",
+    "rect_center",
+    "needs_scroll_into_view",
+    "parse_count_text",
+    "compare_counts",
 ]

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .captions import _is_http_url
+from douyin_bot.js import call_js_asset
 from .common import (
     DEFAULT_AUDIO_MAX_SEC,
     DEFAULT_MAX_FRAMES,
@@ -86,126 +87,10 @@ def _browser_seek_and_check(
     prev_grid: Optional[List[int]] = None,
     timeout: float = 14.0,
 ) -> Dict[str, Any]:
-    return cdp.call_js_fn(
-        """(async function(args) {
-            const prevGrid = (args && Array.isArray(args.prev_grid)) ? args.prev_grid : null;
-            const targetTs = Number((args && args.ts) || 0);
-            const v = [...document.querySelectorAll('video')].find(x => {
-                const r = x.getBoundingClientRect();
-                return r.width > 100 && r.height > 100 && Number.isFinite(x.duration) && x.duration > 0;
-            }) || [...document.querySelectorAll('video')].find(x => Number.isFinite(x.duration) && x.duration > 0);
-            if (!v) return {ok: false, reason: 'no_video_element'};
-            v.muted = true;
-            if (!v.paused) v.pause();
-
-            function sampleCanvas() {
-                try {
-                    const c = document.createElement('canvas');
-                    c.width = 32; c.height = 18;
-                    const ctx = c.getContext('2d');
-                    ctx.drawImage(v, 0, 0, 32, 18);
-                    const data = ctx.getImageData(0, 0, 32, 18).data;
-                    const grid = [];
-                    let sum = 0, nz = 0;
-                    for (let i = 0; i < data.length; i += 4) {
-                        const lum = Math.round((data[i] + data[i+1] + data[i+2]) / 3);
-                        grid.push(lum);
-                        sum += lum;
-                        if (lum > 5) nz++;
-                    }
-                    return {
-                        grid,
-                        luma: +(sum / grid.length).toFixed(2),
-                        nonZeroPct: +(nz * 100 / grid.length).toFixed(1),
-                        err: null
-                    };
-                } catch(e) {
-                    return {grid: null, luma: null, nonZeroPct: null, err: String(e).slice(0, 120)};
-                }
-            }
-
-            function gridMad(a, b) {
-                if (!a || !b || a.length !== b.length) return 999;
-                let s = 0;
-                for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
-                return +(s / a.length).toFixed(2);
-            }
-
-            const prevT = v.currentTime;
-            const target = Math.max(0.05, Math.min(targetTs, Math.max(0.05, v.duration - 0.15)));
-            const seeked = await new Promise(resolve => {
-                let done = false;
-                const finish = (val) => { if (!done) { done = true; resolve(val); } };
-                if (Math.abs(v.currentTime - target) < 0.08 && v.readyState >= 2) {
-                    finish(true);
-                    return;
-                }
-                v.addEventListener('seeked', () => finish(true), {once: true});
-                setTimeout(() => finish(false), 5000);
-                try { v.currentTime = target; } catch(e) { finish(false); }
-            });
-
-            const tStart = Date.now();
-            while (v.readyState < 2 && Date.now() - tStart < 3000) {
-                await new Promise(r => setTimeout(r, 80));
-            }
-            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-            if (!v.paused) v.pause();
-
-            let sample = sampleCanvas();
-            let mad = prevGrid ? gridMad(sample.grid, prevGrid) : 999;
-            let kicked = false;
-
-            if (prevGrid && sample.grid && Math.abs(target - prevT) >= 1.5 && mad < 0.8) {
-                for (let i = 0; i < 6; i++) {
-                    await new Promise(r => setTimeout(r, 150));
-                    sample = sampleCanvas();
-                    mad = gridMad(sample.grid, prevGrid);
-                    if (mad >= 0.8) break;
-                }
-                if (mad < 0.8) {
-                    kicked = true;
-                    try {
-                        v.muted = true;
-                        const playPromise = v.play();
-                        if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
-                        await new Promise(resolve => {
-                            let done = false;
-                            const fin = () => { if (!done) { done = true; resolve(); } };
-                            if (typeof v.requestVideoFrameCallback === 'function') {
-                                v.requestVideoFrameCallback(() => fin());
-                            }
-                            setTimeout(fin, 450);
-                        });
-                        v.pause();
-                        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-                    } catch(e) {}
-                    sample = sampleCanvas();
-                    mad = gridMad(sample.grid, prevGrid);
-                }
-            }
-
-            const staleFrame = Boolean(prevGrid && sample.grid && Math.abs(target - prevT) >= 1.5 && mad < 0.5);
-            const r = v.getBoundingClientRect();
-            return {
-                ok: seeked && v.readyState >= 2 && v.videoWidth > 0,
-                seeked,
-                target_t: +target.toFixed(2),
-                actual_t: +v.currentTime.toFixed(2),
-                readyState: v.readyState,
-                vw: v.videoWidth,
-                vh: v.videoHeight,
-                luma_mean: sample.luma,
-                non_zero_pct: sample.nonZeroPct,
-                canvas_err: sample.err,
-                grid: sample.grid,
-                diff_from_prev: prevGrid ? mad : null,
-                kicked,
-                stale_frame: staleFrame,
-                rect: {x: r.x, y: r.y, width: r.width, height: r.height},
-            };
-        })""",
-        args={"ts": float(ts), "prev_grid": prev_grid},
+    return call_js_asset(
+        cdp,
+        "media_probe.js",
+        args={"action": "video_seek_check", "ts": float(ts), "prev_grid": prev_grid},
         timeout=max(3.0, timeout),
     ) or {"ok": False, "reason": "eval_none"}
 

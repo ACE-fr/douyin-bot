@@ -12,6 +12,7 @@ from .common import (
     CDPClient,
     NetworkCapture,
     ReadBudget,
+    _call_js_asset_retry,
     _call_js_fn_retry,
     _eval_js_retry,
     _safe_int,
@@ -384,136 +385,11 @@ def merge_comments_and_replies(
 
 
 def _read_dom_comments_snapshot(cdp: CDPClient, limit: int = 20) -> Dict[str, Any]:
-    return _call_js_fn_retry(cdp, """(function(args) {
-        const limit = Number((args && args.limit) || 20);
-        const allLists = [...document.querySelectorAll('[data-e2e="comment-list"]')];
-        const visibleLists = allLists.filter(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        });
-        const lists = visibleLists.length ? visibleLists : allLists.filter(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        });
-        const panel = lists[0] || document.querySelector('#merge-all-comment-container, #comment-input-container');
-        const panelText = panel ? String(panel.innerText || '').slice(0, 1500) : '';
-        const restrictedMatch = panelText.match(/作者已关闭评论|作者仅允许[^\\n]{0,20}评论|作者设置[^\\n]{0,20}评论|作者限制评论|暂不支持评论|评论已关闭|当前作品暂不支持评论/);
-        if (!lists.length) {
-            return {
-                found_visible_list: false,
-                total_dom_items: 0,
-                empty_hint: /暂时没有更多评论|暂无评论|抢首评/.test(panelText),
-                restricted_text: restrictedMatch ? restrictedMatch[0] : '',
-                panel_text: panelText.slice(0, 600),
-                items: [],
-            };
-        }
-        const readFiberComment = (el) => {
-            try {
-                const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
-                if (!key) return null;
-                let cur = el[key];
-                for (let d = 0; d < 14 && cur; d++) {
-                    const p = cur.memoizedProps || cur.pendingProps || cur;
-                    const ci = p && (p.commentInfo || p.comment || p.data);
-                    if (ci && typeof ci === 'object' && ci.cid) {
-                        const u = (ci.user && typeof ci.user === 'object') ? ci.user : {};
-                        return {
-                            cid: String(ci.cid),
-                            author: String(u.nickname || '').trim().slice(0, 60),
-                            sec_uid: String(u.sec_uid || '').trim(),
-                            uid: String(u.uid || '').trim(),
-                            has_text: ci.text !== undefined && ci.text !== null,
-                            text: (ci.text !== undefined && ci.text !== null) ? String(ci.text).slice(0, 500) : '',
-                            digg_count: typeof ci.digg_count === 'number' ? ci.digg_count : (typeof ci.diggCount === 'number' ? ci.diggCount : null),
-                            reply_count: typeof ci.reply_comment_total === 'number'
-                                ? ci.reply_comment_total
-                                : (typeof ci.replyTotal === 'number' ? ci.replyTotal : (typeof ci.reply_count === 'number' ? ci.reply_count : null)),
-                            create_time: typeof ci.create_time === 'number' ? ci.create_time : 0,
-                            ip_label: String(ci.ip_label || '').trim(),
-                            reply_id: String(ci.reply_id || '').trim(),
-                            reply_to_reply_id: String(ci.reply_to_reply_id || '0').trim(),
-                            reply_to_username: String(ci.reply_to_username || '').trim(),
-                            is_author: Boolean(ci.is_author || ci.label_type === 1),
-                        };
-                    }
-                    cur = cur.return;
-                }
-            } catch (e) {}
-            return null;
-        };
-        const list = lists[0];
-        const txtAll = (list.innerText || '');
-        const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(txtAll);
-        const allItems = [...list.querySelectorAll('[data-e2e="comment-item"]')];
-        const topItems = allItems.filter(it => {
-            if (it.closest('.comment-input-container, .comment-input-inner-container')) return false;
-            if (it.querySelector('[contenteditable="true"], textarea, input')) return false;
-            let p = it.parentElement;
-            while (p && p !== list) {
-                if (p.getAttribute('data-e2e') === 'comment-item') return false;
-                p = p.parentElement;
-            }
-            return true;
-        });
-        const parsed = [];
-        for (const it of topItems.slice(0, limit)) {
-            const fi = readFiberComment(it);
-            const clone = it.cloneNode(true);
-            clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
-            const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-            const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多回复|收起|留下你的精彩评论吧)$/.test(l));
-            if (!cleaned.length && !fi) continue;
-            const domAuthor = cleaned.length ? cleaned[0].slice(0, 60) : '';
-            const domRest = cleaned.length ? cleaned.slice(1).join(' ').slice(0, 260) : '';
-            const isAuthor = lines.includes('作者') || Boolean(fi && fi.is_author);
-            const subNodes = [...it.querySelectorAll('[data-e2e="comment-item"]')];
-            const subReplies = [];
-            for (const sn of subNodes.slice(0, 20)) {
-                const sfi = readFiberComment(sn);
-                const slines = (sn.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-                const sclean = slines.filter(l => !/^(分享|回复|\\.\\.\\.|收起)$/.test(l));
-                if (!sclean.length && !sfi) continue;
-                subReplies.push({
-                    cid: sfi ? sfi.cid : '',
-                    reply_id: sfi ? (sfi.reply_id || (fi ? fi.cid : '')) : (fi ? fi.cid : ''),
-                    reply_to_reply_id: sfi ? (sfi.reply_to_reply_id || '0') : '0',
-                    reply_to_username: sfi ? sfi.reply_to_username : '',
-                    author: (sfi && sfi.author) ? sfi.author : (sclean.length ? sclean[0].slice(0, 60) : ''),
-                    sec_uid: sfi ? sfi.sec_uid : '',
-                    text: (sfi && sfi.has_text) ? sfi.text : ((sclean.slice(1).join(' ') || (sclean[0] || '')).slice(0, 260)),
-                    digg_count: sfi ? sfi.digg_count : null,
-                    create_time: sfi ? sfi.create_time : 0,
-                    ip_label: sfi ? sfi.ip_label : '',
-                    is_author: slines.includes('作者') || Boolean(sfi && sfi.is_author),
-                });
-            }
-            parsed.push({
-                cid: fi ? fi.cid : '',
-                author: (fi && fi.author) ? fi.author : domAuthor,
-                sec_uid: fi ? fi.sec_uid : '',
-                uid: fi ? fi.uid : '',
-                text: (fi && fi.has_text) ? fi.text : (domRest || domAuthor.slice(0, 260)),
-                digg_count: fi ? fi.digg_count : null,
-                reply_count: (fi && fi.reply_count !== null) ? fi.reply_count : subReplies.length,
-                create_time: fi ? fi.create_time : 0,
-                ip_label: fi ? fi.ip_label : '',
-                is_author: isAuthor,
-                replies: subReplies,
-                source: fi ? 'dom_fiber' : 'dom',
-            });
-        }
-        return {
-            found_visible_list: true,
-            total_dom_items: topItems.length,
-            empty_hint: emptyHint,
-            restricted_text: restrictedMatch ? restrictedMatch[0] : '',
-            panel_text: panelText.slice(0, 600),
-            items: parsed,
-        };
-    })""", args={"limit": int(limit)}) or {}
+    return _call_js_asset_retry(
+        cdp,
+        "fiber_reader.js",
+        args={"action": "read_dom_comments", "mode": "read", "limit": int(limit)},
+    ) or {}
 
 
 def _normalize_dom_comment_item(

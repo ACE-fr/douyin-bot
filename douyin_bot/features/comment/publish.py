@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 douyin_bot.features.comment.publish — Main work-comment & sub-reply publish workflow
-and CLI registration.
+and CLI registration, powered by WriteWorkflowRunner.
 
 Supports optional injected `cdp_client` (reusing the active work-tab session without
 re-connecting or parking on sub-step exit for single-session `engage`).
@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from douyin_bot.runtime import cdp as cdp_mod
-from douyin_bot.runtime import config, db, diag, guards, interact, ledger, safety
+from douyin_bot.runtime import config, db, diag, interact, ledger, safety
 from douyin_bot.runtime.io_contract import sanitize_surrogates
+from douyin_bot.runtime.workflow import WriteWorkflowContext, WriteWorkflowRunner
 from .helpers import (
     CDP_HTTP,
     DEFAULT_COMMENT_TIMEOUT,
@@ -40,6 +41,7 @@ from .helpers import (
     _is_transient_nav_error,
     _maybe_reexec_with_lock,
     call_js_fn,
+    check_duplicate_comments,
     check_three_signals,
     classify_publish_outcome,
     evaluate_ledger_precheck,
@@ -95,10 +97,6 @@ _HYDRATE_COMMENT_PAGE_FN = """(function() {
 })"""
 
 
-# ---------------------------------------------------------------------------
-# Environment, State DB & Tab Helpers (delegated to douyin_bot.runtime)
-# ---------------------------------------------------------------------------
-
 def load_send_env(env_file: Path = SEND_ENV_FILE) -> Dict[str, str]:
     return config.load_send_env(env_file)
 
@@ -140,12 +138,10 @@ def _resolve_args_fields(args: argparse.Namespace) -> Tuple[str, str]:
     opt_target = getattr(args, "target_opt", None)
     pos_text = getattr(args, "text_pos", None)
     opt_text = getattr(args, "text_opt", None)
-
     if pos_target and opt_target:
         raise ValueError("duplicate_target_arg:use_either_positional_or_--target")
     if pos_text and opt_text:
         raise ValueError("duplicate_text_arg:use_either_positional_or_--text")
-
     target = opt_target if opt_target is not None else (pos_target or "")
     text = opt_text if opt_text is not None else (pos_text or "")
     if not target:
@@ -174,12 +170,7 @@ def _jump_to_comment_via_notification(
     try:
         import douyin_browse as _dbrowse
         return _dbrowse.jump_to_comment_via_notification(
-            cdp,
-            net,
-            aweme_id=aweme_id,
-            target_cid=target_cid,
-            author_hint=author_hint,
-            budget=budget,
+            cdp, net, aweme_id=aweme_id, target_cid=target_cid, author_hint=author_hint, budget=budget
         )
     except Exception as exc:
         return {"jumped": False, "reason": f"jump_exception:{repr(exc)[:100]}"}
@@ -274,10 +265,6 @@ def _resolve_reply_target_with_fallbacks(
     snap_before: Dict[str, Any],
     budget: ActionBudget,
 ) -> Tuple[Dict[str, Any], str, str, Dict[str, Any]]:
-    """
-    Locate target comment item with hot-post scroll cap, notification-jump insert_ids pinning
-    fallback, and remaining-scroll re-nav recovery.
-    """
     est_total = int(snap_before.get("xhr_total") or snap_before.get("header_count") or 0)
     init_max_scrolls = 0 if (reply_to_is_cid and est_total > 60) else (6 if est_total > 120 else 18)
     find_res = scroll_and_find_comment_item(
@@ -285,9 +272,7 @@ def _resolve_reply_target_with_fallbacks(
     )
     if not find_res.get("found") and not find_res.get("timed_out") and not budget.expired():
         jump_res = _jump_to_comment_via_notification(
-            cdp,
-            net,
-            aweme_id=aweme_id,
+            cdp, net, aweme_id=aweme_id,
             target_cid=reply_to if reply_to_is_cid else "",
             author_hint="" if reply_to_is_cid else reply_to,
             budget=budget,
@@ -323,14 +308,8 @@ def run_comment(
     send_env_file: Path = SEND_ENV_FILE,
     cdp_client: Optional[CDPClient] = None,
 ) -> Tuple[Dict[str, Any], int]:
-    """
-    Execute controlled work-comment or sub-reply workflow (default dry-run).
-    When `cdp_client` is injected (e.g. from single-session `engage`), reuses that
-    CDP session without reconnecting, parking, or closing the WebSocket.
-    """
+    """Execute controlled work-comment or sub-reply workflow via WriteWorkflowRunner."""
     t0 = time.time()
-
-    # 1. Static argument & safety validation (before lock or browser)
     try:
         raw_target, text = _resolve_args_fields(args)
         target_url, expected_id, _type_hint = parse_target(raw_target, args.type)
@@ -351,350 +330,180 @@ def run_comment(
     reply_to_is_cid = bool(is_reply and re.fullmatch(r"\d{15,22}", reply_to))
 
     if want_send and not task_id:
-        return {
-            "ok": False,
-            "error": "missing_--task-id_required_for_--send",
-            "sent": False,
-        }, EXIT_INVALID_ARG
+        return {"ok": False, "error": "missing_--task-id_required_for_--send", "sent": False}, EXIT_INVALID_ARG
 
-    blocked_by: List[str] = []
+    dry_blocked_by: List[str] = []
     if not want_send:
-        blocked_by.append("--dry-run" if getattr(args, "dry_run", False) else "dry_run_default_missing_--send")
+        dry_blocked_by.append("--dry-run" if getattr(args, "dry_run", False) else "dry_run_default_missing_--send")
 
-    env = load_send_env(send_env_file)
-    allow_send_env = config.is_send_allowed(send_env_file=send_env_file, loaded_env=env)
-    if want_send and not allow_send_env:
-        return {
-            "ok": False,
-            "dry_run": True,
-            "sent": False,
-            "error": "blocked_by_send_env",
-            "blocked_by": ["send.env_DOUYIN_BOT_ALLOW_SEND!=1"],
-            "aweme_id": expected_id,
-            "task_id": task_id,
-        }, EXIT_BLOCKED_GATE
+    fsm_initial = db_get_state("fsm_state", "IDLE", db_path=db_path)
+    owns_cdp = cdp_client is None
+    no_park = bool(getattr(args, "no_park", False))
 
-    real_send = bool(want_send and allow_send_env)
-
-    fsm_state = db_get_state("fsm_state", "IDLE", db_path=db_path)
-    if real_send and fsm_state == "PAUSED_FOR_HUMAN":
-        return {
-            "ok": False,
-            "dry_run": False,
-            "sent": False,
-            "error": "fsm_paused_for_human",
-            "fsm_state": fsm_state,
-            "aweme_id": expected_id,
-            "task_id": task_id,
-        }, EXIT_CAPTCHA_OR_AUTH
-
-    # 2. Early safety guards & ledger pre-check when key is deterministic
-    ledger_precheck: Optional[Dict[str, Any]] = None
-    ledger_target_key = ""
     ledger_action_type = "comment_reply" if is_reply else "comment"
-
-    if real_send:
-        early_guard = guards.evaluate_write_safety_guards(
-            ledger_action_type,
-            cdp=None,
-            check_account=False,
-            db_path=db_path,
-            send_env_file=send_env_file,
-        )
-        if not early_guard["ok"]:
-            return {
-                "ok": False,
-                "dry_run": False,
-                "sent": False,
-                "error": early_guard["error"],
-                "blocked_by": early_guard["blocked_by"],
-                "safety_guards": early_guard,
-                "aweme_id": expected_id,
-                "task_id": task_id,
-                "reply_to": reply_to or None,
-                "ms": round((time.time() - t0) * 1000, 1),
-            }, EXIT_BLOCKED_GATE
-
     can_early_ledger_check = bool(task_id and expected_id and (not is_reply or reply_to_is_cid))
+    initial_lkey = ""
+    dry_precheck: Optional[Dict[str, Any]] = None
     if can_early_ledger_check:
-        ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
+        initial_lkey, ledger_action_type = resolve_comment_ledger_key(
             expected_id or "", reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
         )
-        if real_send:
-            ledger.init_schema(db_path)
-        existing_row = ledger.get_action(task_id, ledger_target_key, ledger_action_type, db_path=db_path) if Path(db_path).exists() else None
-        ledger_precheck = evaluate_ledger_precheck(
-            existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
-        )
-        if real_send:
-            if ledger_precheck["action"] == "skip_confirmed":
-                return {
-                    "ok": True,
-                    "dry_run": False,
-                    "sent": False,
-                    "skipped": True,
-                    "already_confirmed": True,
-                    "aweme_id": expected_id,
-                    "task_id": task_id,
-                    "reply_to": reply_to or None,
-                    "ledger_target": ledger_target_key,
-                    "ledger_action_type": ledger_action_type,
-                    "cid": ledger_precheck.get("cid"),
-                    "ledger_precheck": ledger_precheck,
-                    "ms": round((time.time() - t0) * 1000, 1),
-                }, EXIT_OK
-            if ledger_precheck["action"] == "block":
-                return {
-                    "ok": False,
-                    "dry_run": False,
-                    "sent": False,
-                    "error": "blocked_by_ledger_state",
-                    "aweme_id": expected_id,
-                    "task_id": task_id,
-                    "reply_to": reply_to or None,
-                    "ledger_target": ledger_target_key,
-                    "ledger_action_type": ledger_action_type,
-                    "ledger_precheck": ledger_precheck,
-                    "hint": "UNKNOWN_NEED_AUDIT/SENDING never auto-retries; pass --audit-retry only to perform read-only audit first.",
-                    "ms": round((time.time() - t0) * 1000, 1),
-                }, EXIT_BLOCKED_GATE
-
-    # 3. Acquire or reuse work Tab CDP session
-    owns_cdp = cdp_client is None
-    if owns_cdp:
-        work_tab = get_work_tab()
-        if is_chat_url(work_tab.get("url", "")):
-            raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
-        cdp = CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
-    else:
-        cdp = cdp_client
+        if not want_send:
+            ex_row = ledger.get_action(task_id, initial_lkey, ledger_action_type, db_path=db_path) if Path(db_path).exists() else None
+            dry_precheck = evaluate_ledger_precheck(ex_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry))
 
     net = CommentNetworkCapture()
     budget = ActionBudget(
         timeout_s=float(getattr(args, "timeout", DEFAULT_COMMENT_TIMEOUT)),
         heartbeat_s=float(getattr(args, "heartbeat", DEFAULT_HEARTBEAT_INTERVAL)),
     )
-    park_info: Dict[str, Any] = {
-        "parked": False,
-        "skipped": bool(getattr(args, "no_park", False) or not owns_cdp),
-        **({"shared_session": True} if not owns_cdp else {}),
+    st: Dict[str, Any] = {
+        "aweme_id": expected_id or "",
+        "cur_url": "",
+        "page_type": "",
+        "playback": {},
+        "panel_info": {},
+        "snap_before": {},
+        "comments_before_summary": {},
+        "dedupe": {},
+        "ledger_target": initial_lkey,
+        "ledger_action_type": ledger_action_type,
+        "input_idx": None,
+        "input_nonce": None,
+        "item_nonce": None,
+        "reply_btn_nonce": None,
+        "reply_target_info": None,
+        "reply_mode_info": None,
+        "loc": {},
+        "signals": {},
+        "draft_check": {},
+        "composer_dirty": False,
+        "probed": False,
+        "probe_err": None,
     }
-    claimed_row = False
-    enter_dispatched = False
-    aweme_id = expected_id or ""
-    input_idx: Optional[int] = None
-    input_nonce: Optional[str] = None
-    item_nonce: Optional[str] = None
-    reply_btn_nonce: Optional[str] = None
-    reply_target_info: Optional[Dict[str, Any]] = None
-    reply_mode_info: Optional[Dict[str, Any]] = None
-    result_payload: Dict[str, Any] = {"ok": False, "error": "uninitialized"}
-    result_code: int = EXIT_RUNTIME_ERR
 
-    def _set_result(payload: Dict[str, Any], code: int) -> None:
-        nonlocal result_payload, result_code
-        payload["ms"] = round((time.time() - t0) * 1000, 1)
-        payload["tab_role"] = "work"
-        payload["target_id"] = getattr(cdp, "target_id", "")
-        payload["fsm_state_initial"] = fsm_state
-        result_payload = payload
-        result_code = code
+    def _close_or_clear_draft(cdp_obj: Any) -> Tuple[bool, Optional[bool]]:
+        if st["input_idx"] is None:
+            return False, None
+        if is_reply:
+            c_res = close_reply_composer_cleanly(
+                cdp_obj,
+                st["input_idx"],
+                input_nonce=st["input_nonce"],
+                item_nonce=st["item_nonce"],
+                reply_btn_nonce=st["reply_btn_nonce"],
+                reply_mode=str((st["reply_mode_info"] or {}).get("mode") or ""),
+            )
+            st["composer_dirty"] = False
+            return bool(c_res.get("cleared")), bool(c_res.get("closed"))
+        cleared = clear_draft_editor(cdp_obj, st["input_idx"], target_nonce=st["input_nonce"])
+        st["composer_dirty"] = False
+        return bool(cleared), None
 
-    try:
-        # 4. Hydrate & read-only safety check (NEVER click login modal!)
+    def _open_session(_ctx: WriteWorkflowContext) -> Any:
+        work_tab = get_work_tab()
+        if is_chat_url(work_tab.get("url", "")):
+            raise RuntimeError("Safety abort: get_work_tab() returned a /chat tab")
+        return CDPClient(work_tab["webSocketDebuggerUrl"], role="work", target_id=work_tab.get("id", ""))
+
+    def _navigate_and_prepare(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        nonlocal dry_precheck
         safety_res = _hydrate_and_safety_check(
-            cdp,
+            ctx.cdp,
             net,
             target_url=target_url,
             raw_target=raw_target,
             expected_id=expected_id,
             reuse_if_loaded=bool(getattr(args, "reuse_if_loaded", False) or not owns_cdp),
-            budget=budget,
+            budget=ctx.budget,
             t0=t0,
         )
-        if safety_res["captcha_detected"] or safety_res["login_expired"]:
-            reason = "captcha_detected" if safety_res["captcha_detected"] else "login_expired"
-            log_safety_pause(f"comment_{reason}", f"target={raw_target} url={safety_res['url']}", db_path=db_path)
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": reason,
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "safety": safety_res,
-            }, EXIT_CAPTCHA_OR_AUTH)
-            return result_payload, result_code
+        ctx.extra["page_safety"] = safety_res
+        if safety_res.get("captcha_detected") or safety_res.get("login_expired") or safety_res.get("unavailable"):
+            return {"ok": True, "target_key": ctx.target_key or f"pending:{expected_id or raw_target[:32]}"}
 
-        if safety_res["unavailable"]:
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "work_unavailable",
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "url": safety_res["url"],
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
-
-        # 5. URL aweme_id drift check & short-URL post-redirect ledger backfill
-        cur_url = safety_res["url"] or str(cdp.eval_js("location.href") or "")
+        cur_url = safety_res.get("url") or str(ctx.cdp.eval_js("location.href") or "")
+        st["cur_url"] = cur_url
         if is_chat_url(cur_url):
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "unexpected_redirect_to_chat",
-                "url": cur_url,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
+            return {"ok": False, "error": "unexpected_redirect_to_chat", "skip_diag": True, "payload": {"url": cur_url}}
 
         actual_id = extract_aweme_id(cur_url)
         if expected_id:
             if actual_id != expected_id:
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "url_aweme_id_drifted",
-                    "drifted": True,
-                    "expected_aweme_id": expected_id,
-                    "actual_aweme_id": actual_id,
-                    "url": cur_url,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
-            aweme_id = expected_id
+                return {
+                    "ok": False, "error": "url_aweme_id_drifted", "skip_diag": True,
+                    "payload": {"drifted": True, "expected_aweme_id": expected_id, "actual_aweme_id": actual_id, "url": cur_url},
+                }
+            st["aweme_id"] = expected_id
         else:
             if not actual_id:
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "cannot_resolve_aweme_id_from_redirect",
-                    "url": cur_url,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
-            aweme_id = actual_id
-            if task_id and (not is_reply or reply_to_is_cid):
-                ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
-                    aweme_id, reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
-                )
-                if real_send:
-                    ledger.init_schema(db_path)
-                existing_row = ledger.get_action(task_id, ledger_target_key, ledger_action_type, db_path=db_path) if Path(db_path).exists() else None
-                ledger_precheck = evaluate_ledger_precheck(
-                    existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
-                )
-                if real_send:
-                    if ledger_precheck["action"] == "skip_confirmed":
-                        _set_result({
-                            "ok": True,
-                            "dry_run": False,
-                            "sent": False,
-                            "skipped": True,
-                            "already_confirmed": True,
-                            "aweme_id": aweme_id,
-                            "task_id": task_id,
-                            "reply_to": reply_to or None,
-                            "ledger_target": ledger_target_key,
-                            "ledger_action_type": ledger_action_type,
-                            "cid": ledger_precheck.get("cid"),
-                            "ledger_precheck": ledger_precheck,
-                        }, EXIT_OK)
-                        return result_payload, result_code
-                    if ledger_precheck["action"] == "block":
-                        _set_result({
-                            "ok": False,
-                            "dry_run": False,
-                            "sent": False,
-                            "error": "blocked_by_ledger_state",
-                            "aweme_id": aweme_id,
-                            "task_id": task_id,
-                            "reply_to": reply_to or None,
-                            "ledger_target": ledger_target_key,
-                            "ledger_action_type": ledger_action_type,
-                            "ledger_precheck": ledger_precheck,
-                        }, EXIT_BLOCKED_GATE)
-                        return result_payload, result_code
+                return {"ok": False, "error": "cannot_resolve_aweme_id_from_redirect", "skip_diag": True, "payload": {"url": cur_url}}
+            st["aweme_id"] = actual_id
 
-        if not ledger_target_key:
-            ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
-                aweme_id, reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else ""
-            )
+        aweme_id = st["aweme_id"]
+        if not is_reply or reply_to_is_cid:
+            nav_lkey, nav_act = resolve_comment_ledger_key(aweme_id, reply_to=reply_to, target_cid=reply_to if reply_to_is_cid else "")
+            st["ledger_target"], st["ledger_action_type"] = nav_lkey, nav_act
+            if ctx.dry_run and task_id and dry_precheck is None:
+                ex_d = ledger.get_action(task_id, nav_lkey, nav_act, db_path=db_path) if Path(db_path).exists() else None
+                dry_precheck = evaluate_ledger_precheck(ex_d, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry))
+        else:
+            fb_lkey, fb_act = resolve_comment_ledger_key(aweme_id, reply_to=reply_to, target_cid="")
+            st["ledger_target"], st["ledger_action_type"] = fb_lkey, fb_act
+            nav_lkey, nav_act = f"pending:{aweme_id}:{reply_to[:32]}", fb_act
 
-        # Live account fingerprint lock + safety guards BEFORE any DOM clicks
-        if real_send:
-            write_guard = guards.evaluate_write_safety_guards(
-                ledger_action_type,
-                cdp=cdp,
-                db_path=db_path,
-                send_env_file=send_env_file,
-            )
-            if not write_guard["ok"]:
-                _set_result({
-                    "ok": False,
-                    "dry_run": False,
-                    "sent": False,
-                    "error": write_guard["error"],
-                    "blocked_by": write_guard["blocked_by"],
-                    "safety_guards": write_guard,
-                    "aweme_id": aweme_id,
-                    "task_id": task_id,
-                    "reply_to": reply_to or None,
-                    "ledger_target": ledger_target_key,
-                    "ledger_action_type": ledger_action_type,
-                }, EXIT_BLOCKED_GATE)
-                return result_payload, result_code
+        return {"ok": True, "target_key": nav_lkey, "action_type": nav_act, "payload": {"aweme_id": aweme_id, "url": cur_url}}
 
-        # 6. Stop playback & autoplay
-        playback = read_and_stop_playback(cdp)
+    def _safety_check(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        ps = dict(ctx.extra.get("page_safety") or check_safety(ctx.cdp))
+        if ps.get("captcha_detected") or ps.get("login_expired"):
+            reason = "captcha_detected" if ps.get("captcha_detected") else "login_expired"
+            log_safety_pause(f"comment_{reason}", f"target={raw_target} url={ps.get('url', '')}", db_path=ctx.db_path)
+            ps["skip_pause_log"] = True
+        elif ps.get("unavailable"):
+            ps["error"] = "work_unavailable"
+            ps["payload"] = {"url": ps.get("url", "")}
+        return ps
 
-        # 7. Detect rendered page type, expand comment section & check comment restriction
-        budget.beat("comment_panel", f"aweme={aweme_id}")
-        page_type = detect_page_type(cdp, detail_info=net.get_detail_for_aweme(aweme_id))
-        panel_info = expand_comment_section(cdp, net, page_type, budget=budget)
+    def _probe_panel_and_dedupe(ctx: WriteWorkflowContext) -> Optional[Dict[str, Any]]:
+        nonlocal dry_precheck
+        if st["probed"]:
+            return st["probe_err"]
+        st["probed"] = True
+        c, aweme_id = ctx.cdp, st["aweme_id"]
 
-        restriction = check_comment_restriction(cdp, net, aweme_id=aweme_id)
+        st["playback"] = read_and_stop_playback(c)
+        ctx.budget.beat("comment_panel", f"aweme={aweme_id}")
+        page_type = detect_page_type(c, detail_info=net.get_detail_for_aweme(aweme_id))
+        st["page_type"] = page_type
+        panel_info = expand_comment_section(c, net, page_type, budget=ctx.budget)
+        st["panel_info"] = panel_info
+
+        restriction = check_comment_restriction(c, net, aweme_id=aweme_id)
         if restriction.get("restricted"):
-            if real_send and task_id:
-                ledger.init_schema(db_path)
+            if not ctx.dry_run and task_id:
+                ledger.init_schema(ctx.db_path)
                 ledger.mark(
-                    task_id,
-                    ledger_target_key,
-                    ledger_action_type,
-                    ledger.STATUS_FAILED_DEFINITE,
-                    detail=f"comment_restricted:{restriction['reason']}",
-                    upsert=True,
-                    db_path=db_path,
+                    task_id, st["ledger_target"], st["ledger_action_type"], ledger.STATUS_FAILED_DEFINITE,
+                    detail=f"comment_restricted:{restriction['reason']}", upsert=True, db_path=ctx.db_path,
                 )
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "comment_restricted",
-                "reason": restriction["reason"],
-                "error_code": restriction.get("error_code"),
-                "error_category": "permission_denied",
-                "human_message": restriction.get("human_message") or "作者限制评论（仅好友/部分用户可评或该作品已限制评论）",
-                "retryable": False,
-                "toast_text": "",
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "page_type": page_type,
-                "url": cur_url,
-                "ledger_status": ledger.STATUS_FAILED_DEFINITE if (real_send and task_id) else None,
-                "ledger_target": ledger_target_key,
-                "ledger_action_type": ledger_action_type,
-                "restriction": restriction,
-                "playback": playback,
-                "comment_panel": panel_info,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
+            st["probe_err"] = {
+                "ok": False, "error": "comment_restricted", "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                "payload": {
+                    "reason": restriction["reason"], "error_code": restriction.get("error_code"),
+                    "error_category": "permission_denied",
+                    "human_message": restriction.get("human_message") or "作者限制评论（仅好友/部分用户可评或该作品已限制评论）",
+                    "retryable": False, "toast_text": "", "page_type": page_type, "url": st["cur_url"],
+                    "ledger_status": ledger.STATUS_FAILED_DEFINITE if (not ctx.dry_run and task_id) else None,
+                    "ledger_target": st["ledger_target"], "ledger_action_type": st["ledger_action_type"],
+                    "restriction": restriction, "playback": st["playback"], "comment_panel": panel_info,
+                },
+            }
+            return st["probe_err"]
 
-        # 8. Baseline comments snapshot & dedupe audit (or locate sub-reply target)
-        snap_before = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
-        comments_before_summary = {
+        snap_before = read_comments_snapshot(c, net, aweme_id=aweme_id)
+        st["snap_before"] = snap_before
+        comments_before_summary: Dict[str, Any] = {
             "xhr_total": snap_before["xhr_total"],
             "dom_item_count": snap_before["dom_item_count"],
             "header_count": snap_before["header_count"],
@@ -704,461 +513,292 @@ def run_comment(
 
         if is_reply:
             find_res, cur_url, page_type, playback = _resolve_reply_target_with_fallbacks(
-                cdp,
-                net,
-                aweme_id=aweme_id,
-                reply_to=reply_to,
-                reply_to_is_cid=reply_to_is_cid,
-                target_url=target_url,
-                cur_url=cur_url,
-                page_type=page_type,
-                playback=playback,
-                snap_before=snap_before,
-                budget=budget,
+                c, net, aweme_id=aweme_id, reply_to=reply_to, reply_to_is_cid=reply_to_is_cid,
+                target_url=target_url, cur_url=st["cur_url"], page_type=page_type,
+                playback=st["playback"], snap_before=snap_before, budget=ctx.budget,
             )
+            st["cur_url"], st["page_type"], st["playback"] = cur_url, page_type, playback
             if not find_res.get("found"):
                 is_to = bool(find_res.get("timed_out"))
-                diag_info = diag.capture_failure_diag(
-                    cdp,
-                    "comment_reply_target_not_found",
-                    hint={"aweme_id": aweme_id, "page_type": page_type, "timed_out": is_to},
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "timed_out": is_to,
-                    "error": "timeout_exceeded" if is_to else "reply_target_not_found",
-                    "reason": find_res.get("reason", "comment_item_not_found"),
-                    "error_code": None,
-                    "error_category": "timeout" if is_to else "target_missing",
-                    "human_message": (
-                        f"在超时预算内未找到匹配 --reply-to={reply_to!r} 的目标评论"
-                        if is_to
-                        else f"未在评论区找到匹配 --reply-to={reply_to!r} 的目标评论"
-                    ),
-                    "retryable": is_to,
-                    "toast_text": "",
-                    "aweme_id": aweme_id,
-                    "task_id": task_id,
-                    "reply_to": reply_to,
-                    "page_type": page_type,
-                    "url": cur_url,
-                    "comments_before": comments_before_summary,
-                    "reply_search": find_res,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
+                d = diag.capture_failure_diag(c, "comment_reply_target_not_found", hint={"aweme_id": aweme_id, "page_type": page_type, "timed_out": is_to})
+                st["probe_err"] = {
+                    "ok": False, "error": "timeout_exceeded" if is_to else "reply_target_not_found",
+                    "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                    "payload": {
+                        "timed_out": is_to, "reason": find_res.get("reason", "comment_item_not_found"),
+                        "error_code": None, "error_category": "timeout" if is_to else "target_missing",
+                        "human_message": (
+                            f"在超时预算内未找到匹配 --reply-to={reply_to!r} 的目标评论"
+                            if is_to else f"未在评论区找到匹配 --reply-to={reply_to!r} 的目标评论"
+                        ),
+                        "retryable": is_to, "toast_text": "", "reply_to": reply_to, "page_type": page_type,
+                        "url": cur_url, "comments_before": comments_before_summary, "reply_search": find_res, **d,
+                    },
+                }
+                return st["probe_err"]
 
-            item_nonce = find_res.get("item_nonce")
-            reply_target_info = find_res.get("target_comment") or {}
-            resolved_target_cid = (reply_target_info.get("cid") or "").strip()
-            ledger_target_key, ledger_action_type = resolve_comment_ledger_key(
+            st["item_nonce"] = find_res.get("item_nonce")
+            st["reply_target_info"] = find_res.get("target_comment") or {}
+            resolved_target_cid = (st["reply_target_info"].get("cid") or "").strip()
+            st["ledger_target"], st["ledger_action_type"] = resolve_comment_ledger_key(
                 aweme_id, reply_to=reply_to, target_cid=resolved_target_cid
             )
+            if ctx.dry_run and task_id and (dry_precheck is None or not reply_to_is_cid):
+                ex_d = ledger.get_action(task_id, st["ledger_target"], st["ledger_action_type"], db_path=db_path) if Path(db_path).exists() else None
+                dry_precheck = evaluate_ledger_precheck(ex_d, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry))
 
-            if task_id and (ledger_precheck is None or not reply_to_is_cid):
-                if real_send:
-                    ledger.init_schema(db_path)
-                existing_row = ledger.get_action(task_id, ledger_target_key, ledger_action_type, db_path=db_path) if Path(db_path).exists() else None
-                ledger_precheck = evaluate_ledger_precheck(
-                    existing_row, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry)
-                )
-                if real_send:
-                    if ledger_precheck["action"] == "skip_confirmed":
-                        _set_result({
-                            "ok": True,
-                            "dry_run": False,
-                            "sent": False,
-                            "skipped": True,
-                            "already_confirmed": True,
-                            "aweme_id": aweme_id,
-                            "task_id": task_id,
-                            "reply_to": reply_to,
-                            "reply_target": reply_target_info,
-                            "ledger_target": ledger_target_key,
-                            "ledger_action_type": ledger_action_type,
-                            "cid": ledger_precheck.get("cid"),
-                            "ledger_precheck": ledger_precheck,
-                        }, EXIT_OK)
-                        return result_payload, result_code
-                    if ledger_precheck["action"] == "block":
-                        _set_result({
-                            "ok": False,
-                            "dry_run": False,
-                            "sent": False,
-                            "error": "blocked_by_ledger_state",
-                            "aweme_id": aweme_id,
-                            "task_id": task_id,
-                            "reply_to": reply_to,
-                            "reply_target": reply_target_info,
-                            "ledger_target": ledger_target_key,
-                            "ledger_action_type": ledger_action_type,
-                            "ledger_precheck": ledger_precheck,
-                        }, EXIT_BLOCKED_GATE)
-                        return result_payload, result_code
-
-            thread_snap = read_thread_replies_for_item(cdp, net, item_nonce or "", resolved_target_cid)
-            from .helpers import check_duplicate_comments
-            dedupe = check_duplicate_comments(
-                thread_snap["replies"],
-                author_substr=args.author,
-                target_text=text,
-                mode=args.dedupe,
-            )
+            thread_snap = read_thread_replies_for_item(c, net, st["item_nonce"] or "", resolved_target_cid)
+            dedupe = check_duplicate_comments(thread_snap["replies"], author_substr=args.author, target_text=text, mode=args.dedupe)
             dedupe["scope"] = "reply_thread"
             dedupe["thread_replies_checked"] = len(thread_snap["replies"])
             comments_before_summary["thread_audit_reliable"] = thread_snap["audit_reliable"]
         else:
-            from .helpers import check_duplicate_comments
-            dedupe = check_duplicate_comments(
-                snap_before["comments"],
-                author_substr=args.author,
-                target_text=text,
-                mode=args.dedupe,
-            )
+            dedupe = check_duplicate_comments(snap_before["comments"], author_substr=args.author, target_text=text, mode=args.dedupe)
 
-        if dedupe["duplicate"]:
+        st["comments_before_summary"] = comments_before_summary
+        st["dedupe"] = dedupe
+        return None
+
+    def _duplicate_payload(lpre: Optional[Dict[str, Any]], matched_cid: Optional[str]) -> Dict[str, Any]:
+        return {
+            "skipped": True,
+            "reason": f"duplicate_comment_{args.dedupe}",
+            "reply_to": reply_to or None,
+            "reply_target": st["reply_target_info"],
+            "ledger_target": st["ledger_target"],
+            "ledger_action_type": st["ledger_action_type"],
+            "page_type": st["page_type"],
+            "url": st["cur_url"],
+            "cid": matched_cid,
+            "drifted": False,
+            "playback": st["playback"],
+            "comment_panel": st["panel_info"],
+            "dedupe": st["dedupe"],
+            "ledger_precheck": lpre,
+            "comments_before": st["comments_before_summary"],
+        }
+
+    def _audit_remote(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        err = _probe_panel_and_dedupe(ctx)
+        if err is not None:
+            return {"error": err["error"], "exit_code": err["exit_code"], "payload": err["payload"]}
+        dedupe = st["dedupe"]
+        if dedupe.get("duplicate"):
             matched_cid = (dedupe.get("matched_comment") or {}).get("cid") or None
-            if real_send and task_id:
-                ledger.mark(
-                    task_id, ledger_target_key, ledger_action_type, ledger.STATUS_CONFIRMED,
-                    cid=matched_cid,
-                    detail=f"audit_existing_{args.dedupe}",
-                    upsert=True,
-                    db_path=db_path,
-                )
-            _set_result({
-                "ok": True,
-                "dry_run": not real_send,
-                "sent": False,
-                "skipped": True,
-                "reason": f"duplicate_comment_{args.dedupe}",
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "reply_to": reply_to or None,
-                "reply_target": reply_target_info,
-                "ledger_target": ledger_target_key,
-                "ledger_action_type": ledger_action_type,
-                "page_type": page_type,
-                "url": cur_url,
+            return {
+                "confirmed": True,
                 "cid": matched_cid,
-                "drifted": False,
-                "playback": playback,
-                "comment_panel": panel_info,
-                "dedupe": dedupe,
-                "ledger_precheck": ledger_precheck,
-                "comments_before": comments_before_summary,
-            }, EXIT_OK)
-            return result_payload, result_code
+                "detail": f"audit_existing_{args.dedupe}",
+                "payload": _duplicate_payload(ctx.extra.get("ledger_precheck"), matched_cid),
+            }
+        audit_ok = bool(
+            st["comments_before_summary"].get("thread_audit_reliable")
+            if is_reply else st["snap_before"].get("audit_reliable")
+        )
+        if not audit_ok:
+            return {
+                "error": "audit_not_reliable_refuse_retry",
+                "exit_code": EXIT_BLOCKED_GATE,
+                "payload": {
+                    "reply_to": reply_to or None,
+                    "ledger_target": st["ledger_target"],
+                    "ledger_action_type": st["ledger_action_type"],
+                    "ledger_precheck": ctx.extra.get("ledger_precheck"),
+                    "comments_before": st["comments_before_summary"],
+                },
+            }
+        return {"absent": True, "detail": f"audit_absent_before_retry:{args.dedupe}"}
 
-        # 9 & 10. Open & focus composer (sub-reply '回复' flow OR top-level input box flow)
+    def _locate_and_prepare(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        err = _probe_panel_and_dedupe(ctx)
+        if err is not None:
+            return err
+
+        c, aweme_id = ctx.cdp, st["aweme_id"]
+        lkey, lact = st["ledger_target"], st["ledger_action_type"]
+
+        # When text-matched --reply-to dynamically resolves target_cid, short-circuit BEFORE opening composer
+        # if the resolved ledger row is already CONFIRMED, BLOCKED, or fails remote audit!
+        if not ctx.dry_run and (lkey, lact) != (ctx.target_key, ctx.action_type):
+            ledger.init_schema(ctx.db_path)
+            ex_dyn = ledger.get_action(ctx.task_id, lkey, lact, db_path=ctx.db_path)
+            pre_dyn = evaluate_ledger_precheck(ex_dyn, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry))
+            if pre_dyn["action"] in ("skip_confirmed", "block"):
+                return {"ok": True, "target_key": lkey, "action_type": lact, "payload": {"reply_target": st["reply_target_info"]}}
+            if pre_dyn["action"] == "audit_then_release":
+                audit_ok = bool(st["comments_before_summary"].get("thread_audit_reliable"))
+                if st["dedupe"].get("duplicate") or not audit_ok:
+                    return {"ok": True, "target_key": lkey, "action_type": lact, "payload": {"reply_target": st["reply_target_info"]}}
+
+        lpre = ctx.extra.get("ledger_precheck") if not ctx.dry_run else dry_precheck
+        if st["dedupe"].get("duplicate"):
+            matched_cid = (st["dedupe"].get("matched_comment") or {}).get("cid") or None
+            return {
+                "ok": True,
+                "target_key": lkey,
+                "action_type": lact,
+                "already_satisfied": True,
+                "cid": matched_cid,
+                "detail": f"audit_existing_{args.dedupe}",
+                "payload": _duplicate_payload(lpre, matched_cid),
+            }
+
+        page_type = st["page_type"]
         if is_reply:
-            loc = locate_and_prepare_reply_button(cdp, item_nonce or "")
+            loc = locate_and_prepare_reply_button(c, st["item_nonce"] or "")
+            st["loc"] = loc
             if not loc.get("found"):
-                diag_info = diag.capture_failure_diag(
-                    cdp, "reply_button_not_found", hint={"aweme_id": aweme_id, "page_type": page_type}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "reply_button_not_found",
-                    "aweme_id": aweme_id,
-                    "task_id": task_id,
-                    "reply_to": reply_to,
-                    "reply_target": reply_target_info,
-                    "page_type": page_type,
-                    "url": cur_url,
-                    "input_locate": loc,
-                    "comments_before": comments_before_summary,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
-
-            reply_btn_nonce = loc.get("btn_nonce")
+                d = diag.capture_failure_diag(c, "reply_button_not_found", hint={"aweme_id": aweme_id, "page_type": page_type})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "reply_button_not_found", "skip_diag": True,
+                    "payload": {"reply_to": reply_to, "reply_target": st["reply_target_info"], "page_type": page_type, "url": st["cur_url"], "input_locate": loc, "comments_before": st["comments_before_summary"], **d},
+                }
+            st["reply_btn_nonce"] = loc.get("btn_nonce")
             occ = loc.get("occlusion") or {}
             if not occ.get("ok"):
-                occ_safety = check_safety(cdp)
-                if occ.get("hit_is_login_or_captcha") or occ_safety["captcha_detected"] or occ_safety["login_expired"]:
-                    reason = (
-                        "occluded_by_login_or_captcha_refused"
-                        if occ.get("hit_is_login_or_captcha")
-                        else ("captcha_detected" if occ_safety["captcha_detected"] else "login_expired")
-                    )
-                    log_safety_pause(f"comment_reply_{reason}", f"aweme={aweme_id}", db_path=db_path)
-                    _set_result({
-                        "ok": False,
-                        "dry_run": not real_send,
-                        "sent": False,
-                        "error": reason,
-                        "aweme_id": aweme_id,
-                        "reply_to": reply_to,
-                        "reply_target": reply_target_info,
-                        "input_locate": loc,
-                        "safety": occ_safety,
-                    }, EXIT_CAPTCHA_OR_AUTH)
-                    return result_payload, result_code
-                diag_info = diag.capture_failure_diag(
-                    cdp, "reply_button_occluded", hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "reply_button_occluded",
-                    "aweme_id": aweme_id,
-                    "reply_to": reply_to,
-                    "reply_target": reply_target_info,
-                    "page_type": page_type,
-                    "input_locate": loc,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
+                occ_s = check_safety(c)
+                if occ.get("hit_is_login_or_captcha") or occ_s["captcha_detected"] or occ_s["login_expired"]:
+                    reason = "occluded_by_login_or_captcha_refused" if occ.get("hit_is_login_or_captcha") else ("captcha_detected" if occ_s["captcha_detected"] else "login_expired")
+                    log_safety_pause(f"comment_reply_{reason}", f"aweme={aweme_id}", db_path=ctx.db_path)
+                    return {
+                        "ok": False, "target_key": lkey, "action_type": lact, "error": reason, "exit_code": EXIT_CAPTCHA_OR_AUTH, "skip_diag": True,
+                        "payload": {"reply_to": reply_to, "reply_target": st["reply_target_info"], "input_locate": loc, "safety": occ_s},
+                    }
+                d = diag.capture_failure_diag(c, "reply_button_occluded", hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "reply_button_occluded", "skip_diag": True,
+                    "payload": {"reply_to": reply_to, "reply_target": st["reply_target_info"], "page_type": page_type, "input_locate": loc, **d},
+                }
 
-            cur_url_pre_click = str(cdp.eval_js("location.href") or "")
+            cur_url_pre_click = str(c.eval_js("location.href") or "")
             if extract_aweme_id(cur_url_pre_click) != aweme_id:
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "url_aweme_id_drifted",
-                    "drifted": True,
-                    "expected_aweme_id": aweme_id,
-                    "actual_aweme_id": extract_aweme_id(cur_url_pre_click),
-                    "url": cur_url_pre_click,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "url_aweme_id_drifted", "skip_diag": True,
+                    "payload": {"drifted": True, "expected_aweme_id": aweme_id, "actual_aweme_id": extract_aweme_id(cur_url_pre_click), "url": cur_url_pre_click},
+                }
 
             signals = click_reply_and_wait_composer(
-                cdp,
-                item_nonce=item_nonce or "",
-                reply_btn_loc=loc,
-                target_author=str((reply_target_info or {}).get("author") or ""),
-                page_type=page_type,
+                c, item_nonce=st["item_nonce"] or "", reply_btn_loc=loc,
+                target_author=str((st["reply_target_info"] or {}).get("author") or ""), page_type=page_type,
             )
-            reply_mode_info = {
+            st["signals"] = signals
+            st["reply_mode_info"] = {
                 "mode": signals.get("mode"),
                 "placeholder": signals.get("placeholder"),
                 "reply_mode_ok": bool(signals.get("reply_mode_ok")),
             }
             if not signals.get("ready"):
-                sig_safety = check_safety(cdp)
-                if sig_safety["captcha_detected"] or sig_safety["login_expired"]:
-                    reason = "captcha_detected" if sig_safety["captcha_detected"] else "login_expired"
-                    log_safety_pause(f"comment_reply_click_{reason}", f"aweme={aweme_id}", db_path=db_path)
-                    _set_result({
-                        "ok": False,
-                        "dry_run": not real_send,
-                        "sent": False,
-                        "error": reason,
-                        "aweme_id": aweme_id,
-                        "reply_to": reply_to,
-                        "reply_target": reply_target_info,
-                        "signals": signals,
-                        "safety": sig_safety,
-                    }, EXIT_CAPTCHA_OR_AUTH)
-                    return result_payload, result_code
-                diag_info = diag.capture_failure_diag(
-                    cdp, "reply_composer_not_ready", hint={"aweme_id": aweme_id, "page_type": page_type}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "reply_composer_not_ready",
-                    "aweme_id": aweme_id,
-                    "reply_to": reply_to,
-                    "reply_target": reply_target_info,
-                    "page_type": page_type,
-                    "input_locate": loc,
-                    "signals": signals,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
-
-            input_idx = int(signals.get("idx", 0))
-            input_nonce = signals.get("target_nonce")
+                sig_s = check_safety(c)
+                if sig_s["captcha_detected"] or sig_s["login_expired"]:
+                    reason = "captcha_detected" if sig_s["captcha_detected"] else "login_expired"
+                    log_safety_pause(f"comment_reply_click_{reason}", f"aweme={aweme_id}", db_path=ctx.db_path)
+                    return {
+                        "ok": False, "target_key": lkey, "action_type": lact, "error": reason, "exit_code": EXIT_CAPTCHA_OR_AUTH, "skip_diag": True,
+                        "payload": {"reply_to": reply_to, "reply_target": st["reply_target_info"], "signals": signals, "safety": sig_s},
+                    }
+                d = diag.capture_failure_diag(c, "reply_composer_not_ready", hint={"aweme_id": aweme_id, "page_type": page_type})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "reply_composer_not_ready", "skip_diag": True,
+                    "payload": {"reply_to": reply_to, "reply_target": st["reply_target_info"], "page_type": page_type, "input_locate": loc, "signals": signals, **d},
+                }
+            st["input_idx"] = int(signals.get("idx", 0))
+            st["input_nonce"] = signals.get("target_nonce")
             composer_click_pt = signals.get("click_point") or loc["click_point"]
         else:
-            loc = locate_and_prepare_input_box(cdp, expected_aweme_id=aweme_id)
+            loc = locate_and_prepare_input_box(c, expected_aweme_id=aweme_id)
+            st["loc"] = loc
             if not loc.get("found"):
-                diag_info = diag.capture_failure_diag(
-                    cdp, "comment_input_not_found", hint={"aweme_id": aweme_id, "page_type": page_type}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "comment_input_not_found",
-                    "aweme_id": aweme_id,
-                    "task_id": task_id,
-                    "page_type": page_type,
-                    "url": cur_url,
-                    "input_locate": loc,
-                    "comments_before": comments_before_summary,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
-
+                d = diag.capture_failure_diag(c, "comment_input_not_found", hint={"aweme_id": aweme_id, "page_type": page_type})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "comment_input_not_found", "skip_diag": True,
+                    "payload": {"page_type": page_type, "url": st["cur_url"], "input_locate": loc, "comments_before": st["comments_before_summary"], **d},
+                }
             occ = loc.get("occlusion") or {}
             if not occ.get("ok"):
-                occ_safety = check_safety(cdp)
-                if occ.get("hit_is_login_or_captcha") or occ_safety["captcha_detected"] or occ_safety["login_expired"]:
-                    reason = (
-                        "occluded_by_login_or_captcha_refused"
-                        if occ.get("hit_is_login_or_captcha")
-                        else ("captcha_detected" if occ_safety["captcha_detected"] else "login_expired")
-                    )
-                    log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=db_path)
-                    _set_result({
-                        "ok": False,
-                        "dry_run": not real_send,
-                        "sent": False,
-                        "error": reason,
-                        "aweme_id": aweme_id,
-                        "input_locate": loc,
-                        "safety": occ_safety,
-                    }, EXIT_CAPTCHA_OR_AUTH)
-                    return result_payload, result_code
-                diag_info = diag.capture_failure_diag(
-                    cdp, "comment_input_occluded", hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "comment_input_occluded",
-                    "aweme_id": aweme_id,
-                    "page_type": page_type,
-                    "input_locate": loc,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
+                occ_s = check_safety(c)
+                if occ.get("hit_is_login_or_captcha") or occ_s["captcha_detected"] or occ_s["login_expired"]:
+                    reason = "occluded_by_login_or_captcha_refused" if occ.get("hit_is_login_or_captcha") else ("captcha_detected" if occ_s["captcha_detected"] else "login_expired")
+                    log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=ctx.db_path)
+                    return {
+                        "ok": False, "target_key": lkey, "action_type": lact, "error": reason, "exit_code": EXIT_CAPTCHA_OR_AUTH, "skip_diag": True,
+                        "payload": {"input_locate": loc, "safety": occ_s},
+                    }
+                d = diag.capture_failure_diag(c, "comment_input_occluded", hint={"aweme_id": aweme_id, "page_type": page_type, "hit_tag": occ.get("hit_tag", "")})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "comment_input_occluded", "skip_diag": True,
+                    "payload": {"page_type": page_type, "input_locate": loc, **d},
+                }
 
-            input_idx = int(loc["idx"])
-            cur_url_pre_click = str(cdp.eval_js("location.href") or "")
+            st["input_idx"] = int(loc["idx"])
+            cur_url_pre_click = str(c.eval_js("location.href") or "")
             if extract_aweme_id(cur_url_pre_click) != aweme_id:
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "url_aweme_id_drifted",
-                    "drifted": True,
-                    "expected_aweme_id": aweme_id,
-                    "actual_aweme_id": extract_aweme_id(cur_url_pre_click),
-                    "url": cur_url_pre_click,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
-
-            input_nonce = loc.get("target_nonce")
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "url_aweme_id_drifted", "skip_diag": True,
+                    "payload": {"drifted": True, "expected_aweme_id": aweme_id, "actual_aweme_id": extract_aweme_id(cur_url_pre_click), "url": cur_url_pre_click},
+                }
+            st["input_nonce"] = loc.get("target_nonce")
             composer_click_pt = loc["click_point"]
-            signals = click_and_wait_three_signals(cdp, input_idx, composer_click_pt, target_nonce=input_nonce)
+            signals = click_and_wait_three_signals(c, st["input_idx"], composer_click_pt, target_nonce=st["input_nonce"])
+            st["signals"] = signals
             if not signals.get("ready"):
-                sig_safety = check_safety(cdp)
-                if sig_safety["captcha_detected"] or sig_safety["login_expired"]:
-                    reason = "captcha_detected" if sig_safety["captcha_detected"] else "login_expired"
-                    log_safety_pause(f"comment_click_{reason}", f"aweme={aweme_id}", db_path=db_path)
-                    _set_result({
-                        "ok": False,
-                        "dry_run": not real_send,
-                        "sent": False,
-                        "error": reason,
-                        "aweme_id": aweme_id,
-                        "signals": signals,
-                        "safety": sig_safety,
-                    }, EXIT_CAPTCHA_OR_AUTH)
-                    return result_payload, result_code
-                diag_info = diag.capture_failure_diag(
-                    cdp, "draft_editor_not_ready", hint={"aweme_id": aweme_id, "page_type": page_type}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "draft_editor_not_ready",
-                    "aweme_id": aweme_id,
-                    "page_type": page_type,
-                    "input_locate": loc,
-                    "signals": signals,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
+                sig_s = check_safety(c)
+                if sig_s["captcha_detected"] or sig_s["login_expired"]:
+                    reason = "captcha_detected" if sig_s["captcha_detected"] else "login_expired"
+                    log_safety_pause(f"comment_click_{reason}", f"aweme={aweme_id}", db_path=ctx.db_path)
+                    return {
+                        "ok": False, "target_key": lkey, "action_type": lact, "error": reason, "exit_code": EXIT_CAPTCHA_OR_AUTH, "skip_diag": True,
+                        "payload": {"signals": signals, "safety": sig_s},
+                    }
+                d = diag.capture_failure_diag(c, "draft_editor_not_ready", hint={"aweme_id": aweme_id, "page_type": page_type})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "draft_editor_not_ready", "skip_diag": True,
+                    "payload": {"page_type": page_type, "input_locate": loc, "signals": signals, **d},
+                }
 
-        # 11. Clear stale draft if any, insertText, and verify composer innerText
-        pre_state = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
+        pre_state = read_draft_signals(c, st["input_idx"], target_nonce=st["input_nonce"])
         if normalize_comment_text(pre_state.get("draft_text") or ""):
-            clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
-            signals = click_and_wait_three_signals(cdp, input_idx, composer_click_pt, target_nonce=input_nonce)
+            clear_draft_editor(c, st["input_idx"], target_nonce=st["input_nonce"])
+            signals = click_and_wait_three_signals(c, st["input_idx"], composer_click_pt, target_nonce=st["input_nonce"])
+            st["signals"] = signals
             if not signals.get("ready"):
-                diag_info = diag.capture_failure_diag(
-                    cdp, "draft_editor_lost_focus_after_clear", hint={"aweme_id": aweme_id}
-                )
-                _set_result({
-                    "ok": False,
-                    "dry_run": not real_send,
-                    "sent": False,
-                    "error": "draft_editor_lost_focus_after_clear",
-                    "aweme_id": aweme_id,
-                    "signals": signals,
-                    **diag_info,
-                }, EXIT_FAILED_DEFINITE)
-                return result_payload, result_code
+                d = diag.capture_failure_diag(c, "draft_editor_lost_focus_after_clear", hint={"aweme_id": aweme_id})
+                return {
+                    "ok": False, "target_key": lkey, "action_type": lact, "error": "draft_editor_lost_focus_after_clear", "skip_diag": True,
+                    "payload": {"signals": signals, **d},
+                }
 
-        cdp.call("Input.insertText", {"text": text})
+        c.call("Input.insertText", {"text": text})
+        st["composer_dirty"] = True
         time.sleep(0.28)
-        after_type_state = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
+        after_type_state = read_draft_signals(c, st["input_idx"], target_nonce=st["input_nonce"])
         draft_check = verify_draft_text(after_type_state.get("draft_text") or "", text)
+        st["draft_check"] = draft_check
         if not draft_check["matched"]:
-            diag_info = diag.capture_failure_diag(
-                cdp, "draft_text_mismatch", hint={"aweme_id": aweme_id, "page_type": page_type}
-            )
-            if is_reply:
-                close_reply_composer_cleanly(
-                    cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
-                    reply_mode=str((reply_mode_info or {}).get("mode") or ""),
-                )
-            else:
-                clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
-            _set_result({
-                "ok": False,
-                "dry_run": not real_send,
-                "sent": False,
-                "error": "draft_text_mismatch",
-                "aweme_id": aweme_id,
-                "reply_to": reply_to or None,
-                "reply_target": reply_target_info,
-                "page_type": page_type,
-                "input_locate": loc,
-                "signals": signals,
-                "draft_verify": draft_check,
-                **diag_info,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
+            d = diag.capture_failure_diag(c, "draft_text_mismatch", hint={"aweme_id": aweme_id, "page_type": page_type})
+            _close_or_clear_draft(c)
+            return {
+                "ok": False, "target_key": lkey, "action_type": lact, "error": "draft_text_mismatch", "skip_diag": True,
+                "payload": {
+                    "reply_to": reply_to or None, "reply_target": st["reply_target_info"], "page_type": page_type,
+                    "input_locate": loc, "signals": st["signals"], "draft_verify": draft_check, **d,
+                },
+            }
 
-        # 12. DRY-RUN EXIT BOUNDARY (zero Enter pressed, zero ledger write!)
-        if not real_send:
+        if ctx.dry_run:
             shot_info = None
             shot_arg = getattr(args, "screenshot", DEFAULT_DRYRUN_SHOT)
             if shot_arg and str(shot_arg).lower() != "none":
-                cdp.bring_to_front()
+                c.bring_to_front()
                 time.sleep(0.10)
-                shot_info = cdp.capture_jpeg(Path(shot_arg), quality=75)
+                shot_info = c.capture_jpeg(Path(shot_arg), quality=75)
 
             draft_cleared = False
             reply_closed = None
             if not getattr(args, "keep_draft", False):
-                if is_reply:
-                    cleanup = close_reply_composer_cleanly(
-                        cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
-                        reply_mode=str((reply_mode_info or {}).get("mode") or ""),
-                    )
-                    draft_cleared = bool(cleanup.get("cleared"))
-                    reply_closed = bool(cleanup.get("closed"))
-                else:
-                    draft_cleared = clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
+                draft_cleared, reply_closed = _close_or_clear_draft(c)
 
-            snap_after_dry = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
+            snap_after_dry = read_comments_snapshot(c, net, aweme_id=aweme_id)
+            snap_before = st["snap_before"]
             comments_after_summary = {
                 "xhr_total": snap_after_dry["xhr_total"],
                 "dom_item_count": snap_after_dry["dom_item_count"],
@@ -1168,171 +808,86 @@ def run_comment(
                     and snap_after_dry["dom_item_count"] == snap_before["dom_item_count"]
                 ),
             }
-            cur_url_end = str(cdp.eval_js("location.href") or "")
-            _set_result({
+            cur_url_end = str(c.eval_js("location.href") or "")
+            return {
                 "ok": True,
-                "dry_run": True,
-                "sent": False,
-                "blocked_by": blocked_by,
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "reply_to": reply_to or None,
-                "reply_target": reply_target_info,
-                "reply_mode": reply_mode_info,
-                "ledger_target": ledger_target_key,
-                "ledger_action_type": ledger_action_type,
-                "page_type": page_type,
-                "url": cur_url_end,
-                "drifted": extract_aweme_id(cur_url_end) != aweme_id,
-                "playback": playback,
-                "comment_panel": panel_info,
-                "dedupe": dedupe,
-                "ledger_precheck": ledger_precheck,
-                "input_locate": loc,
-                "signals": signals,
-                "draft_verify": {**draft_check, "cleared": draft_cleared, **({"reply_closed": reply_closed} if is_reply else {})},
-                "comments_before": comments_before_summary,
-                "comments_after": comments_after_summary,
-                "screenshot": shot_info,
-            }, EXIT_OK)
-            return result_payload, result_code
-
-        # 13. REAL SEND PATH: audit-retry release -> claim() -> pre-Enter triple guard -> Enter -> dual verify -> mark()
-        if ledger_precheck and ledger_precheck["action"] == "audit_then_release":
-            audit_ok = bool(comments_before_summary.get("thread_audit_reliable") if is_reply else snap_before["audit_reliable"])
-            if not audit_ok:
-                if is_reply:
-                    close_reply_composer_cleanly(cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce)
-                else:
-                    clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
-                _set_result({
-                    "ok": False,
-                    "dry_run": False,
-                    "sent": False,
-                    "error": "audit_not_reliable_refuse_retry",
-                    "aweme_id": aweme_id,
-                    "task_id": task_id,
+                "target_key": lkey,
+                "action_type": lact,
+                "payload": {
+                    "blocked_by": dry_blocked_by,
                     "reply_to": reply_to or None,
-                    "ledger_target": ledger_target_key,
-                    "ledger_action_type": ledger_action_type,
-                    "ledger_precheck": ledger_precheck,
-                    "comments_before": comments_before_summary,
-                }, EXIT_BLOCKED_GATE)
-                return result_payload, result_code
-            ledger.release_for_retry_after_audit(
-                task_id,
-                ledger_target_key,
-                ledger_action_type,
-                audit_detail=f"audit_absent_before_retry:{args.dedupe}",
-                db_path=db_path,
-            )
+                    "reply_target": st["reply_target_info"],
+                    "reply_mode": st["reply_mode_info"],
+                    "ledger_target": lkey,
+                    "ledger_action_type": lact,
+                    "page_type": page_type,
+                    "url": cur_url_end,
+                    "drifted": extract_aweme_id(cur_url_end) != aweme_id,
+                    "playback": st["playback"],
+                    "comment_panel": st["panel_info"],
+                    "dedupe": st["dedupe"],
+                    "ledger_precheck": dry_precheck,
+                    "input_locate": loc,
+                    "signals": st["signals"],
+                    "draft_verify": {**draft_check, "cleared": draft_cleared, **({"reply_closed": reply_closed} if is_reply else {})},
+                    "comments_before": st["comments_before_summary"],
+                    "comments_after": comments_after_summary,
+                    "screenshot": shot_info,
+                },
+            }
 
-        claim_res = ledger.claim(
-            task_id,
-            ledger_target_key,
-            ledger_action_type,
-            detail=f"sending:{normalize_comment_text(text)[:40]}",
-            allow_retry_failed=True,
-            max_attempts=args.max_attempts,
-            db_path=db_path,
-        )
-        if not claim_res.get("can_send"):
-            if is_reply:
-                close_reply_composer_cleanly(
-                    cdp, input_idx, input_nonce=input_nonce, item_nonce=item_nonce, reply_btn_nonce=reply_btn_nonce,
-                    reply_mode=str((reply_mode_info or {}).get("mode") or ""),
-                )
-            else:
-                clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
-            _set_result({
-                "ok": False,
-                "dry_run": False,
-                "sent": False,
-                "error": "ledger_claim_rejected",
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "reply_to": reply_to or None,
-                "ledger_target": ledger_target_key,
-                "ledger_action_type": ledger_action_type,
-                "claim": claim_res,
-            }, EXIT_BLOCKED_GATE)
-            return result_payload, result_code
-        claimed_row = True
+        return {"ok": True, "target_key": lkey, "action_type": lact}
 
+    def _dispatch(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        c, aweme_id = ctx.cdp, st["aweme_id"]
         time.sleep(random.uniform(0.8, 1.8))
 
-        pre_send_safety = check_safety(cdp)
+        pre_send_safety = check_safety(c)
         if pre_send_safety["captcha_detected"] or pre_send_safety["login_expired"]:
             reason = "captcha_before_enter" if pre_send_safety["captcha_detected"] else "login_expired_before_enter"
-            clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
-            ledger.mark(task_id, ledger_target_key, ledger_action_type, ledger.STATUS_FAILED_DEFINITE, detail=reason, db_path=db_path)
-            log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=db_path)
-            _set_result({
-                "ok": False,
-                "dry_run": False,
-                "sent": False,
-                "error": reason,
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "reply_to": reply_to or None,
-                "ledger_target": ledger_target_key,
-                "ledger_action_type": ledger_action_type,
-                "claim": claim_res,
-                "safety": pre_send_safety,
-            }, EXIT_CAPTCHA_OR_AUTH)
-            return result_payload, result_code
+            clear_draft_editor(c, st["input_idx"], target_nonce=st["input_nonce"])
+            st["composer_dirty"] = False
+            log_safety_pause(f"comment_{reason}", f"aweme={aweme_id}", db_path=ctx.db_path)
+            return {
+                "dispatched": False, "error": reason, "exit_code": EXIT_CAPTCHA_OR_AUTH, "skip_diag": True,
+                "payload": {"reply_to": reply_to or None, "ledger_target": st["ledger_target"], "ledger_action_type": st["ledger_action_type"], "claim": ctx.extra.get("claim_result"), "safety": pre_send_safety},
+            }
 
-        cur_url_pre_enter = pre_send_safety["url"] or str(cdp.eval_js("location.href") or "")
+        cur_url_pre_enter = pre_send_safety["url"] or str(c.eval_js("location.href") or "")
         if extract_aweme_id(cur_url_pre_enter) != aweme_id:
-            ledger.mark(task_id, ledger_target_key, ledger_action_type, ledger.STATUS_FAILED_DEFINITE, detail="drifted_before_enter", db_path=db_path)
-            _set_result({
-                "ok": False,
-                "dry_run": False,
-                "sent": False,
-                "error": "url_aweme_id_drifted",
-                "drifted": True,
-                "expected_aweme_id": aweme_id,
-                "actual_aweme_id": extract_aweme_id(cur_url_pre_enter),
-                "url": cur_url_pre_enter,
-                "claim": claim_res,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
+            return {
+                "dispatched": False, "error": "url_aweme_id_drifted", "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                "payload": {"drifted": True, "expected_aweme_id": aweme_id, "actual_aweme_id": extract_aweme_id(cur_url_pre_enter), "url": cur_url_pre_enter, "claim": ctx.extra.get("claim_result")},
+            }
 
-        pre_enter_sig = read_draft_signals(cdp, input_idx, target_nonce=input_nonce)
+        pre_enter_sig = read_draft_signals(c, st["input_idx"], target_nonce=st["input_nonce"])
         if not check_three_signals(pre_enter_sig) or not verify_draft_text(pre_enter_sig.get("draft_text") or "", text)["matched"]:
-            diag_info = diag.capture_failure_diag(
-                cdp, "lost_focus_or_text_before_enter", hint={"aweme_id": aweme_id, "page_type": page_type}
-            )
-            clear_draft_editor(cdp, input_idx, target_nonce=input_nonce)
-            ledger.mark(task_id, ledger_target_key, ledger_action_type, ledger.STATUS_FAILED_DEFINITE, detail="lost_focus_or_text_before_enter", db_path=db_path)
-            _set_result({
-                "ok": False,
-                "dry_run": False,
-                "sent": False,
-                "error": "lost_focus_or_text_before_enter",
-                "aweme_id": aweme_id,
-                "task_id": task_id,
-                "reply_to": reply_to or None,
-                "ledger_target": ledger_target_key,
-                "ledger_action_type": ledger_action_type,
-                "claim": claim_res,
-                **diag_info,
-            }, EXIT_FAILED_DEFINITE)
-            return result_payload, result_code
+            d = diag.capture_failure_diag(c, "lost_focus_or_text_before_enter", hint={"aweme_id": aweme_id, "page_type": st["page_type"]})
+            clear_draft_editor(c, st["input_idx"], target_nonce=st["input_nonce"])
+            st["composer_dirty"] = False
+            return {
+                "dispatched": False, "error": "lost_focus_or_text_before_enter", "exit_code": EXIT_FAILED_DEFINITE, "skip_diag": True,
+                "payload": {"reply_to": reply_to or None, "ledger_target": st["ledger_target"], "ledger_action_type": st["ledger_action_type"], "claim": ctx.extra.get("claim_result"), **d},
+            }
 
         if is_reply:
-            before_same_text_dom = count_matching_all_dom_comments(cdp, text, item_nonce=item_nonce)
+            before_same_text_dom = count_matching_all_dom_comments(c, text, item_nonce=st["item_nonce"])
         else:
             before_same_text_dom = sum(
-                1 for item in snap_before["dom_items"]
+                1 for item in st["snap_before"]["dom_items"]
                 if _comment_text_matches(item.get("text") or "", text)
             )
 
-        cdp.events.clear()
+        c.events.clear()
         net.reset_publish()
-        enter_dispatched = True
-        cdp.dispatch_key("Enter", "Enter", 13)
+        st["composer_dirty"] = False
+        ctx.dispatched = True
+        c.dispatch_key("Enter", "Enter", 13)
+        return {"dispatched": True, "before_same_text_dom": before_same_text_dom}
 
+    def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
+        c, aweme_id = ctx.cdp, st["aweme_id"]
+        before_same_text_dom = int(disp.get("before_same_text_dom") or 0)
         publish_res: Optional[Dict[str, Any]] = None
         toast_text = ""
         dom_matched = False
@@ -1340,24 +895,21 @@ def run_comment(
         wait_dl = time.time() + 5.5
         got_xhr_ts: Optional[float] = None
         while time.time() < wait_dl:
-            cdp.pump_events(0.30)
-            net.collect(cdp, include_unfinished_publish=(time.time() > wait_dl - 1.0))
+            c.pump_events(0.30)
+            net.collect(c, include_unfinished_publish=(time.time() > wait_dl - 1.0))
             if net.publish_responses and publish_res is None:
                 publish_res = net.publish_responses[-1]
                 got_xhr_ts = time.time()
                 if publish_res.get("status_code") not in (None, 0):
                     time.sleep(0.35)
-                    toast_text = safety.capture_visible_toast(cdp) or toast_text
+                    toast_text = safety.capture_visible_toast(c) or toast_text
                     break
 
             if is_reply:
-                after_same_text_dom = count_matching_all_dom_comments(cdp, text, item_nonce=item_nonce)
+                after_same_text_dom = count_matching_all_dom_comments(c, text, item_nonce=st["item_nonce"])
             else:
-                snap_now = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
-                after_same_text_dom = sum(
-                    1 for item in snap_now["dom_items"]
-                    if _comment_text_matches(item.get("text") or "", text)
-                )
+                snap_now = read_comments_snapshot(c, net, aweme_id=aweme_id)
+                after_same_text_dom = sum(1 for item in snap_now["dom_items"] if _comment_text_matches(item.get("text") or "", text))
             if after_same_text_dom > before_same_text_dom:
                 dom_matched = True
 
@@ -1366,25 +918,23 @@ def run_comment(
             if publish_res and publish_res.get("status_code") == 0 and publish_res.get("cid") and got_xhr_ts and (time.time() - got_xhr_ts >= 1.8):
                 break
 
-        net.collect(cdp, include_unfinished_publish=True)
+        net.collect(c, include_unfinished_publish=True)
         if net.publish_responses:
             publish_res = net.publish_responses[-1]
         if not toast_text and (not publish_res or publish_res.get("status_code") != 0):
-            toast_text = safety.capture_visible_toast(cdp)
-        snap_post = read_comments_snapshot(cdp, net, aweme_id=aweme_id)
+            toast_text = safety.capture_visible_toast(c)
+
+        snap_post = read_comments_snapshot(c, net, aweme_id=aweme_id)
         if is_reply:
-            after_same_text_dom = count_matching_all_dom_comments(cdp, text, item_nonce=item_nonce)
+            after_same_text_dom = count_matching_all_dom_comments(c, text, item_nonce=st["item_nonce"])
         else:
-            after_same_text_dom = sum(
-                1 for item in snap_post["dom_items"]
-                if _comment_text_matches(item.get("text") or "", text)
-            )
+            after_same_text_dom = sum(1 for item in snap_post["dom_items"] if _comment_text_matches(item.get("text") or "", text))
         if after_same_text_dom > before_same_text_dom:
             dom_matched = True
 
-        post_safety = check_safety(cdp)
-        post_url = post_safety["url"] or str(cdp.eval_js("location.href") or "")
-        post_drifted = (extract_aweme_id(post_url) != aweme_id)
+        post_safety = check_safety(c)
+        post_url = post_safety["url"] or str(c.eval_js("location.href") or "")
+        post_drifted = extract_aweme_id(post_url) != aweme_id
 
         outcome = classify_publish_outcome(
             publish_res=publish_res,
@@ -1393,144 +943,170 @@ def run_comment(
             post_login_expired=bool(post_safety.get("login_expired")),
             post_drifted=post_drifted,
             toast_text=toast_text,
-            action=ledger_action_type,
+            action=ctx.action_type,
         )
-
-        ledger.mark(
-            task_id,
-            ledger_target_key,
-            ledger_action_type,
-            outcome["ledger_status"],
-            cid=outcome["cid"],
-            detail=outcome["reason"],
-            db_path=db_path,
-        )
-        try:
-            guards.record_write_fuse_event(ledger_action_type, target_key=ledger_target_key, db_path=db_path)
-        except Exception:
-            pass
-        cooldown_info: Optional[Dict[str, Any]] = None
-        if outcome.get("rate_limited"):
-            try:
-                cooldown_info = guards.record_rate_limit_cooldown(
-                    f"{ledger_action_type}:{outcome.get('reason') or 'rate_limited'}",
-                    db_path=db_path,
-                )
-            except Exception:
-                pass
-        elif outcome.get("ok") and outcome.get("ledger_status") == ledger.STATUS_CONFIRMED:
-            guards.reset_cooldown_streak_on_success(db_path=db_path)
         if outcome["pause_for_human"]:
-            log_safety_pause(f"comment_submit_{outcome['reason']}", f"aweme={aweme_id} task={task_id}", db_path=db_path)
+            log_safety_pause(f"comment_submit_{outcome['reason']}", f"aweme={aweme_id} task={task_id}", db_path=ctx.db_path)
         else:
             log_info_event(
                 f"comment_{outcome['ledger_status'].lower()}",
                 f"task={task_id} aweme={aweme_id} cid={outcome['cid'] or ''} reason={outcome['reason']}",
-                db_path=db_path,
+                db_path=ctx.db_path,
             )
 
         shot_info = None
         shot_arg = getattr(args, "screenshot", "")
         if shot_arg and shot_arg != DEFAULT_DRYRUN_SHOT and str(shot_arg).lower() != "none":
             try:
-                shot_info = cdp.capture_jpeg(Path(shot_arg), quality=75)
+                shot_info = c.capture_jpeg(Path(shot_arg), quality=75)
             except Exception:
                 pass
 
-        _set_result({
-            "ok": outcome["ok"],
-            "dry_run": False,
-            "sent": True,
-            "aweme_id": aweme_id,
-            "task_id": task_id,
-            "reply_to": reply_to or None,
-            "reply_target": reply_target_info,
-            "reply_mode": reply_mode_info,
-            "ledger_target": ledger_target_key,
-            "ledger_action_type": ledger_action_type,
-            "page_type": page_type,
-            "url": post_url,
-            "drifted": post_drifted,
+        return {
+            "status": outcome["ledger_status"],
             "cid": outcome["cid"],
-            "reply_id": outcome.get("reply_id"),
-            "ledger_status": outcome["ledger_status"],
-            "xhr_confirmed": outcome["xhr_confirmed"],
-            "dom_confirmed": outcome["dom_confirmed"],
-            "dual_verified": outcome["dual_verified"],
-            "rate_limited": bool(outcome.get("rate_limited", False)),
-            **({"cooldown": cooldown_info} if cooldown_info else {}),
-            "reason": outcome["reason"],
-            "error_code": outcome.get("error_code"),
-            "error_category": outcome.get("error_category"),
-            "human_message": outcome.get("human_message", ""),
-            "retryable": bool(outcome.get("retryable", False)),
-            "toast_text": outcome.get("toast_text", ""),
-            "claim": claim_res,
-            "publish_xhr": publish_res,
-            "publish_requests": net.publish_requests,
-            "publish_failures": net.publish_failures,
-            "input_locate": loc,
-            "signals": signals,
-            "draft_verify": draft_check,
-            "comments_before": comments_before_summary,
-            "comments_after": {
-                "xhr_total": snap_post["xhr_total"],
-                "dom_item_count": snap_post["dom_item_count"],
-                "header_count": snap_post["header_count"],
-                "dom_matched": dom_matched,
+            "detail": outcome["reason"],
+            "error": outcome["reason"],
+            "exit_code": outcome["exit_code"],
+            "rate_limited": bool(outcome.get("rate_limited")),
+            "cooldown_reason": f"{ctx.action_type}:{outcome.get('reason') or 'rate_limited'}",
+            "captcha_or_auth": bool(outcome["pause_for_human"]),
+            "skip_pause_log": True,
+            "skip_diag": True,
+            "outcome": outcome,
+            "payload": {
+                "reply_to": reply_to or None,
+                "reply_target": st["reply_target_info"],
+                "reply_mode": st["reply_mode_info"],
+                "ledger_target": ctx.target_key,
+                "ledger_action_type": ctx.action_type,
+                "page_type": st["page_type"],
+                "url": post_url,
+                "drifted": post_drifted,
+                "cid": outcome["cid"],
+                "reply_id": outcome.get("reply_id"),
+                "xhr_confirmed": outcome["xhr_confirmed"],
+                "dom_confirmed": outcome["dom_confirmed"],
+                "dual_verified": outcome["dual_verified"],
+                "rate_limited": bool(outcome.get("rate_limited", False)),
+                "reason": outcome["reason"],
+                "error_code": outcome.get("error_code"),
+                "error_category": outcome.get("error_category"),
+                "human_message": outcome.get("human_message", ""),
+                "retryable": bool(outcome.get("retryable", False)),
+                "toast_text": outcome.get("toast_text", ""),
+                "claim": ctx.extra.get("claim_result"),
+                "publish_xhr": publish_res,
+                "publish_requests": net.publish_requests,
+                "publish_failures": net.publish_failures,
+                "input_locate": st["loc"],
+                "signals": st["signals"],
+                "draft_verify": st["draft_check"],
+                "comments_before": st["comments_before_summary"],
+                "comments_after": {
+                    "xhr_total": snap_post["xhr_total"],
+                    "dom_item_count": snap_post["dom_item_count"],
+                    "header_count": snap_post["header_count"],
+                    "dom_matched": dom_matched,
+                },
+                "safety_after": post_safety,
+                "screenshot": shot_info,
             },
-            "safety_after": post_safety,
-            "screenshot": shot_info,
-        }, outcome["exit_code"])
-        return result_payload, result_code
+        }
 
-    except Exception as e:
-        if claimed_row and task_id and ledger_target_key:
+    def _cleanup(ctx: WriteWorkflowContext) -> None:
+        if not ctx.dry_run and not ctx.dispatched and st["composer_dirty"]:
             try:
-                fallback_status = ledger.STATUS_UNKNOWN_NEED_AUDIT if enter_dispatched else ledger.STATUS_FAILED_DEFINITE
-                ledger.mark(
-                    task_id,
-                    ledger_target_key,
-                    ledger_action_type,
-                    fallback_status,
-                    detail=f"exception:{repr(e)[:200]}",
-                    db_path=db_path,
-                )
+                _close_or_clear_draft(ctx.cdp)
             except Exception:
                 pass
-        _set_result({
+        for nonce in (st["input_nonce"], st["reply_btn_nonce"], st["item_nonce"]):
+            if nonce:
+                interact.clear_element_tag(ctx.cdp, nonce)
+
+    def _on_park(ctx: WriteWorkflowContext) -> Dict[str, Any]:
+        try:
+            return park_work_and_refocus_chat(ctx.cdp, ctx.cdp.target_id)
+        except Exception as pe:
+            return {"parked": False, "error": repr(pe)[:160]}
+
+    def _format(ctx: WriteWorkflowContext, payload: Dict[str, Any], code: int) -> Tuple[Dict[str, Any], int]:
+        payload["aweme_id"] = st["aweme_id"] or expected_id
+        payload["task_id"] = task_id
+        payload.setdefault("reply_to", reply_to or None)
+        payload["fsm_state_initial"] = fsm_initial
+        if st["ledger_target"]:
+            payload.setdefault("ledger_target", st["ledger_target"])
+            payload.setdefault("ledger_action_type", st["ledger_action_type"])
+        if ctx.cdp is not None:
+            payload["target_id"] = getattr(ctx.cdp, "target_id", "")
+            if not owns_cdp:
+                payload["park"] = {"parked": False, "skipped": True, "shared_session": True}
+            elif no_park and "park" not in payload:
+                payload["park"] = {"parked": False, "skipped": True}
+
+        if code == EXIT_BLOCKED_GATE and payload.get("error") == "send_env_disabled":
+            payload["error"] = "blocked_by_send_env"
+            payload["blocked_by"] = ["send.env_DOUYIN_BOT_ALLOW_SEND!=1"]
+            payload["dry_run"] = True
+        elif code == EXIT_BLOCKED_GATE and "ledger_precheck" in payload and not ctx.claimed and payload.get("error") != "audit_not_reliable_refuse_retry":
+            payload["error"] = "blocked_by_ledger_state"
+            payload["hint"] = "UNKNOWN_NEED_AUDIT/SENDING never auto-retries; pass --audit-retry only to perform read-only audit first."
+        elif code == EXIT_OK and payload.get("skipped") and payload.get("ledger_status") == ledger.STATUS_CONFIRMED and "dedupe" not in payload:
+            payload["already_confirmed"] = True
+
+        outcome = (ctx.verify_result or {}).get("outcome")
+        if isinstance(outcome, dict) and ctx.dispatched:
+            payload["sent"] = True
+            if outcome.get("pause_for_human"):
+                payload["ok"] = False
+                code = EXIT_CAPTCHA_OR_AUTH
+        return payload, code
+
+    wf = WriteWorkflowRunner(
+        action_type=ledger_action_type,
+        target_key=initial_lkey,
+        task_id=task_id or None,
+        tab_role="work",
+        dry_run=not want_send,
+        audit_retry=bool(args.audit_retry),
+        max_attempts=args.max_attempts,
+        ledger_block_exit_code=EXIT_BLOCKED_GATE,
+        cdp=cdp_client,
+        park_on_exit=(owns_cdp and not no_park),
+        budget=budget,
+        db_path=db_path,
+        send_env_file=send_env_file,
+        diag_tag=ledger_action_type,
+    )
+    try:
+        return wf.run(
+            open_session=_open_session,
+            navigate_and_prepare=_navigate_and_prepare,
+            safety_check=_safety_check,
+            audit_remote=_audit_remote,
+            locate_and_prepare=_locate_and_prepare,
+            dispatch=_dispatch,
+            verify=_verify,
+            cleanup=_cleanup,
+            on_park=_on_park,
+            format_result=_format,
+        )
+    except Exception as exc:
+        if isinstance(exc, AssertionError) or "Safety abort" in str(exc):
+            raise
+        return {
             "ok": False,
-            "dry_run": not real_send,
-            "sent": enter_dispatched,
-            "error": repr(e)[:300],
-            "aweme_id": aweme_id,
+            "dry_run": not want_send,
+            "sent": False,
+            "error": repr(exc)[:300],
+            "aweme_id": st["aweme_id"] or expected_id,
             "task_id": task_id,
             "reply_to": reply_to or None,
-            "ledger_target": ledger_target_key or None,
-            "ledger_action_type": ledger_action_type,
-            "ledger_status": (ledger.STATUS_UNKNOWN_NEED_AUDIT if enter_dispatched else ledger.STATUS_FAILED_DEFINITE) if claimed_row else None,
-        }, EXIT_UNKNOWN_AUDIT if (claimed_row and enter_dispatched) else EXIT_RUNTIME_ERR)
-        return result_payload, result_code
+            "ledger_target": st["ledger_target"] or None,
+            "ledger_action_type": st["ledger_action_type"],
+        }, EXIT_RUNTIME_ERR
 
-    finally:
-        for nonce in (input_nonce, reply_btn_nonce, item_nonce):
-            if nonce:
-                interact.clear_element_tag(cdp, nonce)
-        if owns_cdp:
-            if not getattr(args, "no_park", False):
-                try:
-                    park_info = park_work_and_refocus_chat(cdp, cdp.target_id)
-                except Exception as pe:
-                    park_info = {"parked": False, "error": repr(pe)[:160]}
-            result_payload["park"] = park_info
-            cdp.close()
-        else:
-            result_payload["park"] = park_info
-
-
-# ---------------------------------------------------------------------------
-# CLI Registration
-# ---------------------------------------------------------------------------
 
 def add_comment_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("target_pos", nargs="?", default=None, help="目标作品 aweme_id 或 /note/ /video/ URL（也可使用 --target）")
@@ -1538,36 +1114,18 @@ def add_comment_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--target", dest="target_opt", default=None, help="目标作品 aweme_id 或 URL")
     parser.add_argument("--text", dest="text_opt", default=None, help="评论文本")
     parser.add_argument("--task-id", default="", help="幂等账本 task_id（--send 时必填；dry-run 时用于只读预检）")
-    parser.add_argument(
-        "--reply-to",
-        default="",
-        help="楼中楼回复指定评论（支持 cid、'作者:片段'、作者昵称或评论文本片段）",
-    )
+    parser.add_argument("--reply-to", default="", help="楼中楼回复指定评论（支持 cid、'作者:片段'、作者昵称或评论文本片段）")
     parser.add_argument("--type", choices=["auto", "note", "video", "article"], default="auto", help="作品页类型提示（默认 auto）")
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--send", action="store_true", default=False, help="显式真发（须同时满足 send.env 总闸放行）")
     mode_group.add_argument("--dry-run", action="store_true", default=False, help="仅演练到填字验真不按 Enter（默认行为）")
 
-    parser.add_argument(
-        "--dedupe",
-        choices=["any", "same-text", "off"],
-        default="any",
-        help="评论区查重策略：any=作者已有任意评论即跳过（默认）；same-text=仅同文跳过；off=关闭评论区查重",
-    )
+    parser.add_argument("--dedupe", choices=["any", "same-text", "off"], default="any", help="评论区查重策略：any=作者已有任意评论即跳过（默认）；same-text=仅同文跳过；off=关闭评论区查重")
     parser.add_argument("--author", default=config.get_default_self_author(), help="查重匹配的己方昵称子串（默认读取 DOUYIN_BOT_SELF_NICKNAME 或 send.env）")
-    parser.add_argument(
-        "--audit-retry",
-        action="store_true",
-        default=False,
-        help="仅当只读审计确认远端不存在时，才将 SENDING/UNKNOWN_NEED_AUDIT 释放为 FAILED_DEFINITE 并尝试补发",
-    )
+    parser.add_argument("--audit-retry", action="store_true", default=False, help="仅当只读审计确认远端不存在时，才将 SENDING/UNKNOWN_NEED_AUDIT 释放为 FAILED_DEFINITE 并尝试补发")
     parser.add_argument("--max-attempts", type=int, default=2, help="账本最大尝试次数（默认 2，上限 5）")
-    parser.add_argument(
-        "--screenshot",
-        default=DEFAULT_DRYRUN_SHOT,
-        help=f"截图路径（dry-run 默认 {DEFAULT_DRYRUN_SHOT}，传 none 禁用）",
-    )
+    parser.add_argument("--screenshot", default=DEFAULT_DRYRUN_SHOT, help=f"截图路径（dry-run 默认 {DEFAULT_DRYRUN_SHOT}，传 none 禁用）")
     parser.add_argument("--keep-draft", action="store_true", default=False, help="dry-run 验真后保留输入框文本不清空")
     parser.add_argument("--no-park", action="store_true", default=False, help="结束后不停泊 work Tab（批量连跑时使用）")
     parser.add_argument("--reuse-if-loaded", action="store_true", default=False, help="若 work Tab 已在目标作品页上则跳过重新导航")

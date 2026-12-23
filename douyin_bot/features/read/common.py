@@ -27,6 +27,7 @@ except ImportError:
 
 import douyin_cdp as cdpmod  # noqa: E402
 from douyin_bot.adapters.douyin import endpoints as dy_endpoints
+from douyin_bot.js import call_js_asset
 from douyin_bot.runtime import network as rt_network
 from douyin_bot.runtime import safety as rt_safety
 
@@ -298,6 +299,39 @@ def log_safety_event(action: str, detail: str) -> None:
     if not STATE_DB.exists():
         return
     cdpmod.log_safety_pause(action, detail, db_path=STATE_DB)
+
+
+def _call_js_asset_retry(
+    cdp: Any,
+    js_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    timeout: float = 15.0,
+    retries: int = 3,
+    delay: float = 0.30,
+    prefer_eval_for_stub: bool = False,
+) -> Any:
+    """Invoke `douyin_bot/js/<js_name>` via `call_js_asset` with retry on transient nav errors."""
+    last_exc: Optional[Exception] = None
+    attempts = max(1, int(retries))
+    for i in range(attempts):
+        try:
+            return call_js_asset(
+                cdp,
+                js_name,
+                args=args,
+                timeout=timeout,
+                prefer_eval_for_stub=prefer_eval_for_stub,
+            )
+        except Exception as e:
+            last_exc = e
+            if i + 1 < attempts and cdpmod.is_transient_nav_error(e):
+                time.sleep(delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return None
 
 
 def _call_js_fn_retry(
@@ -732,6 +766,7 @@ __all__ = [
     "log_safety_event",
     "_eval_js_retry",
     "_call_js_fn_retry",
+    "_call_js_asset_retry",
     "parse_cn_count_text",
     "check_safety",
     "_list_managed_artifacts",

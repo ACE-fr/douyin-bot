@@ -24,6 +24,7 @@ from .common import (
     NetworkCapture,
     ReadBudget,
     _budget_from_args,
+    _call_js_asset_retry,
     _call_js_fn_retry,
     _eval_js_retry,
     _maybe_capture_read_diag,
@@ -52,27 +53,12 @@ def _try_switch_comment_sort(cdp: CDPClient, sort_mode: str) -> Dict[str, Any]:
         return {"requested": "hot", "applied": True, "reason": "default_hot"}
 
     # Strictly scope to visible comment container (NEVER document, to avoid clicking unrelated page UI!)
-    res = _eval_js_retry(cdp, """(() => {
-        const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        });
-        const root = (visList && visList.parentElement)
-            || document.querySelector('#merge-all-comment-container');
-        if (!root) return {applied: false, reason: 'comment_panel_not_found'};
-        const cands = [...root.querySelectorAll('span, div, button')].filter(el => {
-            if (el.children.length > 0) return false;
-            if (el.closest('[data-e2e="comment-item"]')) return false;
-            const t = (el.textContent || '').trim();
-            if (!/^(最新|按时间|时间)$/.test(t)) return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && r.width < 120 && r.height < 48;
-        });
-        if (!cands.length) return {applied: false, reason: 'sort_not_supported_on_web'};
-        cands[0].click();
-        return {applied: true, label: (cands[0].textContent || '').trim()};
-    })()""") or {"applied": False, "reason": "sort_not_supported_on_web"}
+    res = _call_js_asset_retry(
+        cdp,
+        "locator.js",
+        args={"action": "comment_sort_switch"},
+        prefer_eval_for_stub=True,
+    ) or {"applied": False, "reason": "sort_not_supported_on_web"}
     if not res.get("applied"):
         return {
             "requested": sort_mode,
@@ -90,56 +76,23 @@ def _scroll_visible_comment_list(cdp: CDPClient, delta_y: int = 620) -> Dict[str
     IS ITSELF the scrollable container (overflow-y: auto/scroll). On /video/ and /article/,
     walks up from visible [data-e2e="comment-list"] to .route-scroll-container.
     """
-    probe_js = """(() => {
-        const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
-        const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        });
-        let sc = null;
-        if (visList) {
-            let cur = visList;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const cs = getComputedStyle(cur);
-                if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
-                    sc = cur;
-                    break;
-                }
-                cur = cur.parentElement;
-            }
-            if (!sc) sc = visList;
-        }
-        if (!sc) {
-            const routeSc = document.querySelector('.parent-route-container.route-scroll-container');
-            if (routeSc && routeSc.scrollHeight > routeSc.clientHeight + 4) sc = routeSc;
-        }
-        if (!sc) {
-            return {found: false, px: vw / 2, py: vh / 2, top: window.scrollY || 0, max_top: Math.max(0, (document.documentElement.scrollHeight || 0) - vh), container: 'window'};
-        }
-        const r = sc.getBoundingClientRect();
-        const visL = Math.max(0, r.left), visR = Math.min(vw, r.right);
-        const visT = Math.max(72, r.top), visB = Math.min(vh, r.bottom);
-        const px = (visR > visL + 20) ? (visL + visR) / 2 : vw / 2;
-        const py = (visB > visT + 20) ? (visT + visB) / 2 : vh / 2;
-        return {
-            found: true,
-            is_self_list: Boolean(visList && sc === visList),
-            px: Math.round(px * 10) / 10,
-            py: Math.round(py * 10) / 10,
-            top: Math.round(sc.scrollTop || 0),
-            max_top: Math.round(Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0))),
-            container: (typeof sc.className === 'string' && sc.className) ? sc.className.slice(0, 60) : sc.tagName,
-        };
-    })()"""
-
-    raw_before = _eval_js_retry(cdp, probe_js)
+    raw_before = _call_js_asset_retry(
+        cdp,
+        "locator.js",
+        args={"action": "comment_list_scroll_probe"},
+        prefer_eval_for_stub=True,
+    )
     before = raw_before if isinstance(raw_before, dict) else {"found": False, "px": 640.0, "py": 360.0, "top": 0, "max_top": 0}
     px = float(before.get("px") or 640.0)
     py = float(before.get("py") or 360.0)
 
     sres = cdpmod.human_scroll(cdp, int(delta_y), x=px, y=py)
-    raw_after = _eval_js_retry(cdp, probe_js)
+    raw_after = _call_js_asset_retry(
+        cdp,
+        "locator.js",
+        args={"action": "comment_list_scroll_probe"},
+        prefer_eval_for_stub=True,
+    )
     after = raw_after if isinstance(raw_after, dict) else before
     top_before = int(before.get("top") or 0)
     top_after = int(after.get("top") or 0)
@@ -147,33 +100,11 @@ def _scroll_visible_comment_list(cdp: CDPClient, delta_y: int = 620) -> Dict[str
     moved = (top_after != top_before) or bool(sres.get("moved"))
 
     if not moved and before.get("found") and max_top > top_before + 4:
-        step_res = _call_js_fn_retry(cdp, """(function(args) {
-            const deltaY = Number((args && args.delta_y) || 620);
-            const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-                const r = el.getBoundingClientRect();
-                const cs = getComputedStyle(el);
-                return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-            });
-            let sc = null;
-            if (visList) {
-                let cur = visList;
-                while (cur && cur !== document.body && cur !== document.documentElement) {
-                    const cs = getComputedStyle(cur);
-                    if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
-                        sc = cur;
-                        break;
-                    }
-                    cur = cur.parentElement;
-                }
-            }
-            if (!sc) sc = document.querySelector('.parent-route-container.route-scroll-container');
-            if (!sc) return {moved: false, top: 0, max_top: 0};
-            const before = sc.scrollTop;
-            const maxT = Math.max(0, sc.scrollHeight - sc.clientHeight);
-            sc.scrollTop = Math.min(maxT, before + deltaY);
-            sc.dispatchEvent(new Event('scroll', {bubbles: true}));
-            return {moved: sc.scrollTop !== before, top: Math.round(sc.scrollTop), max_top: Math.round(maxT)};
-        })""", args={"delta_y": int(delta_y)}) or {}
+        step_res = _call_js_asset_retry(
+            cdp,
+            "locator.js",
+            args={"action": "scrolltop_fallback", "delta_y": int(delta_y)},
+        ) or {}
         if step_res.get("moved"):
             moved = True
             top_after = int(step_res.get("top") or top_after)
@@ -200,32 +131,12 @@ def _reset_visible_comment_list_scroll_top(cdp: CDPClient) -> Dict[str, Any]:
     scrolled/virtualized out of view.
     """
     try:
-        res = _eval_js_retry(cdp, """(() => {
-            const visList = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-                const r = el.getBoundingClientRect();
-                const cs = getComputedStyle(el);
-                return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-            });
-            if (!visList) return {reset: false, reason: 'no_visible_comment_list'};
-            let sc = null;
-            let cur = visList;
-            while (cur && cur !== document.body && cur !== document.documentElement) {
-                const cs = getComputedStyle(cur);
-                if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
-                    sc = cur;
-                    break;
-                }
-                cur = cur.parentElement;
-            }
-            if (sc === visList) {
-                const before = Math.round(sc.scrollTop || 0);
-                sc.scrollTop = 0;
-                sc.dispatchEvent(new Event('scroll', {bubbles: true}));
-                return {reset: true, method: 'sidebar_scrollTop_0', top_before: before, top_after: Math.round(sc.scrollTop || 0)};
-            }
-            visList.scrollIntoView({block: 'start', inline: 'nearest', behavior: 'instant'});
-            return {reset: true, method: 'comment_list_scrollIntoView'};
-        })()""")
+        res = _call_js_asset_retry(
+            cdp,
+            "locator.js",
+            args={"action": "comment_list_reset_scroll"},
+            prefer_eval_for_stub=True,
+        )
         return res if isinstance(res, dict) else {"reset": False}
     except Exception as e:
         return {"reset": False, "error": str(e)[:120]}
@@ -240,117 +151,33 @@ def _locate_expand_reply_button(
 ) -> Dict[str, Any]:
     """
     Locate button.comment-reply-expand-btn inside a top-level [data-e2e="comment-item"].
-    Matches by React Fiber commentInfo.cid first, then author+text fallback.
-    Returns inner <span> center point (NOT the 748px full-width button midpoint!).
+    Matches by React Fiber commentInfo.cid first (via fiber_reader.js), then author+text fallback
+    (via locator.js). Returns inner <span> center point (NOT the 748px full-width button midpoint!).
     """
-    return _call_js_fn_retry(cdp, """(function(args) {
-        const wantCid = String((args && args.want_cid) || '');
-        const wantAuthor = String((args && args.want_author) || '');
-        const wantText = String((args && args.want_text) || '');
-        const allowMoreOnly = Boolean(args && args.allow_more_only);
-
-        const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-        }) || [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
-        if (!list) return {found: false, reason: 'no_visible_comment_list'};
-
-        const topItems = [...list.querySelectorAll('[data-e2e="comment-item"]')].filter(it => {
-            return !(it.parentElement && it.parentElement.closest('[data-e2e="comment-item"]'));
-        });
-
-        const getFiberCid = (el) => {
-            try {
-                const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
-                if (!key) return '';
-                let cur = el[key];
-                for (let d = 0; d < 12 && cur; d++) {
-                    const p = cur.memoizedProps || cur.pendingProps || cur;
-                    const ci = p && (p.commentInfo || p.comment || p.data);
-                    if (ci && ci.cid) return String(ci.cid);
-                    if (p && p.cid) return String(p.cid);
-                    cur = cur.return;
-                }
-            } catch (e) {}
-            return '';
-        };
-
-        const findExpandBtn = (item) => {
-            const cands = [
-                ...item.querySelectorAll('button.comment-reply-expand-btn'),
-                ...item.querySelectorAll('button, span, div'),
-            ];
-            const seen = new Set();
-            for (const el of cands) {
-                if (seen.has(el)) continue;
-                seen.add(el);
-                const t = (el.textContent || '').trim();
-                const isInitial = /^展开\\s*\\d+\\s*条回复$|^展开回复$/.test(t);
-                const isMore = /^展开更多(?:回复)?$/.test(t);
-                if (allowMoreOnly ? !isMore : !(isInitial || isMore)) continue;
-                if (!el.matches('button.comment-reply-expand-btn')) {
-                    const hasMatchingChild = [...el.children].some(ch => /^展开/.test((ch.textContent || '').trim()));
-                    if (hasMatchingChild) continue;
-                }
-                const target = el.querySelector('span') || el;
-                const r = target.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0 && r.height < 60) {
-                    return {btn: el, target, label: t};
-                }
-            }
-            return null;
-        };
-
-        let picked = null;
-        if (wantCid) {
-            for (const it of topItems) {
-                if (getFiberCid(it) === wantCid) {
-                    const b = findExpandBtn(it);
-                    if (b) { picked = b; break; }
-                }
-            }
-        }
-        if (!picked && (wantAuthor || wantText)) {
-            for (const it of topItems) {
-                const txt = (it.innerText || '');
-                const authorOk = !wantAuthor || txt.includes(wantAuthor);
-                const textOk = !wantText || txt.includes(wantText);
-                if (authorOk && textOk) {
-                    const b = findExpandBtn(it);
-                    if (b) { picked = b; break; }
-                }
-            }
-        }
-        if (!picked && !wantCid && !wantAuthor && !wantText) {
-            for (const it of topItems) {
-                const b = findExpandBtn(it);
-                if (b) { picked = b; break; }
-            }
-        }
-        if (!picked) return {found: false, reason: 'expand_button_not_found'};
-
-        const lr = list.getBoundingClientRect();
-        const rBefore = picked.target.getBoundingClientRect();
-        const wasOffscreen = (
-            rBefore.top < Math.max(0, lr.top)
-            || rBefore.bottom > Math.min(window.innerHeight || 720, lr.bottom)
-        );
-        picked.target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
-        const r = picked.target.getBoundingClientRect();
-        return {
-            found: true,
-            label: picked.label,
-            was_offscreen: wasOffscreen,
-            x: Math.round((r.left + r.width / 2) * 10) / 10,
-            y: Math.round((r.top + r.height / 2) * 10) / 10,
-        };
-    })""", args={
-        "want_cid": str(want_cid or ""),
-        "want_author": str(want_author or ""),
-        "want_text": str(want_text or ""),
-        "allow_more_only": bool(allow_more_only),
-    }) or {"found": False, "reason": "eval_none"}
+    matched_idx = -1
+    if want_cid:
+        try:
+            f_hit = _call_js_asset_retry(
+                cdp,
+                "fiber_reader.js",
+                args={"action": "find_comment_index_by_cid", "want_cid": str(want_cid)},
+            )
+            if isinstance(f_hit, dict) and f_hit.get("found") and isinstance(f_hit.get("index"), int):
+                matched_idx = int(f_hit["index"])
+        except Exception:
+            matched_idx = -1
+    return _call_js_asset_retry(
+        cdp,
+        "locator.js",
+        args={
+            "action": "locate_expand_reply_btn",
+            "matched_idx": matched_idx,
+            "want_cid": str(want_cid or ""),
+            "want_author": str(want_author or ""),
+            "want_text": str(want_text or ""),
+            "allow_more_only": bool(allow_more_only),
+        },
+    ) or {"found": False, "reason": "eval_none"}
 
 
 def _find_and_click_expand_reply_buttons(
@@ -493,23 +320,12 @@ def _extract_work_summary(cdp: CDPClient, detail_obj: Optional[Dict[str, Any]], 
 
     if not title or not author or comment_count is None:
         try:
-            raw_dom = _eval_js_retry(cdp, """(() => {
-                const h1 = document.querySelector('[data-e2e="article-title"], [data-e2e="detail-video-info"] h1, h1');
-                let author = '';
-                const ui = document.querySelector('[data-e2e="user-info"], [data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
-                if (ui) {
-                    const a = ui.querySelector('a[href*="/user/"]');
-                    author = (a && (a.innerText || '').trim()) || ((ui.innerText || '').split(/\\n+/)[0] || '').trim();
-                }
-                const cIcon = document.querySelector('[data-e2e="feed-comment-icon"], [data-e2e="comment-count"]');
-                const cText = cIcon ? (cIcon.innerText || cIcon.textContent || '').trim() : '';
-                return {
-                    title: h1 ? (h1.innerText || '').trim().slice(0, 300) : '',
-                    page_title: document.title || '',
-                    author,
-                    ui_comment_text: cText.slice(0, 40),
-                };
-            })()""")
+            raw_dom = _call_js_asset_retry(
+                cdp,
+                "locator.js",
+                args={"action": "work_summary_dom"},
+                prefer_eval_for_stub=True,
+            )
             dom_info = raw_dom if isinstance(raw_dom, dict) else {}
         except Exception:
             dom_info = {}
@@ -694,16 +510,11 @@ def _read_comments_on_page(
         if net.comment_lists:
             break
         try:
-            c_ready = _eval_js_retry(cdp, """(() => {
-                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => {
-                    const r = el.getBoundingClientRect();
-                    const cs = getComputedStyle(el);
-                    return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-                });
-                if (!list) return false;
-                if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
-                return /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/.test(list.innerText || '');
-            })()""")
+            c_ready = _call_js_asset_retry(
+                cdp,
+                "media_probe.js",
+                args={"action": "comment_list_ready", "min_w": 100, "min_h": 100, "include_restricted": True},
+            )
         except Exception:
             c_ready = False
         if c_ready:

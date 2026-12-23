@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.js import call_js_asset
 from .captions import extract_chapters_and_metadata, fetch_xhr_transcript
 from .comments import extract_hot_comments
 from .common import (
@@ -94,12 +95,12 @@ def _read_video_on_page(
     while time.time() < deadline and not budget.expired():
         cdp.pump_events(0.25)
         net.collect(cdp)
-        v_probe = cdp.eval_js("""(() => {
-            const url = location.href || '';
-            const v = [...document.querySelectorAll('video')].find(x => x.getBoundingClientRect().width > 100);
-            const vOk = Boolean(v && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 2);
-            return {url, vOk};
-        })()""") or {}
+        v_probe = call_js_asset(
+            cdp,
+            "media_probe.js",
+            args={"action": "video_hydrate"},
+            prefer_eval_for_stub=True,
+        ) or {}
         cur_u = v_probe.get("url") or ""
         uk = infer_url_kind(cur_u)
         if uk in ("note", "article"):
@@ -228,37 +229,12 @@ def _read_video_on_page(
     if detail_obj is None:
         detail_obj = net.find_detail(actual_id)
 
-    dom_video = cdp.eval_js("""(() => {
-        const v = [...document.querySelectorAll('video')].find(x => x.getBoundingClientRect().width > 100)
-            || document.querySelector('video');
-        const descEl = document.querySelector('[data-e2e="detail-video-info"] h1, h1, [data-e2e="detail-video-info"]');
-        let author = '';
-        const authorEl = document.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="user-info-nickname"]');
-        if (authorEl && (authorEl.innerText || '').trim()) {
-            author = authorEl.innerText.trim();
-        } else {
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const links = [...document.querySelectorAll('a[href*="/user/"]')].filter(a => {
-                const href = a.getAttribute('href') || '';
-                if (href.includes('/user/self')) return false;
-                const r = a.getBoundingClientRect();
-                return r.width > 0 && r.height > 0 && r.x > vw * 0.62 && r.y < vh * 0.42 && (a.innerText || '').trim();
-            });
-            if (links.length) author = links[0].innerText.trim();
-        }
-        return {
-            ua: navigator.userAgent,
-            page_title: document.title,
-            desc: descEl ? (descEl.innerText || '').trim().slice(0, 600) : '',
-            author,
-            duration: v && Number.isFinite(v.duration) ? +v.duration.toFixed(3) : 0,
-            vw: v ? v.videoWidth : 0,
-            vh: v ? v.videoHeight : 0,
-            current_src: v ? (v.currentSrc || v.src || '') : '',
-            sources: v ? [...v.querySelectorAll('source')].map(s => s.src || '').filter(Boolean) : [],
-        };
-    })()""") or {}
+    dom_video = call_js_asset(
+        cdp,
+        "locator.js",
+        args={"action": "video_dom_meta"},
+        prefer_eval_for_stub=True,
+    ) or {}
 
     duration_dom = float(dom_video.get("duration") or 0.0)
     duration_xhr = 0.0
@@ -417,12 +393,7 @@ def _read_video_on_page(
         while time.time() < deadline_c and not budget.expired():
             cdp.pump_events(0.25)
             net.collect(cdp)
-            c_ready = cdp.eval_js("""(() => {
-                const list = [...document.querySelectorAll('[data-e2e="comment-list"]')].find(el => el.getBoundingClientRect().height > 0);
-                if (!list) return false;
-                if (list.querySelectorAll('[data-e2e="comment-item"]').length > 0) return true;
-                return /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
-            })()""")
+            c_ready = call_js_asset(cdp, "media_probe.js", args={"action": "comment_list_ready"})
             if c_ready:
                 break
 

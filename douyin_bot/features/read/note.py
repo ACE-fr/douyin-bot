@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.js import call_js_asset
 from .comments import extract_hot_comments
 from .common import (
     DEFAULT_OUT_DIR,
@@ -17,6 +18,7 @@ from .common import (
     NetworkCapture,
     ReadBudget,
     _budget_from_args,
+    _call_js_asset_retry,
     _eval_js_retry,
     _maybe_capture_read_diag,
     cdpmod,
@@ -35,67 +37,7 @@ from .common import (
 
 
 def _get_note_carousel_state(cdp: CDPClient) -> Dict[str, Any]:
-    return cdp.eval_js("""(() => {
-        const pc = document.querySelector('[data-e2e="player-container"]');
-        if (!pc) return {has_pc: false};
-        const pcRect = pc.getBoundingClientRect();
-
-        let bestCounter = null;
-        for (const el of pc.querySelectorAll('div,span')) {
-            const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-            const m = txt.match(/^(\\d+)\\/(\\d+)$/);
-            if (!m) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.width > 180 || r.height > 80) continue;
-            const p = el.parentElement;
-            const has3 = Boolean(p && p.children.length === 3 && p.children[1] === el);
-            const area = r.width * r.height;
-            const cand = {
-                cur: parseInt(m[1], 10),
-                total: parseInt(m[2], 10),
-                text: txt,
-                has3,
-                area,
-                rect: [r.x, r.y, r.width, r.height],
-                prev_rect: has3 ? (() => { const pr = p.children[0].getBoundingClientRect(); return [pr.x, pr.y, pr.width, pr.height]; })() : null,
-                next_rect: has3 ? (() => { const nr = p.children[2].getBoundingClientRect(); return [nr.x, nr.y, nr.width, nr.height]; })() : null,
-            };
-            if (!bestCounter || (cand.has3 && !bestCounter.has3) || (cand.has3 === bestCounter.has3 && cand.area < bestCounter.area)) {
-                bestCounter = cand;
-            }
-        }
-
-        const imgs = [...pc.querySelectorAll('img')].map(img => {
-            const r = img.getBoundingClientRect();
-            const cx = r.x + r.width / 2;
-            const inPc = cx >= pcRect.x - 10 && cx <= pcRect.x + pcRect.width + 10 && r.width > 100 && r.height > 100;
-            return {
-                src: img.currentSrc || img.src || '',
-                complete: img.complete,
-                natW: img.naturalWidth,
-                natH: img.naturalHeight,
-                rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
-                cls: String(img.className || ''),
-                inPc,
-            };
-        }).filter(i => i.natW > 100 || i.rect[2] > 100);
-
-        const activeImgs = imgs.filter(i => i.inPc);
-        activeImgs.sort((a, b) => (b.cls ? 1 : 0) - (a.cls ? 1 : 0));
-        const activeImg = activeImgs[0] || null;
-        const uniqueSrcs = [...new Set(imgs.map(i => i.src).filter(Boolean))];
-        const swiperSlides = pc.querySelectorAll('.dySwiperSlide').length;
-
-        return {
-            has_pc: true,
-            url: location.href,
-            pc_rect: {x: pcRect.x, y: pcRect.y, width: pcRect.width, height: pcRect.height},
-            counter: bestCounter,
-            active_img: activeImg,
-            unique_img_count: uniqueSrcs.length,
-            swiper_slides: swiperSlides,
-        };
-    })()""") or {"has_pc": False}
+    return call_js_asset(cdp, "media_probe.js", args={"action": "note_carousel_state"}) or {"has_pc": False}
 
 
 def _wait_slide_settled(cdp: CDPClient, expected_cur: Optional[int] = None, timeout: float = 2.5) -> Dict[str, Any]:
@@ -153,21 +95,10 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
         return True, f"cdp_click_late_{direction}", st_mid
 
     child_idx = 2 if direction == "next" else 0
-    js_clicked = cdp.call_js_fn(
-        """(function(args) {
-        const childIdx = Number((args && args.child_idx) || 0);
-        const pc = document.querySelector('[data-e2e="player-container"]');
-        if (!pc) return false;
-        for (const el of pc.querySelectorAll('div,span')) {
-            const txt = (el.innerText || '').trim().replace(/\\s+/g, '');
-            if (/^\\d+\\/\\d+$/.test(txt) && el.parentElement && el.parentElement.children.length === 3 && el.parentElement.children[1] === el) {
-                el.parentElement.children[childIdx].click();
-                return true;
-            }
-        }
-        return false;
-    })""",
-        args={"child_idx": child_idx},
+    js_clicked = call_js_asset(
+        cdp,
+        "media_probe.js",
+        args={"action": "note_flip_slide", "child_idx": child_idx},
     )
     if js_clicked:
         ok, st = _poll_changed(1.0)
@@ -175,7 +106,7 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
             return True, f"js_click_{direction}", st
 
     try:
-        cdp.eval_js("if (document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) || (document.activeElement && document.activeElement.isContentEditable)) document.activeElement.blur(); true;")
+        call_js_asset(cdp, "page_probe.js", args={"action": "blur_active", "editable_only": True})
     except Exception:
         pass
     if direction == "next":
@@ -190,67 +121,11 @@ def _flip_note_slide(cdp: CDPClient, direction: str, cur_before: int) -> Tuple[b
 
 
 def _extract_note_meta(cdp: CDPClient) -> Dict[str, Any]:
-    meta = cdp.eval_js("""(() => {
-        const nd = document.querySelector('[data-e2e="note-detail"]') || document;
-        const userInfo = nd.querySelector('[data-e2e="user-info"]');
-        let author = '';
-        if (userInfo) {
-            const links = [...userInfo.querySelectorAll('a[href*="/user/"]')];
-            for (const a of links) {
-                const t = (a.innerText || '').trim();
-                if (t) { author = t; break; }
-            }
-            if (!author) {
-                author = ((userInfo.innerText || '').split(/\\n+/)[0] || '').trim();
-            }
-        }
-
-        let desc = '';
-        let descContainer = null;
-        if (userInfo && userInfo.parentElement) {
-            const siblings = [...userInfo.parentElement.children];
-            const uiIdx = siblings.indexOf(userInfo);
-            for (let i = uiIdx + 1; i < siblings.length; i++) {
-                const el = siblings[i];
-                const r = el.getBoundingClientRect();
-                const txt = (el.innerText || '').trim();
-                if (!txt || r.height <= 0) continue;
-                if (/^(相关推荐|评论)/.test(txt)) break;
-                descContainer = el;
-                desc = txt;
-                break;
-            }
-        }
-        let expanded = false;
-        if (descContainer) {
-            const expBtn = [...descContainer.querySelectorAll('span,button,div')].find(el => {
-                if (el.children.length > 0) return false;
-                if ((el.textContent || '').trim() !== '展开') return false;
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            });
-            if (expBtn) {
-                try { expBtn.click(); expanded = true; } catch(e){}
-            }
-        }
-        return {author, desc, expanded, page_title: document.title};
-    })()""") or {}
+    meta = call_js_asset(cdp, "media_probe.js", args={"action": "note_meta", "desc_only": False}) or {}
 
     if meta.get("expanded"):
         time.sleep(0.25)
-        desc2 = cdp.eval_js("""(() => {
-            const nd = document.querySelector('[data-e2e="note-detail"]') || document;
-            const userInfo = nd.querySelector('[data-e2e="user-info"]');
-            if (userInfo && userInfo.parentElement) {
-                const siblings = [...userInfo.parentElement.children];
-                const uiIdx = siblings.indexOf(userInfo);
-                for (let i = uiIdx + 1; i < siblings.length; i++) {
-                    const txt = (siblings[i].innerText || '').trim();
-                    if (txt && !/^(相关推荐|评论)/.test(txt)) return txt;
-                }
-            }
-            return '';
-        })()""")
+        desc2 = call_js_asset(cdp, "media_probe.js", args={"action": "note_meta", "desc_only": True})
         if desc2:
             meta["desc"] = desc2
 
@@ -299,65 +174,12 @@ def _open_note_comments_tab(
         if budget:
             budget.maybe_heartbeat("note_comment_tab", "waiting_for_tab")
         try:
-            res = _eval_js_retry(cdp, """(() => {
-                // First check if a visible right-sidebar comment-list (>100x100) is ALREADY open
-                const visLists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
-                    const r = el.getBoundingClientRect();
-                    const cs = getComputedStyle(el);
-                    return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-                });
-                const root = document.querySelector('[data-e2e="note-detail"]') || document;
-                const tabRe = /^评论(?:[（(]?\\d+(?:\\.\\d+)?[万wW]?[)）]?)?$/;
-                const allNodes = [...root.querySelectorAll('div,span,button')];
-                const rawCands = allNodes.filter(el => {
-                    const t = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, '');
-                    if (!t || !tabRe.test(t)) return false;
-                    const r = el.getBoundingClientRect();
-                    if (r.width <= 0 || r.height <= 0 || r.width > 240 || r.height > 80) return false;
-                    const hasMatchingChild = [...el.children].some(ch => {
-                        const ct = (ch.innerText || ch.textContent || '').trim().replace(/\\s+/g, '');
-                        return ct && tabRe.test(ct);
-                    });
-                    return !hasMatchingChild;
-                });
-
-                const scoreCand = (el) => {
-                    const r = el.getBoundingClientRect();
-                    let s = 0;
-                    const p = el.parentElement;
-                    const gp = p ? p.parentElement : null;
-                    if (p && (p.innerText || '').includes('相关推荐')) s += 10;
-                    if (gp && (gp.innerText || '').includes('相关推荐')) s += 6;
-                    const vw = window.innerWidth || 1280;
-                    const vh = window.innerHeight || 720;
-                    const hdr = document.querySelector('#douyin-header, header');
-                    const hdrBottom = hdr ? Math.max(0, hdr.getBoundingClientRect().bottom || 0) : 56;
-                    if (r.left > vw * 0.40) s += 5;
-                    if (r.top > hdrBottom && r.top < vh * 0.60) s += 3;
-                    if (/\\d/.test(el.textContent || '')) s += 2;
-                    return s;
-                };
-                rawCands.sort((a, b) => scoreCand(b) - scoreCand(a));
-                const pick = rawCands[0] || null;
-                const label = pick ? (pick.innerText || pick.textContent || '').trim().replace(/\\s+/g, '') : '';
-
-                if (visLists.length) {
-                    const visItems = visLists[0].querySelectorAll('[data-e2e="comment-item"]').length;
-                    const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(visLists[0].innerText || '');
-                    if (visItems > 0 || emptyHint) {
-                        return {clicked: false, already_open: true, label, visible_comment_count: visItems};
-                    }
-                }
-                if (!pick) return {clicked: false, reason: 'tab_not_found'};
-                const pr = pick.getBoundingClientRect();
-                pick.click();
-                return {
-                    clicked: true,
-                    label,
-                    x: Math.round((pr.left + pr.width / 2) * 10) / 10,
-                    y: Math.round((pr.top + pr.height / 2) * 10) / 10,
-                };
-            })()""") or {"clicked": False, "reason": "tab_not_found"}
+            res = _call_js_asset_retry(
+                cdp,
+                "locator.js",
+                args={"action": "note_click_comment_tab", "mode": "read"},
+                prefer_eval_for_stub=True,
+            ) or {"clicked": False, "reason": "tab_not_found"}
         except Exception as e:
             if cdpmod.is_transient_nav_error(e):
                 time.sleep(0.25)
@@ -382,17 +204,12 @@ def _open_note_comments_tab(
             cdp.pump_events(0.25)
             net.collect(cdp)
             try:
-                vis_count = _eval_js_retry(cdp, """(() => {
-                    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].filter(el => {
-                        const r = el.getBoundingClientRect();
-                        const cs = getComputedStyle(el);
-                        return r.width > 100 && r.height > 100 && cs.display !== 'none' && cs.visibility !== 'hidden';
-                    });
-                    if (!lists.length) return -1;
-                    const items = lists[0].querySelectorAll('[data-e2e="comment-item"]').length;
-                    const empty = /暂时没有更多评论|暂无评论|抢首评|关闭评论|限制评论/.test(lists[0].innerText || '');
-                    return items > 0 ? items : (empty ? 0 : -1);
-                })()""")
+                vis_count = _call_js_asset_retry(
+                    cdp,
+                    "media_probe.js",
+                    args={"action": "comment_list_ready", "min_w": 100, "min_h": 100, "count_mode": True, "include_restricted": True},
+                    prefer_eval_for_stub=True,
+                )
             except Exception:
                 vis_count = -1
             if isinstance(vis_count, int) and vis_count >= 0:
@@ -446,13 +263,12 @@ def _read_note_on_page(
     while time.time() < deadline and not budget.expired():
         cdp.pump_events(0.25)
         net.drain(cdp)
-        probe = cdp.eval_js("""(() => {
-            const url = location.href || '';
-            const pc = document.querySelector('[data-e2e="player-container"]');
-            const hasImg = pc ? [...pc.querySelectorAll('img')].some(i => i.naturalWidth > 100) : false;
-            const hasCtrl = pc ? Boolean(pc.querySelector('xg-icon.xgplayer-play')) : false;
-            return {url, hasImg, hasCtrl};
-        })()""") or {}
+        probe = call_js_asset(
+            cdp,
+            "media_probe.js",
+            args={"action": "note_hydrate"},
+            prefer_eval_for_stub=True,
+        ) or {}
         cur_u = probe.get("url") or ""
         uk = infer_url_kind(cur_u)
         if uk in ("article", "video"):

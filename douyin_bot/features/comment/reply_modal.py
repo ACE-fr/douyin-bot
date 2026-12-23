@@ -5,8 +5,9 @@ universal Slate/Lexical/ARIA/Draft composer probing, strict occlusion checks,
 visible comment-list scrolling, and sub-reply modal/inline workflows.
 
 Invariants:
-  - ZERO `eval_js(f"...")` string interpolation (all parameterized JS uses static
-    anonymous functions via `call_js_fn(cdp, fn, args={...})` or `call_js_file`).
+  - ZERO interpolated JS evaluation strings (all browser JS lives in
+    `douyin_bot/js/{fiber_reader,locator,composer,media_probe,page_probe}.js`
+    and executes via structured JSON args).
   - ZERO Draft.js hard-locks (universally detects Slate / ByteDance editor-kit /
     Lexical / ARIA textbox / contenteditable / textarea / legacy Draft.js).
   - ZERO hardcoded 1280x720 coordinate thresholds (uses relative viewport ratios).
@@ -16,6 +17,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from douyin_bot.js import call_js_asset
 from douyin_bot.runtime import config, interact, safety
 from douyin_bot.runtime.cdp import CDPClient
 from .helpers import (
@@ -26,7 +28,6 @@ from .helpers import (
     CommentNetworkCapture,
     _comment_text_matches,
     _merge_xhr_and_dom_comments,
-    call_js_fn,
     check_three_signals,
     compute_safe_click_point,
     evaluate_comment_restriction,
@@ -36,861 +37,14 @@ from .helpers import (
     select_reply_target_comment,
 )
 
-# ---------------------------------------------------------------------------
-# Static Pure Anonymous JS Functions (Zero Interpolation, Zero Draft Hard-Lock)
-# ---------------------------------------------------------------------------
 
-_CHECK_RESTRICTION_DOM_FN = """(function() {
-    "use strict";
-    const restrictRe = /作者已关闭评论|评论已关闭|已关闭评论|评论功能已关闭|仅互关朋友可评论|仅好友可评论|仅作者关注的人可评论|仅互关可评论|仅朋友可评论|作者限制评论|作者已限制评论|作者设置了评论权限|由于作者隐私设置[，, ]*无法评论|当前作品暂不支持评论|暂不支持评论|暂不可评论|暂时无法评论/;
-    const vis = (el) => {
-        if (!el) return false;
-        const cs = getComputedStyle(el);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 10 && r.height > 10;
-    };
-    let matchedText = '';
-    let inputDisabled = false;
-    let disabledText = '';
-    let panelNotice = '';
-
-    const inputBoxes = [...document.querySelectorAll('#comment-input-container, .comment-input-container, .comment-input-inner-container')].filter(vis);
-    for (const box of inputBoxes) {
-        const txt = String(box.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
-        const m = txt.match(restrictRe);
-        if (m) {
-            matchedText = m[0];
-            disabledText = txt;
-        }
-        const cls = String(box.className || '');
-        const cs = getComputedStyle(box);
-        const hasDisabledAttr = box.hasAttribute('disabled') || box.getAttribute('aria-disabled') === 'true' || /disabled/i.test(cls);
-        if (hasDisabledAttr || (cs.pointerEvents === 'none' && m)) {
-            inputDisabled = true;
-            if (!disabledText) disabledText = txt;
-        }
-    }
-
-    if (!matchedText) {
-        const panels = [...document.querySelectorAll('#merge-all-comment-container, [data-e2e="comment-list"]')].filter(vis);
-        for (const p of panels) {
-            const clone = p.cloneNode(true);
-            clone.querySelectorAll('[data-e2e="comment-item"]').forEach(n => n.remove());
-            const txt = String(clone.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 600);
-            const m = txt.match(restrictRe);
-            if (m) {
-                matchedText = m[0];
-                panelNotice = txt.slice(0, 160);
-                break;
-            }
-        }
-    }
-
-    return {
-        matched_text: matchedText,
-        input_disabled: inputDisabled,
-        disabled_text: disabledText,
-        panel_notice: panelNotice,
-    };
-})"""
-
-_DETECT_PAGE_TYPE_FN = """(function() {
-    "use strict";
-    const p = location.pathname || '';
-    const q = location.search || '';
-    if (p.startsWith('/article/')) return 'article';
-    if (p.startsWith('/note/') || p.startsWith('/slides/') || document.querySelector('[data-e2e="note-detail"]')) return 'note';
-    if (p.startsWith('/video/')) return 'video';
-    if (q.includes('modal_id=')) return 'modal';
-    return 'video';
-})"""
-
-_NOTE_CHECK_OPEN_FN = """(function(args) {
-    "use strict";
-    const findVisList = () => {
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-        }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-        lists.sort((a, b) => b.area - a.area);
-        return lists.length ? lists[0].el : null;
-    };
-    const list = findVisList();
-    const inputs = [...document.querySelectorAll('.comment-input-inner-container')].filter(el => {
-        const r = el.getBoundingClientRect();
-        const cs = getComputedStyle(el);
-        return cs.display !== 'none' && cs.visibility !== 'hidden'
-            && r.width >= args.min_w && r.height >= args.min_h && r.height <= args.max_h;
-    });
-    if (args.count_items) {
-        if (!list || !inputs.length) return -1;
-        const items = list.querySelectorAll('[data-e2e="comment-item"]').length;
-        const empty = /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
-        return items > 0 ? items : (empty ? 0 : -1);
-    }
-    return {has_list: Boolean(list), has_input: inputs.length > 0};
-})"""
-
-_NOTE_CLICK_COMMENT_TAB_FN = """(function() {
-    "use strict";
-    const vw = Math.max(1, window.innerWidth || 1280);
-    const tabRe = /^评论(?:\\s*[\\(（]\\s*\\d+(?:\\.\\d+)?[万wW]?\\s*[\\)）]|\\s+\\d+(?:\\.\\d+)?[万wW]?)?$/;
-    const findIn = (root) => {
-        const raw = [...root.querySelectorAll('div,span,button')].filter(el => {
-            if (el.closest('#douyin-header, header, nav, [data-e2e="comment-item"]')) return false;
-            if (el.children.length > 2) return false;
-            const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-            if (!tabRe.test(t)) return false;
-            const cs = getComputedStyle(el);
-            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 10 && r.height > 10;
-        });
-        return raw.filter(el => !raw.some(other => other !== el && el.contains(other)));
-    };
-    const noteRoot = document.querySelector('[data-e2e="note-detail"]');
-    let cands = noteRoot ? findIn(noteRoot) : [];
-    if (!cands.length) cands = findIn(document);
-    if (!cands.length) return {clicked: false, reason: 'comment_tab_not_found'};
-    const score = (el) => {
-        let s = 0;
-        const r = el.getBoundingClientRect();
-        if (r.left > vw * 0.55) s += 4;
-        else if (r.left > vw * 0.40) s += 2;
-        const p = el.parentElement;
-        const gp = p ? p.parentElement : null;
-        if ((p && (p.innerText || '').includes('相关推荐')) || (gp && (gp.innerText || '').includes('相关推荐'))) s += 8;
-        if (el.children.length === 0) s += 1;
-        return s;
-    };
-    cands.sort((a, b) => score(b) - score(a));
-    const pick = cands[0];
-    const r = pick.getBoundingClientRect();
-    pick.click();
-    return {
-        clicked: true,
-        label: (pick.textContent || '').replace(/\\s+/g, ' ').trim(),
-        rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
-    };
-})"""
-
-_MODAL_OPEN_DRAWER_FN = """(function(args) {
-    "use strict";
-    const active = document.querySelector('[data-e2e="feed-active-video"]') || document;
-    const inputs = [...active.querySelectorAll('#merge-all-comment-container .comment-input-inner-container')].filter(el => {
-        const r = el.getBoundingClientRect();
-        return r.width >= args.min_w && r.height >= args.min_h && r.height <= args.max_h;
-    });
-    if (inputs.length) return {already: true};
-    const icon = active.querySelector('[data-e2e="feed-comment-icon"]');
-    if (!icon) return {already: false, clicked: false};
-    icon.click();
-    return {already: false, clicked: true};
-})"""
-
-_CHECK_LIST_HYDRATED_FN = """(function() {
-    "use strict";
-    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-        const r = el.getBoundingClientRect();
-        const cs = getComputedStyle(el);
-        return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-    }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-    lists.sort((a, b) => b.area - a.area);
-    const list = lists.length ? lists[0].el : null;
-    if (!list) return false;
-    const items = list.querySelectorAll('[data-e2e="comment-item"]').length;
-    const empty = /暂时没有更多评论|暂无评论|抢首评/.test(list.innerText || '');
-    return items > 0 || empty;
-})"""
-
-_READ_COMMENTS_DOM_FN = """(function(args) {
-    "use strict";
-    const limit = Number(args.limit) || 30;
-    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-        const r = el.getBoundingClientRect();
-        const cs = getComputedStyle(el);
-        return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-    }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-    lists.sort((a, b) => b.area - a.area);
-    const list = lists.length ? lists[0].el : null;
-    let headerCount = null;
-    for (const el of document.querySelectorAll('div,span')) {
-        if (el.children.length > 0) continue;
-        const t = (el.textContent || '').trim();
-        const m = t.match(/^(?:全部)?评论\\s*[\\(（]?(\\d+)[\\)）]?$/);
-        if (m) {
-            const r = el.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
-                headerCount = parseInt(m[1], 10);
-                break;
-            }
-        }
-    }
-    if (!list) {
-        return {found_visible_list: false, total_dom_items: 0, empty_hint: false, header_count: headerCount, items: []};
-    }
-    const txtAll = list.innerText || '';
-    const emptyHint = /暂时没有更多评论|暂无评论|抢首评/.test(txtAll);
-    const allItems = [...list.querySelectorAll('[data-e2e="comment-item"]')];
-    const topItems = allItems.filter(it => {
-        if (it.closest('.comment-input-container, .comment-input-inner-container')) return false;
-        if (it.querySelector('[contenteditable="true"], textarea, input')) return false;
-        let p = it.parentElement;
-        while (p && p !== list) {
-            if (p.getAttribute('data-e2e') === 'comment-item') return false;
-            p = p.parentElement;
-        }
-        return true;
-    });
-    const items = [];
-    for (const it of topItems.slice(0, limit)) {
-        let fiberAuthor = '';
-        let fiberCid = '';
-        let fiberText = '';
-        try {
-            const ownPs = [...it.querySelectorAll('p')].filter(p => p.closest('[data-e2e="comment-item"]') === it && p.querySelector('svg[viewBox="0 0 20 20"]'));
-            const probe = ownPs[0] || it;
-            const fk = Object.keys(probe).find(k => k.startsWith('__reactFiber'));
-            let f = fk ? probe[fk] : null;
-            for (let d = 0; d < 16 && f; d++, f = f.return) {
-                const pr = f.memoizedProps || {};
-                const ci = pr.commentInfo || pr.comment || pr.data;
-                if (ci && typeof ci === 'object' && (ci.cid || ci.comment_id)) {
-                    fiberCid = String(ci.cid || ci.comment_id || '');
-                    fiberAuthor = String((ci.user && ci.user.nickname) || ci.nickname || '').trim().slice(0, 60);
-                    fiberText = String(ci.text || '').trim().slice(0, 300);
-                    break;
-                }
-            }
-        } catch (_) {}
-        let anchorAuthor = '';
-        if (!fiberAuthor) {
-            const aNodes = [...it.querySelectorAll('a[href*="/user/"]')].filter(a => a.closest('[data-e2e="comment-item"]') === it);
-            for (const a of aNodes) {
-                const at = String(a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim();
-                if (at && !at.startsWith('@')) {
-                    anchorAuthor = at.slice(0, 60);
-                    break;
-                }
-            }
-        }
-        const clone = it.cloneNode(true);
-        clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
-        const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-        const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多|收起|留下你的精彩评论吧)$/.test(l));
-        if (!cleaned.length && !fiberAuthor) continue;
-        const author = fiberAuthor || anchorAuthor || (cleaned[0] || '').slice(0, 60);
-        const rest = fiberText || (cleaned.slice(1).join(' ') || cleaned[0] || '').slice(0, 300);
-        const rawText = cleaned.join(' ').slice(0, 360);
-        items.push({author, text: rest, raw_text: rawText, cid: fiberCid, source: fiberCid ? 'dom_fiber' : 'dom'});
-    }
-    return {
-        found_visible_list: true,
-        total_dom_items: topItems.length,
-        empty_hint: emptyHint,
-        header_count: headerCount,
-        items,
-    };
-})"""
-
-_COLLECT_INPUT_CANDIDATES_FN = """(function() {
-    "use strict";
-    const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
-    const nodes = [...document.querySelectorAll('.comment-input-inner-container')];
-    const out = nodes.map((el, idx) => {
-        const cs = getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        const feedActive = el.closest('[data-e2e="feed-active-video"]');
-        const mergeAll = el.closest('#merge-all-comment-container');
-        const inputId = el.closest('#comment-input-container');
-        const inputCls = el.closest('.comment-input-container');
-        const rightCt = el.querySelector('.commentInput-right-ct');
-        const rr = rightCt ? rightCt.getBoundingClientRect() : null;
-        return {
-            idx,
-            in_feed_active_merge: Boolean(feedActive && mergeAll && feedActive.contains(mergeAll)),
-            feed_active_vid: feedActive ? feedActive.getAttribute('data-e2e-vid') : null,
-            in_merge_all: Boolean(mergeAll),
-            in_comment_input_id: Boolean(inputId),
-            in_comment_input_cls: Boolean(inputCls),
-            display: cs.display,
-            visibility: cs.visibility,
-            opacity: cs.opacity,
-            pointer_events: cs.pointerEvents,
-            rect: {
-                x: r.x, y: r.y, width: r.width, height: r.height,
-                top: r.top, bottom: r.bottom, left: r.left, right: r.right,
-            },
-            right_ct_rect: rr ? {
-                x: rr.x, y: rr.y, width: rr.width, height: rr.height,
-                left: rr.left, right: rr.right,
-            } : null,
-            placeholder_text: (el.innerText || '').trim().slice(0, 60),
-        };
-    });
-    return {viewport: {width: vw, height: vh}, candidates: out};
-})"""
-
-_TAG_INPUT_BY_IDX_FN = """(function(args) {
-    "use strict";
-    let el = null;
-    if (args.item_nonce && args.attr) {
-        const it = document.querySelector('[' + args.attr + '="' + args.item_nonce + '"]');
-        if (it) el = it.querySelector('.comment-input-inner-container');
-    }
-    if (!el) {
-        el = [...document.querySelectorAll('.comment-input-inner-container')][args.idx] || null;
-    }
-    if (!el || !el.setAttribute) return false;
-    el.setAttribute(args.attr, args.nonce);
-    return true;
-})"""
-
-_SCROLL_INPUT_BOX_FN = """(function(args) {
-    "use strict";
-    const el = (args.nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.nonce + '"]') : null)
-        || [...document.querySelectorAll('.comment-input-inner-container')][args.idx] || null;
-    if (!el) return false;
-    el.scrollIntoView({block: args.block || 'center', inline: 'nearest'});
-    return true;
-})"""
-
-_MEASURE_INPUT_BOX_FN = """(function(args) {
-    "use strict";
-    const el = (args.nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.nonce + '"]') : null)
-        || [...document.querySelectorAll('.comment-input-inner-container')][args.idx] || null;
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    const rightCt = el.querySelector('.commentInput-right-ct');
-    const rr = rightCt ? rightCt.getBoundingClientRect() : null;
-    return {
-        rect: {
-            x: r.x, y: r.y, width: r.width, height: r.height,
-            top: r.top, bottom: r.bottom, left: r.left, right: r.right,
-        },
-        right_ct_rect: rr ? {
-            x: rr.x, y: rr.y, width: rr.width, height: rr.height,
-            left: rr.left, right: rr.right,
-        } : null,
-    };
-})"""
-
-_OCCLUSION_INPUT_BOX_FN = """(function(args) {
-    "use strict";
-    const el = (args.nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.nonce + '"]') : null)
-        || [...document.querySelectorAll('.comment-input-inner-container')][args.idx] || null;
-    if (!el) return {ok: false, reason: 'element_disappeared'};
-    const hit = document.elementFromPoint(args.x, args.y);
-    if (!hit) return {ok: false, reason: 'no_element_at_point'};
-    const allowParent = el.closest('.comment-input-container');
-    const inside = (hit === el) || el.contains(hit) || Boolean(allowParent && hit === allowParent);
-    const inHeader = Boolean(hit.closest('#douyin-header, header'));
-    const modalAnc = hit.closest('[role="dialog"], [class*="login"], [class*="modal"], [class*="captcha"], [id*="captcha"], [id*="secsdk"]');
-    const hitText = Array.from(String((hit.innerText || '').trim())).slice(0, 80).join('');
-    const ancText = modalAnc ? Array.from(String((modalAnc.innerText || '').trim())).slice(0, 120).join('') : '';
-    const hitIsLoginOrCaptcha = !inside && /一键登录|扫码登录|验证码登录|手机号登录|安全验证|向右拖动滑块|请完成下列验证/.test(hitText + ' ' + ancText);
-    const hitId = hit.id || '';
-    const hitCls = (typeof hit.className === 'string' ? hit.className : '').slice(0, 80);
-    return {
-        ok: inside && !inHeader && !hitIsLoginOrCaptcha,
-        inside,
-        in_header: inHeader,
-        hit_is_login_or_captcha: hitIsLoginOrCaptcha,
-        hit_tag: hit.tagName,
-        hit_id: hitId,
-        hit_cls: hitCls,
-        hit_text: hitText,
-    };
-})"""
-
-# Universal rich-text composer signals probe (Live Deviation 1: Slate / editor-kit / Lexical / ARIA / contenteditable / textarea)
-_READ_COMPOSER_SIGNALS_FN = """(function(args) {
-    "use strict";
-    const el = (args.nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.nonce + '"]') : null)
-        || [...document.querySelectorAll('.comment-input-inner-container')][args.idx] || null;
-    if (!el) {
-        return {exists: false, focus_class: false, draft_mounted: false, editor_mounted: false, editor_engine: 'none', active_focused: false, draft_text: ''};
-    }
-    const container = el.closest('.comment-input-container') || el;
-    const focusClass = Boolean(
-        container.classList.contains('comment-input-container-focus')
-        || el.classList.contains('comment-input-container-focus')
-        || el.closest('.comment-input-container-focus')
-    );
-    const editorSels = [
-        '[data-slate-editor="true"][contenteditable="true"]',
-        '[data-lexical-editor="true"][contenteditable="true"]',
-        '[role="textbox"][contenteditable="true"]',
-        '.editor-kit-container[contenteditable="true"]',
-        '[contenteditable="true"]',
-        'textarea'
-    ];
-    let editor = null;
-    for (const sel of editorSels) {
-        editor = container.querySelector(sel) || el.querySelector(sel);
-        if (editor) break;
-    }
-    const detectEngine = (ed) => {
-        if (!ed) return 'none';
-        const tag = String(ed.tagName || '').toUpperCase();
-        if (tag === 'TEXTAREA' || tag === 'INPUT') return 'textarea';
-        const cls = String(typeof ed.className === 'string' ? ed.className : '');
-        if (ed.getAttribute && ed.getAttribute('data-slate-editor') === 'true') return 'slate';
-        if (cls.includes('editor-kit-container') || (ed.querySelector && ed.querySelector('.ace-line'))) return 'slate_editor_kit';
-        if (ed.getAttribute && ed.getAttribute('data-lexical-editor') === 'true') return 'lexical';
-        if (cls.includes('DraftEditor') || (ed.closest && ed.closest('.DraftEditor-root'))) return 'draftjs';
-        if (ed.getAttribute && ed.getAttribute('role') === 'textbox') return 'aria_textbox';
-        return 'contenteditable';
-    };
-    const editorEngine = detectEngine(editor);
-    const mounted = Boolean(editor);
-    const ae = document.activeElement;
-    const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
-    const draftText = editor
-        ? (String(editor.tagName || '').toUpperCase() === 'TEXTAREA' ? String(editor.value || '') : String(editor.innerText || ''))
-        : '';
-    const ctText = String(container.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-    const replyBannerMatch = ctText.match(/回复\\s*@[^\\n]{1,40}/);
-    const replyBanner = replyBannerMatch ? replyBannerMatch[0].trim() : '';
-    const inModal = Boolean(location.search && location.search.includes('modal_id='));
-    const editorRect = editor ? (() => {
-        const r = editor.getBoundingClientRect();
-        return {x: r.x, y: r.y, width: r.width, height: r.height};
-    })() : null;
-    return {
-        exists: true,
-        focus_class: focusClass,
-        draft_mounted: mounted,
-        editor_mounted: mounted,
-        editor_engine: editorEngine,
-        active_focused: activeFocused,
-        reply_banner: replyBanner,
-        in_modal: inModal,
-        draft_text: draftText,
-        active_tag: ae ? ae.tagName : '',
-        editor_rect: editorRect,
-    };
-})"""
-
-_SELECT_ALL_COMPOSER_FN = """(function(args) {
-    "use strict";
-    const el = (args.nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.nonce + '"]') : null)
-        || [...document.querySelectorAll('.comment-input-inner-container')][args.idx] || null;
-    const container = el ? (el.closest('.comment-input-container') || el) : null;
-    if (!container) return false;
-    const editorSels = [
-        '[data-slate-editor="true"][contenteditable="true"]',
-        '[data-lexical-editor="true"][contenteditable="true"]',
-        '[role="textbox"][contenteditable="true"]',
-        '.editor-kit-container[contenteditable="true"]',
-        '[contenteditable="true"]',
-        'textarea'
-    ];
-    let ed = null;
-    for (const sel of editorSels) {
-        ed = container.querySelector(sel);
-        if (ed) break;
-    }
-    if (!ed) return false;
-    ed.focus();
-    if (String(ed.tagName || '').toUpperCase() === 'TEXTAREA') {
-        ed.select();
-        return true;
-    }
-    const range = document.createRange();
-    range.selectNodeContents(ed);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-    return true;
-})"""
-
-_BLUR_ACTIVE_FN = """(function() {
-    "use strict";
-    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
-    return true;
-})"""
-
-_COLLECT_DOM_COMMENT_ITEMS_FN = """(function(args) {
-    "use strict";
-    const includeNested = Boolean(args.include_nested);
-    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-        const r = el.getBoundingClientRect();
-        const cs = getComputedStyle(el);
-        return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-    }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-    lists.sort((a, b) => b.area - a.area);
-    const list = lists.length ? lists[0].el : null;
-    if (!list) return {found_list: false, reached_end: false, items: []};
-    const listText = list.innerText || '';
-    const reachedEnd = /暂时没有更多评论|没有更多评论|暂无评论/.test(listText);
-    const allNodes = [...list.querySelectorAll('[data-e2e="comment-item"]')];
-    const items = [];
-
-    const readFiberInfo = (itemEl) => {
-        const probes = [];
-        const ownPs = [...itemEl.querySelectorAll('p')].filter(p => p.closest('[data-e2e="comment-item"]') === itemEl && p.querySelector('svg[viewBox="0 0 20 20"]'));
-        if (ownPs.length) probes.push(ownPs[0]);
-        probes.push(itemEl);
-        for (const target of probes) {
-            try {
-                const fk = Object.keys(target).find(k => k.startsWith('__reactFiber'));
-                let f = fk ? target[fk] : null;
-                for (let d = 0; d < 16 && f; d++, f = f.return) {
-                    const p = f.memoizedProps || {};
-                    const ci = p.commentInfo || p.comment || p.data;
-                    if (ci && typeof ci === 'object' && (ci.cid || ci.comment_id)) {
-                        const u = ci.user || {};
-                        const ud = ci.userDigged !== undefined ? ci.userDigged : ci.user_digged;
-                        const dc = ci.diggCount !== undefined ? ci.diggCount : ci.digg_count;
-                        return {
-                            cid: String(ci.cid || ci.comment_id || ''),
-                            author: String(u.nickname || ci.nickname || '').trim(),
-                            text: String(ci.text || '').trim().slice(0, 300),
-                            reply_id: String(ci.reply_id || ci.replyId || ''),
-                            root_comment_id: String(ci.root_comment_id || ''),
-                            is_digged: typeof p.isDigged === 'boolean' ? p.isDigged : (ud === 1 || ud === true ? true : (ud === 0 || ud === false ? false : null)),
-                            digg_count: typeof dc === 'number' ? dc : (typeof p.otherDiggCount === 'number' ? p.otherDiggCount : null),
-                        };
-                    }
-                }
-            } catch (_) {}
-        }
-        return null;
-    };
-
-    for (let i = 0; i < allNodes.length; i++) {
-        const it = allNodes[i];
-        if (it.closest('.comment-input-container, .comment-input-inner-container')) continue;
-        const isNested = Boolean(it.parentElement && it.parentElement.closest('[data-e2e="comment-item"]'));
-        if (!includeNested && isNested) continue;
-        const r = it.getBoundingClientRect();
-        const cs = getComputedStyle(it);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || r.width <= 0 || r.height <= 0) continue;
-
-        const clone = it.cloneNode(true);
-        clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(n => n.remove());
-        const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-        const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多|收起|留下你的精彩评论吧)$/.test(l));
-        const domAuthor = cleaned.length ? cleaned[0].slice(0, 60) : '';
-        const domText = cleaned.length > 1 ? cleaned.slice(1).join(' ').slice(0, 300) : (cleaned[0] || '').slice(0, 300);
-        const rawText = cleaned.join(' ').slice(0, 360);
-        const fi = readFiberInfo(it);
-
-        items.push({
-            dom_idx: i,
-            is_nested: isNested,
-            cid: (fi && fi.cid) || '',
-            author: (fi && fi.author) || domAuthor,
-            text: (fi && fi.text) || domText,
-            raw_text: rawText,
-            reply_id: (fi && fi.reply_id && fi.reply_id !== '0') ? fi.reply_id : '',
-            is_digged: fi ? fi.is_digged : null,
-            digg_count: fi ? fi.digg_count : null,
-            source: (fi && fi.cid) ? 'dom_fiber' : 'dom',
-        });
-    }
-    return {found_list: true, reached_end: reachedEnd, total_nodes: allNodes.length, items};
-})"""
-
-_TAG_VISIBLE_COMMENT_LIST_FN = """(function(args) {
-    "use strict";
-    const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-        const r = el.getBoundingClientRect();
-        const cs = getComputedStyle(el);
-        return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-    }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-    lists.sort((a, b) => b.area - a.area);
-    const list = lists.length ? lists[0].el : null;
-    if (!list) return false;
-    if (args.dom_idx !== undefined && args.dom_idx !== null) {
-        const item = [...list.querySelectorAll('[data-e2e="comment-item"]')][args.dom_idx] || null;
-        if (!item || !item.setAttribute) return false;
-        item.setAttribute(args.attr, args.nonce);
-        return true;
-    }
-    list.setAttribute(args.attr, args.nonce);
-    return true;
-})"""
-
-_SCROLLTOP_FALLBACK_FN = """(function(args) {
-    "use strict";
-    const findVisList = () => {
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-        }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-        lists.sort((a, b) => b.area - a.area);
-        return lists.length ? lists[0].el : null;
-    };
-    const visList = (args.nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.nonce + '"]') : null)
-        || findVisList();
-    let sc = null;
-    if (visList) {
-        let cur = visList;
-        while (cur && cur !== document.body && cur !== document.documentElement) {
-            const cs = getComputedStyle(cur);
-            if (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 4) {
-                sc = cur;
-                break;
-            }
-            cur = cur.parentElement;
-        }
-    }
-    if (!sc) sc = document.querySelector('.parent-route-container.route-scroll-container');
-    if (!sc) return {moved: false, top: 0, max_top: 0, found: false};
-    const before = sc.scrollTop;
-    const maxT = Math.max(0, sc.scrollHeight - sc.clientHeight);
-    if (maxT <= before + 2) {
-        return {moved: false, top: Math.round(before), max_top: Math.round(maxT), reached_edge: true, found: true};
-    }
-    sc.scrollTop = Math.min(maxT, before + Number(args.delta_y || 620));
-    sc.dispatchEvent(new Event('scroll', {bubbles: true}));
-    const after = sc.scrollTop;
-    return {
-        moved: after !== before,
-        top_before: Math.round(before),
-        top: Math.round(after),
-        max_top: Math.round(maxT),
-        reached_edge: after >= maxT - 4,
-        found: true,
-    };
-})"""
-
-_READ_THREAD_REPLIES_FN = """(function(args) {
-    "use strict";
-    const item = document.querySelector('[' + args.attr + '="' + args.item_nonce + '"]');
-    if (!item) return {exists: false, collapsed_expand_btn: false, items: []};
-    const expandBtn = item.querySelector('button.comment-reply-expand-btn');
-    const expandTxt = expandBtn ? String(expandBtn.innerText || '').trim() : '';
-    const collapsed = Boolean(expandBtn && /展开\\d+条回复|展开更多/.test(expandTxt));
-    const nested = [...item.querySelectorAll('[data-e2e="comment-item"]')].filter(n => n !== item && !n.closest('.comment-input-container, .comment-input-inner-container'));
-    const items = [];
-    for (const n of nested) {
-        const clone = n.cloneNode(true);
-        clone.querySelectorAll('.comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(x => x.remove());
-        const lines = (clone.innerText || '').split(/\\n+/).map(s => s.trim()).filter(Boolean);
-        const cleaned = lines.filter(l => !/^(分享|回复|\\.\\.\\.|展开\\d+条回复|展开更多|收起)$/.test(l));
-        if (!cleaned.length) continue;
-        items.push({
-            cid: '',
-            author: cleaned[0].slice(0, 60),
-            text: (cleaned.slice(1).join(' ') || cleaned[0]).slice(0, 300),
-            raw_text: cleaned.join(' ').slice(0, 360),
-            source: 'dom',
-        });
-    }
-    return {exists: true, collapsed_expand_btn: collapsed, items};
-})"""
-
-_TAG_REPLY_BTN_FN = """(function(args) {
-    "use strict";
-    const item = document.querySelector('[' + args.attr + '="' + args.item_nonce + '"]');
-    if (!item) return false;
-    const spans = [...item.querySelectorAll('span, div, button')].filter(el => {
-        if (el.closest('[data-e2e="comment-item"]') !== item) return false;
-        if (el.closest('.comment-input-container, .comment-input-inner-container')) return false;
-        if (el.children.length > 0) return false;
-        const t = (el.textContent || '').trim();
-        if (t !== '回复') return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 8 && r.height > 8;
-    });
-    if (!spans.length) return false;
-    const sp = spans[0];
-    const wrap = sp.parentElement;
-    const target = (wrap && wrap.closest('[data-e2e="comment-item"]') === item && wrap.querySelector('svg[viewBox="0 0 36 36"]')) ? wrap : sp;
-    target.setAttribute(args.attr, args.btn_nonce);
-    return true;
-})"""
-
-_MEASURE_TAGGED_RECT_FN = """(function(args) {
-    "use strict";
-    const el = document.querySelector('[' + args.attr + '="' + args.nonce + '"]');
-    if (!el) return null;
-    const b = el.getBoundingClientRect();
-    const rect = {x: b.x, y: b.y, width: b.width, height: b.height, top: b.top, bottom: b.bottom, left: b.left, right: b.right};
-    if (args.include_viewport) {
-        return {viewport: {width: window.innerWidth || 1280, height: window.innerHeight || 720}, rect};
-    }
-    return rect;
-})"""
-
-_SCROLL_TAGGED_EL_FN = """(function(args) {
-    "use strict";
-    const el = document.querySelector('[' + args.attr + '="' + args.nonce + '"]');
-    if (!el) return false;
-    el.scrollIntoView({block: args.block || 'center', inline: 'nearest'});
-    return true;
-})"""
-
-_PROBE_REPLY_COMPOSER_FN = """(function(args) {
-    "use strict";
-    const allowNoteMain = Boolean(args.allow_note_main);
-    const item = document.querySelector('[' + args.attr + '="' + args.item_nonce + '"]');
-    const allInputs = [...document.querySelectorAll('.comment-input-inner-container')];
-    const isVisBox = (el) => {
-        const r = el.getBoundingClientRect();
-        const cs = getComputedStyle(el);
-        return r.width >= args.min_w && r.height >= args.min_h && r.height <= args.max_h
-            && cs.display !== 'none' && cs.visibility !== 'hidden';
-    };
-    const editorSels = [
-        '[data-slate-editor="true"][contenteditable="true"]',
-        '[data-lexical-editor="true"][contenteditable="true"]',
-        '[role="textbox"][contenteditable="true"]',
-        '.editor-kit-container[contenteditable="true"]',
-        '[contenteditable="true"]',
-        'textarea'
-    ];
-    const findEditor = (container, el) => {
-        for (const sel of editorSels) {
-            const ed = container.querySelector(sel) || el.querySelector(sel);
-            if (ed) return ed;
-        }
-        return null;
-    };
-    const detectEngine = (ed) => {
-        if (!ed) return 'none';
-        const tag = String(ed.tagName || '').toUpperCase();
-        if (tag === 'TEXTAREA' || tag === 'INPUT') return 'textarea';
-        const cls = String(typeof ed.className === 'string' ? ed.className : '');
-        if (ed.getAttribute && ed.getAttribute('data-slate-editor') === 'true') return 'slate';
-        if (cls.includes('editor-kit-container') || (ed.querySelector && ed.querySelector('.ace-line'))) return 'slate_editor_kit';
-        if (ed.getAttribute && ed.getAttribute('data-lexical-editor') === 'true') return 'lexical';
-        if (cls.includes('DraftEditor') || (ed.closest && ed.closest('.DraftEditor-root'))) return 'draftjs';
-        if (ed.getAttribute && ed.getAttribute('role') === 'textbox') return 'aria_textbox';
-        return 'contenteditable';
-    };
-    const inspectBox = (el) => {
-        const container = el.closest('.comment-input-container') || el;
-        const focusClass = Boolean(
-            container.classList.contains('comment-input-container-focus')
-            || el.classList.contains('comment-input-container-focus')
-            || el.closest('.comment-input-container-focus')
-        );
-        const editor = findEditor(container, el);
-        const editorEngine = detectEngine(editor);
-        const draftMounted = Boolean(editor);
-        const ae = document.activeElement;
-        const activeFocused = Boolean(editor && ae && (ae === editor || editor.contains(ae)));
-        const phEl = container.querySelector('[class*="Placeholder"], [data-placeholder], [placeholder]')
-            || el.querySelector('[class*="Placeholder"], [data-placeholder], [placeholder]');
-        const placeholder = String(
-            (phEl ? (phEl.getAttribute('placeholder') || phEl.getAttribute('data-placeholder') || phEl.innerText) : '') || ''
-        ).replace(/\\s+/g, ' ').trim().slice(0, 80);
-        const ctText = String(container.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-        const replyBannerMatch = ctText.match(/回复\\s*@[^\\n]{1,40}/);
-        const replyBanner = replyBannerMatch ? replyBannerMatch[0].trim() : '';
-        const inModal = Boolean(location.search && location.search.includes('modal_id='));
-        const universalReady = Boolean(draftMounted && activeFocused && ['slate', 'slate_editor_kit', 'lexical', 'aria_textbox', 'textarea'].includes(editorEngine));
-        return {focusClass, draftMounted, editorEngine, activeFocused, placeholder, replyBanner, inModal, universalReady};
-    };
-
-    let box = null;
-    let mode = '';
-    if (item) {
-        const inlines = [...item.querySelectorAll('.comment-input-inner-container')].filter(isVisBox);
-        if (inlines.length) {
-            box = inlines[0];
-            mode = 'inline';
-        }
-    }
-    if (!box) {
-        for (const cand of allInputs) {
-            if (!isVisBox(cand)) continue;
-            const ct = cand.closest('.comment-input-container') || cand;
-            const ctTxt = String(ct.innerText || '').trim();
-            const candTxt = String(cand.innerText || '').trim();
-            if (/回复/.test(candTxt) || /回复\\s*@/.test(ctTxt)) {
-                box = cand;
-                mode = 'shared';
-                break;
-            }
-        }
-    }
-    if (!box && allowNoteMain) {
-        const visCands = allInputs.filter(isVisBox);
-        for (const cand of visCands) {
-            const st = inspectBox(cand);
-            if ((st.focusClass || st.replyBanner || st.inModal || st.universalReady) && st.draftMounted && st.activeFocused) {
-                box = cand;
-                mode = 'note_main';
-                break;
-            }
-        }
-    }
-    if (!box) {
-        return {mounted: false, ready: false, focus_class: false, draft_mounted: false, active_focused: false, mode: '', placeholder: ''};
-    }
-    const idx = allInputs.indexOf(box);
-    const st = inspectBox(box);
-    const effectivePlaceholder = /回复/.test(st.placeholder) ? st.placeholder : (st.replyBanner || st.placeholder);
-    const focusOk = Boolean(st.focusClass || st.replyBanner || st.inModal || st.universalReady);
-    const replyModeOk = (mode === 'inline') || /回复/.test(effectivePlaceholder) || (mode === 'note_main' && focusOk && st.draftMounted && st.activeFocused);
-    const r = box.getBoundingClientRect();
-    const rightCt = box.querySelector('.commentInput-right-ct');
-    const rr = rightCt ? rightCt.getBoundingClientRect() : null;
-    return {
-        mounted: true,
-        idx,
-        mode,
-        placeholder: effectivePlaceholder,
-        reply_banner: st.replyBanner,
-        in_modal: st.inModal,
-        editor_engine: st.editorEngine,
-        reply_mode_ok: replyModeOk,
-        focus_class: st.focusClass,
-        draft_mounted: st.draftMounted,
-        active_focused: st.activeFocused,
-        ready: Boolean(replyModeOk && focusOk && st.draftMounted && st.activeFocused),
-        rect: {x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right},
-        right_ct_rect: rr ? {x: rr.x, y: rr.y, width: rr.width, height: rr.height, left: rr.left, right: rr.right} : null,
-    };
-})"""
-
-_CHECK_INLINE_OPEN_FN = """(function(args) {
-    "use strict";
-    const it = document.querySelector('[' + args.attr + '="' + args.item_nonce + '"]');
-    if (!it) return false;
-    const box = it.querySelector('.comment-input-inner-container');
-    if (!box) return false;
-    const r = box.getBoundingClientRect();
-    return r.width >= args.min_w && (args.min_h ? r.height >= args.min_h : true);
-})"""
-
-_COUNT_ALL_DOM_COMMENTS_FN = """(function(args) {
-    "use strict";
-    const findVisList = () => {
-        const lists = [...document.querySelectorAll('[data-e2e="comment-list"]')].map(el => {
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return {el, r, cs, area: Math.max(0, r.width) * Math.max(0, r.height)};
-        }).filter(x => x.cs.display !== 'none' && x.cs.visibility !== 'hidden' && x.r.width > 50 && x.r.height > 30);
-        lists.sort((a, b) => b.area - a.area);
-        return lists.length ? lists[0].el : null;
-    };
-    const root = (args.item_nonce && args.attr ? document.querySelector('[' + args.attr + '="' + args.item_nonce + '"]') : null)
-        || findVisList();
-    if (!root) return [];
-    const nodes = [...root.querySelectorAll('[data-e2e="comment-item"]')].filter(n => !n.closest('.comment-input-container, .comment-input-inner-container'));
-    const out = [];
-    for (const n of nodes) {
-        const clone = n.cloneNode(true);
-        clone.querySelectorAll('[data-e2e="comment-item"], .comment-input-container, .comment-input-inner-container, [contenteditable="true"]').forEach(x => x.remove());
-        const txt = String(clone.innerText || '').replace(/\\s+/g, ' ').trim();
-        if (txt) out.push(txt.slice(0, 360));
-    }
-    return out;
-})"""
-
-
-def _tag_via_fn(cdp: Any, fn_decl: str, extra_args: Dict[str, Any]) -> Optional[str]:
+def _tag_via_action(cdp: Any, action: str, extra_args: Dict[str, Any]) -> Optional[str]:
     nonce = interact.make_target_nonce()
-    ok = call_js_fn(cdp, fn_decl, args={"attr": config.TARGET_TAG_ATTR, "nonce": nonce, **extra_args})
+    ok = call_js_asset(
+        cdp,
+        "locator.js",
+        args={"action": action, "attr": config.TARGET_TAG_ATTR, "nonce": nonce, **extra_args},
+    )
     return nonce if ok else None
 
 
@@ -907,7 +61,7 @@ def check_comment_restriction(
     net.collect(cdp)
     detail_info = net.get_detail_for_aweme(aweme_id)
     try:
-        raw_dom = call_js_fn(cdp, _CHECK_RESTRICTION_DOM_FN, timeout=5.0)
+        raw_dom = call_js_asset(cdp, "locator.js", args={"action": "comment_restriction_dom"}, timeout=5.0)
     except Exception:
         raw_dom = None
     dom_res = raw_dom if isinstance(raw_dom, dict) else {}
@@ -926,7 +80,7 @@ def read_and_stop_playback(cdp: CDPClient) -> Dict[str, Any]:
 def detect_page_type(cdp: CDPClient, detail_info: Optional[Dict[str, Any]] = None) -> str:
     if isinstance(detail_info, dict) and detail_info.get("aweme_type") == 163:
         return "article"
-    res = call_js_fn(cdp, _DETECT_PAGE_TYPE_FN)
+    res = call_js_asset(cdp, "locator.js", args={"action": "comment_page_type"})
     return str(res or "video")
 
 
@@ -944,7 +98,9 @@ def expand_comment_section(
     """
     dim_args = {"min_w": INPUT_MIN_WIDTH, "min_h": INPUT_MIN_HEIGHT, "max_h": INPUT_MAX_HEIGHT}
     if page_type == "note":
-        already = call_js_fn(cdp, _NOTE_CHECK_OPEN_FN, args={**dim_args, "count_items": False}) or {}
+        already = call_js_asset(
+            cdp, "locator.js", args={"action": "note_check_open", **dim_args, "count_items": False}
+        ) or {}
         if already.get("has_list") and already.get("has_input"):
             return {"action": "note_already_open"}
 
@@ -958,10 +114,14 @@ def expand_comment_section(
         while True:
             if budget is not None:
                 budget.beat("note_comment_tab", "waiting_for_tab")
-            cur_open = call_js_fn(cdp, _NOTE_CHECK_OPEN_FN, args={**dim_args, "count_items": False}) or {}
+            cur_open = call_js_asset(
+                cdp, "locator.js", args={"action": "note_check_open", **dim_args, "count_items": False}
+            ) or {}
             if cur_open.get("has_list") and cur_open.get("has_input"):
                 return {"action": "note_already_open"}
-            click_res = call_js_fn(cdp, _NOTE_CLICK_COMMENT_TAB_FN) or {}
+            click_res = call_js_asset(
+                cdp, "locator.js", args={"action": "note_click_comment_tab", "mode": "comment"}
+            ) or {}
             if click_res.get("clicked") or time.time() >= tab_dl or (budget is not None and budget.expired()):
                 break
             cdp.pump_events(0.30)
@@ -976,7 +136,9 @@ def expand_comment_section(
                     budget.beat("note_comment_tab", "waiting_for_list")
                 cdp.pump_events(0.25)
                 net.collect(cdp)
-                vis = call_js_fn(cdp, _NOTE_CHECK_OPEN_FN, args={**dim_args, "count_items": True})
+                vis = call_js_asset(
+                    cdp, "locator.js", args={"action": "note_check_open", **dim_args, "count_items": True}
+                )
                 if isinstance(vis, int) and vis >= 0:
                     click_res["visible_items"] = vis
                     break
@@ -998,7 +160,7 @@ def expand_comment_section(
         return {"action": "note_click_comment_tab", **click_res}
 
     if page_type == "modal":
-        opened = call_js_fn(cdp, _MODAL_OPEN_DRAWER_FN, args=dim_args) or {}
+        opened = call_js_asset(cdp, "locator.js", args={"action": "modal_open_drawer", **dim_args}) or {}
         if opened.get("clicked"):
             cdp.pump_events(1.5)
             net.collect(cdp)
@@ -1006,7 +168,8 @@ def expand_comment_section(
 
     cdp.pump_events(0.8)
     net.collect(cdp)
-    hydrated = call_js_fn(cdp, _CHECK_LIST_HYDRATED_FN)
+    hydrated_args = {"action": "comment_list_ready", "min_w": 50, "min_h": 30}
+    hydrated = call_js_asset(cdp, "media_probe.js", args=hydrated_args)
     scrolled_for_load = False
     if not hydrated:
         sc_res = interact.scroll_to_comment_section(cdp)
@@ -1015,7 +178,7 @@ def expand_comment_section(
         while time.time() < dl:
             cdp.pump_events(0.25)
             net.collect(cdp)
-            if call_js_fn(cdp, _CHECK_LIST_HYDRATED_FN):
+            if call_js_asset(cdp, "media_probe.js", args=hydrated_args):
                 break
     return {"action": f"{page_type}_comment_section", "scrolled_for_load": scrolled_for_load}
 
@@ -1026,9 +189,13 @@ def read_comments_snapshot(
     aweme_id: str,
     limit: int = 30,
 ) -> Dict[str, Any]:
-    """Read comments from both passive /comment/list/ XHR and visible [data-e2e='comment-list'] DOM."""
+    """Read comments from both passive /comment/list/ XHR and visible [data-e2e='comment-list'] DOM+Fiber."""
     net.collect(cdp)
-    dom_res = call_js_fn(cdp, _READ_COMMENTS_DOM_FN, args={"limit": int(limit)}) or {}
+    dom_res = call_js_asset(
+        cdp,
+        "fiber_reader.js",
+        args={"action": "read_dom_comments", "mode": "snapshot", "limit": int(limit)},
+    ) or {}
 
     xhr_comments: List[Dict[str, Any]] = []
     seen_cids = set()
@@ -1088,7 +255,7 @@ def read_comments_snapshot(
 
 
 def collect_comment_input_candidates(cdp: CDPClient) -> Tuple[List[Dict[str, Any]], Dict[str, float]]:
-    data = call_js_fn(cdp, _COLLECT_INPUT_CANDIDATES_FN) or {}
+    data = call_js_asset(cdp, "locator.js", args={"action": "collect_input_candidates"}) or {}
     return data.get("candidates") or [], data.get("viewport") or {"width": 1280.0, "height": 720.0}
 
 
@@ -1110,30 +277,31 @@ def locate_and_prepare_input_box(
 
     idx = int(selected["idx"])
     rect_before = selected["rect"]
-    target_nonce = _tag_via_fn(cdp, _TAG_INPUT_BY_IDX_FN, {"idx": idx})
+    target_nonce = _tag_via_action(cdp, "tag_input_by_idx", {"idx": idx})
     scrolled = False
     if needs_scroll_into_view(rect_before, viewport):
-        call_js_fn(
+        call_js_asset(
             cdp,
-            _SCROLL_INPUT_BOX_FN,
-            args={"attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": idx, "block": "center"},
+            "locator.js",
+            args={"action": "scroll_input_box", "attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": idx, "block": "center"},
         )
         scrolled = True
         time.sleep(0.30)
 
     def _measure_and_check_occlusion() -> Dict[str, Any]:
-        info = call_js_fn(
+        info = call_js_asset(
             cdp,
-            _MEASURE_INPUT_BOX_FN,
-            args={"attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": idx},
+            "locator.js",
+            args={"action": "measure_input_box", "attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": idx},
         )
         if not info:
             return {"missing": True}
         pt = compute_safe_click_point(info["rect"], info.get("right_ct_rect"))
-        occ = call_js_fn(
+        occ = call_js_asset(
             cdp,
-            _OCCLUSION_INPUT_BOX_FN,
+            "locator.js",
             args={
+                "action": "occlusion_input_box",
                 "attr": config.TARGET_TAG_ATTR,
                 "nonce": target_nonce,
                 "idx": idx,
@@ -1151,10 +319,10 @@ def locate_and_prepare_input_box(
     if not (measured.get("occlusion") or {}).get("ok") and (measured.get("occlusion") or {}).get("in_header"):
         comp = interact.compensate_header_occlusion(cdp, nonce=target_nonce)
         if not comp.get("adjusted"):
-            call_js_fn(
+            call_js_asset(
                 cdp,
-                _SCROLL_INPUT_BOX_FN,
-                args={"attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": idx, "block": "end"},
+                "locator.js",
+                args={"action": "scroll_input_box", "attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": idx, "block": "end"},
             )
             time.sleep(0.30)
         scrolled = True
@@ -1180,11 +348,11 @@ def locate_and_prepare_input_box(
 
 
 def read_draft_signals(cdp: CDPClient, idx: int, target_nonce: Optional[str] = None) -> Dict[str, Any]:
-    """Read universal composer mount/focus/text signals (Slate/editor-kit/Lexical/ARIA/contenteditable/Draft)."""
-    raw = call_js_fn(
+    """Read universal composer mount/focus/text signals via shared douyin_bot/js/composer.js."""
+    raw = call_js_asset(
         cdp,
-        _READ_COMPOSER_SIGNALS_FN,
-        args={"attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": int(idx)},
+        "composer.js",
+        args={"action": "read_comment_signals", "attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": int(idx)},
     )
     if isinstance(raw, dict):
         return raw
@@ -1275,10 +443,10 @@ def clear_draft_editor(cdp: CDPClient, idx: int, target_nonce: Optional[str] = N
         time.sleep(0.15)
         state2 = read_draft_signals(cdp, idx, target_nonce=target_nonce)
         if normalize_comment_text(state2.get("draft_text") or ""):
-            call_js_fn(
+            call_js_asset(
                 cdp,
-                _SELECT_ALL_COMPOSER_FN,
-                args={"attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": int(idx)},
+                "composer.js",
+                args={"action": "select_all_comment", "attr": config.TARGET_TAG_ATTR, "nonce": target_nonce, "idx": int(idx)},
             )
             time.sleep(0.05)
             cdp.dispatch_key("Backspace", "Backspace", 8)
@@ -1286,7 +454,7 @@ def clear_draft_editor(cdp: CDPClient, idx: int, target_nonce: Optional[str] = N
     after = read_draft_signals(cdp, idx, target_nonce=target_nonce)
     cleared = normalize_comment_text(after.get("draft_text") or "") == ""
     try:
-        call_js_fn(cdp, _BLUR_ACTIVE_FN)
+        call_js_asset(cdp, "page_probe.js", args={"action": "blur_active"})
     except Exception:
         pass
     return cleared
@@ -1300,7 +468,11 @@ def collect_dom_comment_items_with_meta(
     cdp: CDPClient,
     include_nested: bool = True,
 ) -> Dict[str, Any]:
-    raw = call_js_fn(cdp, _COLLECT_DOM_COMMENT_ITEMS_FN, args={"include_nested": bool(include_nested)})
+    raw = call_js_asset(
+        cdp,
+        "fiber_reader.js",
+        args={"action": "read_dom_comments", "mode": "collect", "include_nested": bool(include_nested)},
+    )
     return raw if isinstance(raw, dict) else {"found_list": False, "reached_end": False, "items": []}
 
 
@@ -1369,7 +541,7 @@ def scroll_visible_comment_list(
     delta_y: int = 620,
 ) -> Dict[str, Any]:
     """Scroll exact visible [data-e2e='comment-list'] container with wheel + scrollTop+Event('scroll') fallback."""
-    list_nonce = _tag_via_fn(cdp, _TAG_VISIBLE_COMMENT_LIST_FN, {})
+    list_nonce = _tag_via_action(cdp, "tag_visible_comment_list", {})
     try:
         sel = f'[{config.TARGET_TAG_ATTR}="{list_nonce}"]' if list_nonce else '[data-e2e="comment-list"]'
         sres = interact.human_scroll(cdp, delta_y=delta_y, target_selector=sel)
@@ -1377,10 +549,10 @@ def scroll_visible_comment_list(
             sres = {"moved": False, "reached_edge": False}
         if not sres.get("moved"):
             try:
-                fb = call_js_fn(
+                fb = call_js_asset(
                     cdp,
-                    _SCROLLTOP_FALLBACK_FN,
-                    args={"attr": config.TARGET_TAG_ATTR, "nonce": list_nonce, "delta_y": int(delta_y)},
+                    "locator.js",
+                    args={"action": "scrolltop_fallback", "attr": config.TARGET_TAG_ATTR, "nonce": list_nonce, "delta_y": int(delta_y)},
                 )
             except Exception:
                 fb = None
@@ -1469,7 +641,7 @@ def scroll_and_find_comment_item(
 
         if matched is not None:
             dom_idx = int(matched["dom_idx"])
-            item_nonce = _tag_via_fn(cdp, _TAG_VISIBLE_COMMENT_LIST_FN, {"dom_idx": dom_idx})
+            item_nonce = _tag_via_action(cdp, "tag_visible_comment_list", {"dom_idx": dom_idx})
             if item_nonce:
                 return {
                     "found": True,
@@ -1524,10 +696,10 @@ def read_thread_replies_for_item(
     """Read existing sub-replies belonging specifically to the target comment thread (for scoped dedupe)."""
     net.collect(cdp)
     xhr_replies = net.get_replies_for_cid(target_cid) if target_cid else []
-    raw = call_js_fn(
+    raw = call_js_asset(
         cdp,
-        _READ_THREAD_REPLIES_FN,
-        args={"attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce},
+        "locator.js",
+        args={"action": "read_thread_replies", "attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce},
     )
     dom_info = raw if isinstance(raw, dict) else {"exists": False, "collapsed_expand_btn": False, "items": []}
     dom_items = dom_info.get("items") or []
@@ -1548,18 +720,18 @@ def locate_and_prepare_reply_button(
 ) -> Dict[str, Any]:
     """Locate & tag the comment item's own '回复' button, scroll into view, check occlusion + header comp."""
     btn_nonce = interact.make_target_nonce()
-    ok = call_js_fn(
+    ok = call_js_asset(
         cdp,
-        _TAG_REPLY_BTN_FN,
-        args={"attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce, "btn_nonce": btn_nonce},
+        "locator.js",
+        args={"action": "tag_reply_btn", "attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce, "btn_nonce": btn_nonce},
     )
     if not ok:
         return {"found": False, "reason": "reply_button_not_found_in_comment_item"}
 
-    rect_info = call_js_fn(
+    rect_info = call_js_asset(
         cdp,
-        _MEASURE_TAGGED_RECT_FN,
-        args={"attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "include_viewport": True},
+        "locator.js",
+        args={"action": "measure_tagged_rect", "attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "include_viewport": True},
     )
     if not isinstance(rect_info, dict) or not rect_info.get("rect"):
         interact.clear_element_tag(cdp, btn_nonce)
@@ -1569,15 +741,19 @@ def locate_and_prepare_reply_button(
     rect_before = rect_info["rect"]
     scrolled = False
     if needs_scroll_into_view(rect_before, vp):
-        call_js_fn(cdp, _SCROLL_TAGGED_EL_FN, args={"attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "block": "center"})
+        call_js_asset(
+            cdp,
+            "locator.js",
+            args={"action": "scroll_tagged_el", "attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "block": "center"},
+        )
         scrolled = True
         time.sleep(0.30)
 
     def _measure_and_occ() -> Dict[str, Any]:
-        r = call_js_fn(
+        r = call_js_asset(
             cdp,
-            _MEASURE_TAGGED_RECT_FN,
-            args={"attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "include_viewport": False},
+            "locator.js",
+            args={"action": "measure_tagged_rect", "attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "include_viewport": False},
         )
         if not isinstance(r, dict) or r.get("width", 0) <= 0 or r.get("height", 0) <= 0:
             return {"missing": True}
@@ -1595,12 +771,20 @@ def locate_and_prepare_reply_button(
         if occ_cur.get("in_header"):
             comp = interact.compensate_header_occlusion(cdp, nonce=btn_nonce)
             if not comp.get("adjusted"):
-                call_js_fn(cdp, _SCROLL_TAGGED_EL_FN, args={"attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "block": "end"})
+                call_js_asset(
+                    cdp,
+                    "locator.js",
+                    args={"action": "scroll_tagged_el", "attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "block": "end"},
+                )
                 time.sleep(0.30)
             scrolled = True
             m = _measure_and_occ()
         elif not scrolled:
-            call_js_fn(cdp, _SCROLL_TAGGED_EL_FN, args={"attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "block": "center"})
+            call_js_asset(
+                cdp,
+                "locator.js",
+                args={"action": "scroll_tagged_el", "attr": config.TARGET_TAG_ATTR, "nonce": btn_nonce, "block": "center"},
+            )
             time.sleep(0.30)
             scrolled = True
             m = _measure_and_occ()
@@ -1631,12 +815,12 @@ def click_reply_and_wait_composer(
 ) -> Dict[str, Any]:
     """
     Click the comment's '回复' button and wait for the reply composer (3-priority: inline / shared / note_main)
-    with universal Slate/editor-kit/Lexical/ARIA/Draft support.
+    with universal Slate/editor-kit/Lexical/ARIA/Draft support via douyin_bot/js/composer.js.
     """
     t0 = time.time()
     cdp.bring_to_front()
     try:
-        call_js_fn(cdp, _BLUR_ACTIVE_FN)
+        call_js_asset(cdp, "page_probe.js", args={"action": "blur_active"})
     except Exception:
         pass
     time.sleep(0.08)
@@ -1648,10 +832,11 @@ def click_reply_and_wait_composer(
     last_probe: Dict[str, Any] = {}
     while time.time() < dl:
         time.sleep(0.12)
-        raw = call_js_fn(
+        raw = call_js_asset(
             cdp,
-            _PROBE_REPLY_COMPOSER_FN,
+            "composer.js",
             args={
+                "action": "probe_reply_composer",
                 "attr": config.TARGET_TAG_ATTR,
                 "item_nonce": item_nonce,
                 "allow_note_main": allow_note_main,
@@ -1667,10 +852,10 @@ def click_reply_and_wait_composer(
                 cdp.human_click(pt_in["x"], pt_in["y"])
             if raw.get("ready"):
                 idx = int(raw["idx"])
-                tag_args = {"idx": idx}
+                tag_args: Dict[str, Any] = {"idx": idx}
                 if raw.get("mode") == "inline":
                     tag_args["item_nonce"] = item_nonce
-                in_nonce = _tag_via_fn(cdp, _TAG_INPUT_BY_IDX_FN, tag_args)
+                in_nonce = _tag_via_action(cdp, "tag_input_by_idx", tag_args)
                 return {
                     **raw,
                     "target_nonce": in_nonce,
@@ -1711,17 +896,17 @@ def close_reply_composer_cleanly(
     closed = True
     if item_nonce and reply_mode != "note_main":
         still_open = bool(
-            call_js_fn(
+            call_js_asset(
                 cdp,
-                _CHECK_INLINE_OPEN_FN,
-                args={"attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce, "min_w": INPUT_MIN_WIDTH, "min_h": INPUT_MIN_HEIGHT},
+                "locator.js",
+                args={"action": "check_inline_open", "attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce, "min_w": INPUT_MIN_WIDTH, "min_h": INPUT_MIN_HEIGHT},
             )
         )
         if still_open and reply_btn_nonce:
-            btn_rect = call_js_fn(
+            btn_rect = call_js_asset(
                 cdp,
-                _MEASURE_TAGGED_RECT_FN,
-                args={"attr": config.TARGET_TAG_ATTR, "nonce": reply_btn_nonce, "include_viewport": False},
+                "locator.js",
+                args={"action": "measure_tagged_rect", "attr": config.TARGET_TAG_ATTR, "nonce": reply_btn_nonce, "include_viewport": False},
             )
             if isinstance(btn_rect, dict) and btn_rect.get("width", 0) > 8 and btn_rect.get("height", 0) > 8:
                 bx = float(btn_rect["x"]) + float(btn_rect["width"]) / 2.0
@@ -1731,10 +916,10 @@ def close_reply_composer_cleanly(
                     cdp.human_click(bx, by)
                     time.sleep(0.15)
             still_open = bool(
-                call_js_fn(
+                call_js_asset(
                     cdp,
-                    _CHECK_INLINE_OPEN_FN,
-                    args={"attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce, "min_w": INPUT_MIN_WIDTH, "min_h": 0},
+                    "locator.js",
+                    args={"action": "check_inline_open", "attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce, "min_w": INPUT_MIN_WIDTH, "min_h": 0},
                 )
             )
         closed = not still_open
@@ -1746,10 +931,10 @@ def count_matching_all_dom_comments(
     target_text: str,
     item_nonce: Optional[str] = None,
 ) -> int:
-    raw = call_js_fn(
+    raw = call_js_asset(
         cdp,
-        _COUNT_ALL_DOM_COMMENTS_FN,
-        args={"attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce or ""},
+        "locator.js",
+        args={"action": "count_all_dom_comments", "attr": config.TARGET_TAG_ATTR, "item_nonce": item_nonce or ""},
     )
     if not isinstance(raw, list):
         return 0
