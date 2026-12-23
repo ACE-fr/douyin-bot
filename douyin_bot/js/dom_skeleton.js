@@ -50,25 +50,20 @@
     "aria-selected": ARIA_TRISTATE,
     "aria-sort": ["ascending", "descending", "none", "other"]
   };
-  // Attribute-name whitelist for data-e2e*: only attributes whose known purpose is a
-  // selector/state contract may keep their value. ID-bearing attributes used by this
-  // codebase (data-e2e-aweme-id, data-e2e-vid, data-e2e-sec-uid) and ANY unknown
-  // data-e2e-* attribute are redacted unconditionally — an identifier-shaped value
-  // check alone cannot distinguish "conversation-item" from a nickname like "Alice"
-  // or an account handle like "user_123". Whitelisted values must still match the
-  // short-identifier contract (no long digit strings, no sec_uid-shaped MS4w...
-  // tokens, no free text).
+  // Attribute-name whitelist for data-e2e*: selector/state contract attributes keep
+  // lowercase-leading ASCII tokens (kebab-case, snake_case, camelCase, or single-word
+  // hooks such as "composer" / "msgInput" / "conversation-item"), while 19-digit aweme
+  // IDs on data-e2e-aweme-id / data-e2e-vid pass through for Python's deterministic
+  // synthetic ID remapping (7000000000000000001..9999) + PII gate. Unknown data-e2e-*
+  // attributes and capitalized/free-text values (e.g. "Alice") redact to [redacted].
   const SAFE_E2E_ATTRS = new Set(["data-e2e", "data-e2e-state"]);
-  // Every data-e2e / data-e2e-state value this codebase relies on is a
-  // lowercase hyphenated token (conversation-item, msg-input,
-  // video-player-is-digged, ...), so require exactly that shape: a value
-  // like "Alice", "user_123" or a single bare word is redacted even on a
-  // whitelisted attribute. Residual risk, recorded deliberately: a
-  // hyphenated lowercase nickname written into data-e2e by page code would
-  // still pass; these are selector-contract attributes and the alternative
-  // (a full registry of known values) would need syncing on every site
-  // redesign, which is what the skeleton exists to diagnose.
-  const SAFE_E2E_VALUE = /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
+  const SAFE_E2E_VALUE = /^[a-z][A-Za-z0-9_:-]{0,63}$/;
+  const E2E_AWEME_ID_ATTRS = new Set(["data-e2e-aweme-id", "data-e2e-vid"]);
+  const AWEME_19_SHAPE = /^7\d{18}$/;
+  // Safe static layout landmark IDs referenced by selectors.py; all other DOM ids are dropped.
+  const SAFE_LANDMARK_IDS = new Set([
+    "root", "douyin-header", "merge-all-comment-container", "comment-input-container"
+  ]);
   // Standard ARIA role enumeration (WAI-ARIA 1.2 concrete roles). A role value outside
   // this set is not a real role and may be page-written free text, so it is redacted.
   const SAFE_ROLES = new Set([
@@ -115,6 +110,11 @@
     "animatemotion", "mpath", "set", "metadata", "view", "cursor"
   ]);
 
+  const fallbackSelectors = Array.isArray(opts.fallback_selectors)
+    ? opts.fallback_selectors.map(String)
+    : [];
+  const allowBodyFallback = opts.allow_body_fallback !== false;
+
   const escAttr = (v) => String(v)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
@@ -131,17 +131,52 @@
     return null;
   };
 
-  // Scope first: when the check declares a scope container, search inside it so a
-  // same-named anchor elsewhere on the page cannot be captured by mistake. Only when
-  // the scope (or the selector inside it) is missing do we fall back to a global
-  // search. No <body> fallback: a missing container reports found=false and the
-  // Python side records container_not_found without writing a skeleton file.
+  // Tiered container resolution for real contract-drift diagnosis:
+  //   1. "target" (found=true): exact check selector (strictly inside scope when scope exists,
+  //      never escaping an active scope to match an unrelated element elsewhere on the page);
+  //   2. "scope"  (found=false): matched scope container when inner target selector drifted;
+  //   3. "fallback" (found=false): parent landmark selector (e.g. player-container / #root)
+  //      or bounded <body>, so a renamed primary data-e2e anchor still yields a skeleton.
   let hit = null;
-  const scopeHit = queryFirstIn(document, scopeSelectors);
-  if (scopeHit) hit = queryFirstIn(scopeHit.el, selectors);
-  if (!hit) hit = queryFirstIn(document, selectors);
+  let captureTier = null;
+  const scopeHit = scopeSelectors.length ? queryFirstIn(document, scopeSelectors) : null;
+  if (scopeHit) {
+    const inScope = queryFirstIn(scopeHit.el, selectors);
+    if (inScope) {
+      hit = inScope;
+      captureTier = "target";
+    } else {
+      hit = scopeHit;
+      captureTier = "scope";
+    }
+  } else {
+    const direct = queryFirstIn(document, selectors);
+    if (direct) {
+      hit = direct;
+      captureTier = "target";
+    }
+  }
+  if (!hit && fallbackSelectors.length) {
+    const fb = queryFirstIn(document, fallbackSelectors);
+    if (fb) {
+      hit = fb;
+      captureTier = "fallback";
+    }
+  }
+  if (!hit && allowBodyFallback && document && document.body) {
+    hit = { el: document.body, matched: "body" };
+    captureTier = "fallback";
+  }
   if (!hit) {
-    return { ok: false, found: false, matched_selector: null, node_count: 0, truncated: false, html: "" };
+    return {
+      ok: false,
+      found: false,
+      capture_tier: null,
+      matched_selector: null,
+      node_count: 0,
+      truncated: false,
+      html: ""
+    };
   }
 
   let nodeCount = 0;
@@ -154,6 +189,12 @@
       const name = String(list[i].name || "");
       const lower = name.toLowerCase();
       const value = String(list[i].value === null || list[i].value === undefined ? "" : list[i].value);
+      if (lower === "id") {
+        if (SAFE_LANDMARK_IDS.has(value)) {
+          out.push('id="' + escAttr(value) + '"');
+        }
+        continue;
+      }
       const retained = lower.startsWith("data-e2e") || lower === "role"
         || lower.startsWith("aria-") || lower === "viewbox"
         || EDITOR_ENUM_ATTRS.has(lower) || lower === "data-state";
@@ -164,9 +205,13 @@
         const outName = lower === "viewbox" ? "viewBox" : name;
         out.push(outName + '="' + SYNTHETIC_SEC_UID + '"');
       } else if (lower.startsWith("data-e2e")) {
-        const safe = SAFE_E2E_ATTRS.has(lower) && value.length <= 64
-          && SAFE_E2E_VALUE.test(value);
-        out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
+        if (E2E_AWEME_ID_ATTRS.has(lower) && AWEME_19_SHAPE.test(value)) {
+          out.push(name + '="' + value + '"');
+        } else {
+          const safe = SAFE_E2E_ATTRS.has(lower) && value.length <= 64
+            && SAFE_E2E_VALUE.test(value);
+          out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
+        }
       } else if (lower === "role") {
         const role = value.toLowerCase();
         out.push('role="' + (SAFE_ROLES.has(role) ? role : "[redacted]") + '"');
@@ -215,7 +260,8 @@
   const html = serialize(hit.el, 0);
   return {
     ok: true,
-    found: true,
+    found: captureTier === "target",
+    capture_tier: captureTier,
     matched_selector: hit.matched,
     node_count: nodeCount,
     truncated: truncated,

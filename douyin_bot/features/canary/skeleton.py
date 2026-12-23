@@ -79,6 +79,20 @@ def evidence_tier(spec: Optional[CanaryCheckSpec], result: CanaryCheckResult) ->
     return None
 
 
+_FALLBACK_SELECTORS_BY_KEY: Dict[str, Sequence[str]] = {
+    "player_autoplay_switch": ('[data-e2e="player-container"]', '[data-e2e="feed-active-video"]', "#root"),
+    "detail_video_info": ('[data-e2e="feed-active-video"]', '[data-e2e="player-container"]', "#root"),
+    "comment_list": ("#merge-all-comment-container", "#comment-input-container", '[data-e2e="feed-active-video"]', "#root"),
+    "hot_video_links": ('[data-e2e="feed-right-list-container"]', "main", "#root"),
+    "header_bar": ("#root",),
+}
+_FALLBACK_SELECTORS_BY_DOMAIN: Dict[str, Sequence[str]] = {
+    "chat": ("main", "#root"),
+    "hot": ("main", "#root"),
+    "work": ('[data-e2e="feed-active-video"]', "main", "#root"),
+}
+
+
 def capture_dom_skeletons(
     cdp: Any,
     results: Sequence[CanaryCheckResult],
@@ -89,8 +103,9 @@ def capture_dom_skeletons(
     """Capture minimal DOM skeletons for fail/degraded checks while the tab is still alive.
 
     Only called on the explicit --dump-sanitized-fixture path, so routine canary runs pay
-    zero extra cost. Checks sharing a selector_key share one capture; a probe failure is
-    recorded in the manifest metadata instead of failing the canary itself.
+    zero extra cost. Checks sharing a selector_key share one capture; when the primary
+    anchor was renamed/removed, exports the enclosing scope/landmark fallback skeleton
+    with container_found=False and capture_tier='scope'|'fallback'.
     """
     by_selector: Dict[str, Dict[str, Any]] = {}
     for result in results:
@@ -106,29 +121,41 @@ def capture_dom_skeletons(
         meta: Dict[str, Any] = {"skeleton_file": None}
         try:
             sel_spec = get_selector_spec(spec.selector_key)
+            fallbacks = list(
+                _FALLBACK_SELECTORS_BY_KEY.get(spec.selector_key)
+                or _FALLBACK_SELECTORS_BY_DOMAIN.get(spec.domain, ("#root",))
+            )
             res = cdp.call_js_file(
                 "dom_skeleton.js",
                 {
                     "selectors": list(sel_spec.selectors),
                     "scope_selectors": list(sel_spec.scope_selectors),
+                    "fallback_selectors": fallbacks,
                     "max_depth": 6,
                     "max_nodes": 300,
                 },
             ) or {}
             html = str(res.get("html") or "")
-            if html and res.get("found"):
+            container_found = bool(res.get("found"))
+            if html:
                 key = "dom_skeleton_" + re.sub(r"[^A-Za-z0-9_-]+", "_", result.check_id)
                 snapshots[key] = format_skeleton_html(html)
+                capture_tier = str(
+                    res.get("capture_tier") or ("target" if container_found else "fallback")
+                )
                 meta = {
                     "skeleton_file": f"canary_{key}.html",
                     "matched_selector": res.get("matched_selector"),
-                    "container_found": bool(res.get("found")),
+                    "container_found": container_found,
+                    "capture_tier": capture_tier,
                     "node_count": int(res.get("node_count") or 0),
                     "truncated": bool(res.get("truncated")),
                 }
-            elif not res.get("found"):
-                # Anchor renamed/removed: record it, never export a fallback <body>
-                # skeleton masquerading as the check's container.
+                if not container_found:
+                    meta["reason"] = (
+                        "scope_fallback" if capture_tier == "scope" else "landmark_fallback"
+                    )
+            elif not container_found:
                 meta["reason"] = "container_not_found"
                 meta["container_found"] = False
                 meta["matched_selector"] = res.get("matched_selector")
@@ -158,9 +185,12 @@ _NUMERIC_DETAIL_KEYS = {
     "anchors", "rows", "fallback_rows", "depth", "biz_type", "boxes",
     "items", "captured", "bottom", "safe_top", "fallback_safe_top", "count",
 }
+_BINARY_STATE_VALUES = {"active", "inactive", "unknown", "unclear"}
 _ENUM_DETAIL_VALUES = {
     "tier": {"A", "B", "C", "D", "None"},
-    "state": {"active", "inactive", "unknown", "unclear"},
+    "state": _BINARY_STATE_VALUES,
+    "xhr": _BINARY_STATE_VALUES,
+    "dom": _BINARY_STATE_VALUES,
     "via": {
         "player_e2e", "detail_share_e2e", "detail_scoped_svg_viewbox",
         "detail_scoped_zero_label", "detail_share_sibling_fallback",
@@ -170,19 +200,31 @@ _ENUM_DETAIL_VALUES = {
         "none", "textarea", "slate", "slate_editor_kit", "lexical",
         "draftjs", "aria_textbox", "contenteditable", "unknown",
     },
+    "selector": {
+        '[data-slate-editor="true"][contenteditable="true"]',
+        '[data-lexical-editor="true"][contenteditable="true"]',
+        '[role="textbox"][contenteditable="true"]',
+        '.editor-kit-container[contenteditable="true"]',
+        '.public-DraftEditor-content[contenteditable="true"]',
+        '[contenteditable="true"]',
+        '[data-slate-editor="true"]',
+        "textarea",
+    },
     "e2e_state": {
         "video-player-auto-playing", "video-player-auto-play-on",
+        "video-player-no-auto-play", "video-player-auto-play-off",
         "video-player-is-digged", "video-player-no-digged",
         "video-player-is-collected", "video-player-no-collect", "None",
     },
     "reason": {
         "signals_consistent", "degraded_tier_d_only", "all_tiers_unknown",
-        "unclear", "unknown", "None",
+        "tier_a_b_conflict", "unclear", "unknown", "None",
     },
 }
 # reason also carries tier-parameterised codes from evidence.py arbitration.
 _REASON_CODE_RE = re.compile(
-    r"^(tier_[abcd]_internal_conflict|resolved_by_tier_[abcd]_with_warnings)$"
+    r"^(?:tier_[abcd]_internal_conflict|resolved_by_tier_[abcd]_with_warnings"
+    r"|tier_a_b_conflict(?::xhr=(?:active|inactive|unknown))?)$"
 )
 # Bare (keyless) detail tokens: exact known codes only. A token containing
 # "_" or a digit is no longer treated as self-evidently a code.
@@ -194,8 +236,13 @@ _KNOWN_DETAIL_TOKENS = {
     "chat_composer_not_mounted_or_no_open_conversation",
     "no_conversation_currently_open", "left_scroller_not_found",
     "no_public_video_link_or_tab_feed_discovered_on_hot",
+    "no_sample_aweme_provided_or_discovered",
     "aweme_detail_xhr_not_captured", "autoplay_switch_absent_on_page",
     "work_unavailable_or_error_page",
+    "react_fiber_key_not_found", "props_not_found_within_depth",
+    "target_element_not_found", "element_missing", "element_keys_unreadable",
+    "fiber_not_found", "fiber_missing", "scope_not_found", "selector_missing",
+    "no_visible_comment_list",
 }
 _DETAIL_KEY_RE = re.compile(r"^[a-z_][a-z0-9_]{0,40}$")
 # Counts/measurements only: at most 6 integer digits (phone/ID strings redact).

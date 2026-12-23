@@ -784,6 +784,22 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
                 "work.xhr_aweme_detail", "work", "required", "pass",
                 "state=active,tier=B,via=player_e2e",
             ),
+            CanaryCheckResult(
+                "work.autoplay_switch_contract", "work", "degraded", "pass",
+                "e2e_state=video-player-no-auto-play,autoplay_on=False",
+            ),
+            CanaryCheckResult(
+                "chat.conversation_fiber_proto", "chat", "degraded", "degraded",
+                "react_fiber_key_not_found",
+            ),
+            CanaryCheckResult(
+                "work.safety_clear", "work", "required", "skipped",
+                "no_sample_aweme_provided_or_discovered",
+            ),
+            CanaryCheckResult(
+                "work.conflict_sample", "work", "required", "fail",
+                "reliable=False,reason=tier_a_b_conflict:xhr=inactive,dom=active,has_click_target=True",
+            ),
         ]
         manifest = build_manifest(checks, None, {}, [], [])
         text = json.dumps(manifest, ensure_ascii=False)
@@ -802,13 +818,58 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             by_id["work.action_bar_state_and_target"]["detail_code"],
             "nickname=[redacted],phone=[redacted],account=[redacted]",
         )
-        # Legitimate whitelisted detail survives intact.
+        # Legitimate whitelisted details survive intact without self-redaction.
         self.assertEqual(
             by_id["work.xhr_aweme_detail"]["detail_code"],
             "state=active,tier=B,via=player_e2e",
         )
+        self.assertEqual(
+            by_id["work.autoplay_switch_contract"]["detail_code"],
+            "e2e_state=video-player-no-auto-play,autoplay_on=False",
+        )
+        self.assertEqual(
+            by_id["chat.conversation_fiber_proto"]["detail_code"],
+            "react_fiber_key_not_found",
+        )
+        self.assertEqual(
+            by_id["work.safety_clear"]["detail_code"],
+            "no_sample_aweme_provided_or_discovered",
+        )
+        self.assertEqual(
+            by_id["work.conflict_sample"]["detail_code"],
+            "reliable=False,reason=tier_a_b_conflict:xhr=inactive,dom=active,has_click_target=True",
+        )
 
-    def test_container_not_found_writes_no_skeleton_file(self) -> None:
+    def test_renamed_anchor_exports_fallback_skeleton_with_tier_metadata(self) -> None:
+        chat_cdp = self._chat_cdp(degraded=True)
+        chat_cdp.responses["dom_skeleton.js"] = {
+            "ok": True,
+            "found": False,
+            "capture_tier": "fallback",
+            "matched_selector": "#root",
+            "node_count": 3,
+            "truncated": False,
+            "html": '<div id="root"><section data-e2e="imSessionRow"><div data-e2e="composer"></div></section></div>',
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = run_canary(
+                suite="chat", dump_sanitized_fixture=tmpdir,
+                connect_chat_fn=lambda: chat_cdp,
+            )
+            self.assertEqual(res["status"], "degraded")
+            manifest = json.loads((Path(tmpdir) / "manifest.json").read_text(encoding="utf-8"))
+            by_id = {c["check_id"]: c for c in manifest["checks"]}
+            anchor = by_id["chat.conversation_item_anchor"]
+            self.assertFalse(anchor["container_found"])
+            self.assertEqual(anchor["capture_tier"], "fallback")
+            self.assertEqual(anchor["matched_selector"], "#root")
+            self.assertEqual(anchor["reason"], "landmark_fallback")
+            self.assertTrue(anchor["skeleton_file"].endswith(".html"))
+            sk_text = (Path(tmpdir) / anchor["skeleton_file"]).read_text(encoding="utf-8")
+            self.assertIn('data-e2e="imSessionRow"', sk_text)
+            self.assertIn('data-e2e="composer"', sk_text)
+
+    def test_container_not_found_writes_no_skeleton_file_when_document_empty(self) -> None:
         chat_cdp = self._chat_cdp(degraded=True)
         chat_cdp.responses["dom_skeleton.js"] = {
             "ok": False, "found": False, "matched_selector": None,
@@ -861,7 +922,6 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             (target / "keep.txt").write_text("unrelated", encoding="utf-8")
             (target / "canary_a.json").write_text("old-a", encoding="utf-8")
             real_replace = runner_mod.os.replace
-            state = {"published": 0}
 
             def flaky_replace(src, dst):
                 # Fail only when publishing the second staged file into target root.
@@ -954,7 +1014,18 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
         self.assertEqual(format_skeleton_html(formatted), formatted)
 
     def test_node_vm_executes_dom_skeleton_sanitization(self) -> None:
+        from douyin_bot.runtime.diag import sanitize_fixture_text
+
         node = shutil.which("node")
+        if node is None:
+            cands = [Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")]
+            nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+            if nvm_dir.is_dir():
+                cands.extend(sorted(nvm_dir.glob("*/bin/node"), reverse=True))
+            for cand in cands:
+                if cand.is_file():
+                    node = str(cand)
+                    break
         if node is None:
             self.skipTest("node binary not available on host")
         js_path = str(REPO_ROOT / "douyin_bot" / "js" / "dom_skeleton.js")
@@ -979,10 +1050,18 @@ const svg = el('svg', { viewBox: '0 0 24 24' }, [
   el('use', { href: '#icon' })
 ]);
 const editor = el('div', {
+  id: 'merge-all-comment-container',
   'data-e2e': 'msg-input', contenteditable: 'true',
   'data-slate-editor': 'true', 'data-lexical-editor': 'false',
   'data-state': 'play'
 });
+const newStyleHooks = el('div', {
+  id: 'user-dom-id-99',
+  'data-e2e': 'composer',
+}, [
+  el('span', { 'data-e2e': 'msgInput' }),
+  el('span', { 'data-e2e': 'im_session_row' })
+]);
 const badEditor = el('div', {
   contenteditable: 'AliceSecret', 'data-slate-editor': 'yes-secret',
   'data-state': 'Alice Secret', 'data-e2e': 'Alice',
@@ -1004,34 +1083,41 @@ const item = el('div', {
                'data-e2e-state': 'video-player-is-digged' }),
   el('span', { role: 'AliceSecretRole' }),
   editor,
+  newStyleHooks,
   badEditor,
   secUidLabel,
   svg
 ]);
 const wrong = el('div', { 'data-e2e': 'wrong-region' });
-const scope = el('section', {}, [item]);
+const scope = el('section', { 'data-e2e': 'chat-scope' }, [item]);
 scope._q = { '[data-e2e="conversation-item"]': item };
+const rootLandmark = el('div', { id: 'root' }, [el('div', { 'data-e2e': 'new-anchor-name' })]);
 let deep = el('div', { 'data-e2e': 'leaf' });
 for (let i = 0; i < 10; i++) deep = el('div', {}, [deep]);
 const wide = el('div', {}, Array.from({ length: 400 }, () => el('span', {})));
 const documentMock = {
-  body: el('body', {}),
+  body: el('body', {}, [rootLandmark]),
   querySelector(sel) {
     if (sel === '[data-e2e="chat-scope"]') return scope;
     if (sel === '[data-e2e="conversation-item"]') return wrong;
+    if (sel === '#nope') return wrong; // outside scope trap!
+    if (sel === '#root') return rootLandmark;
     if (sel === '#deep') return deep;
     if (sel === '#wide') return wide;
     return null;
   }
 };
 const fn = vm.runInNewContext(src, { document: documentMock });
+const emptyFn = vm.runInNewContext(src, { document: { body: null, querySelector() { return null; } } });
 const out = {
   scoped: fn({ selectors: ['[data-e2e="conversation-item"]'],
                scope_selectors: ['[data-e2e="chat-scope"]'],
                max_depth: 99, max_nodes: 9999 }),
   deep: fn({ selectors: ['#deep'], max_depth: 99, max_nodes: 9999 }),
   wide: fn({ selectors: ['#wide'], max_depth: 99, max_nodes: 9999 }),
-  missing: fn({ selectors: ['#nope'], scope_selectors: ['[data-e2e="chat-scope"]'] })
+  scopeFallback: fn({ selectors: ['#nope'], scope_selectors: ['[data-e2e="chat-scope"]'] }),
+  landmarkFallback: fn({ selectors: ['#missing-anchor'], fallback_selectors: ['#root'] }),
+  emptyDoc: emptyFn({ selectors: ['#missing-anchor'], fallback_selectors: ['#root'] })
 };
 console.log(JSON.stringify(out));
 """.replace("__JS_PATH__", json.dumps(js_path)).replace("__RAW_ID__", raw_id)
@@ -1042,14 +1128,16 @@ console.log(JSON.stringify(out));
         out = json.loads(proc.stdout.strip())
         html = out["scoped"]["html"]
         self.assertTrue(out["scoped"]["found"])
+        self.assertEqual(out["scoped"]["capture_tier"], "target")
         # Scope wins over the same-named anchor elsewhere on the page.
         self.assertIn('data-e2e="conversation-item"', html)
         self.assertNotIn("wrong-region", html)
-        # Business text and free-text / id-bearing attributes never survive.
+        # Business text and free-text / dynamic id attributes never survive.
         self.assertNotIn("SECRET_BUSINESS_TEXT", html)
         self.assertNotIn("AliceSecret", html)
         self.assertNotIn("dom-id-123", html)
-        self.assertNotIn(raw_id, html)
+        self.assertNotIn("user-dom-id-99", html)
+        self.assertIn('id="merge-all-comment-container"', html)
         self.assertNotIn("secretsecuidvalue", html)
         self.assertIn('aria-label="[redacted]"', html)
         # sec_uid-shaped values become the synthetic sec_uid (surrounding free
@@ -1058,9 +1146,18 @@ console.log(JSON.stringify(out));
             'data-e2e-sec-uid="MS4wLjABAAAA_SYNTHETIC_SEC_UID"', html
         )
         self.assertIn('aria-label="MS4wLjABAAAA_SYNTHETIC_SEC_UID"', html)
-        self.assertIn('data-e2e-aweme-id="[redacted]"', html)
-        # Attribute-name whitelist: ID-bearing and unknown data-e2e-* attributes are
-        # redacted even when the value is identifier-shaped (nickname/handle shaped).
+        # 19-digit aweme IDs on data-e2e-aweme-id survive JS for deterministic Python
+        # synthetic-ID mapping, while non-19-digit IDs redact immediately.
+        self.assertIn(f'data-e2e-aweme-id="{raw_id}"', html)
+        sanitized_html, _ = sanitize_fixture_text(html)
+        self.assertNotIn(raw_id, sanitized_html)
+        self.assertIn('data-e2e-aweme-id="7000000000000000001"', sanitized_html)
+        self.assertEqual(scan_text_for_pii(sanitized_html, label="dom_skeleton.html"), [])
+        # Single-word, camelCase, and snake_case data-e2e tokens survive redesigns;
+        # capitalized proper-noun nicknames and unknown data-e2e-* attrs still redact.
+        self.assertIn('data-e2e="composer"', html)
+        self.assertIn('data-e2e="msgInput"', html)
+        self.assertIn('data-e2e="im_session_row"', html)
         self.assertNotIn("Alice", html)
         self.assertNotIn("user_123", html)
         self.assertNotIn("vidsecret123", html)
@@ -1091,25 +1188,35 @@ console.log(JSON.stringify(out));
         self.assertIn('aria-current="[redacted]"', html)
         self.assertIn('aria-current="page"', html)
         self.assertIn('aria-live="[redacted]"', html)
-        # data-e2e must be a lowercase hyphenated token; a bare nickname on a
-        # whitelisted attribute still redacts.
         self.assertIn('data-e2e="[redacted]"', html)
         # SVG subtree pruned: <svg viewBox> alone, no graphics descendants, and
-        # pruning does not count as truncation. Node count: item + name span +
-        # role span + editor + bad editor + sec-uid span + svg = 7.
+        # pruning does not count as truncation.
         for graphic in ("<path", "<g>", "<defs", "<clippath", "<use", "<symbol",
                         "<circle", "<rect"):
             self.assertNotIn(graphic, html)
         self.assertIn('<svg viewBox="0 0 24 24"></svg>', html)
-        self.assertEqual(out["scoped"]["node_count"], 7)
+        self.assertEqual(out["scoped"]["node_count"], 10)
         self.assertFalse(out["scoped"]["truncated"])
         # Hard caps hold even when the caller asks for more.
         self.assertLessEqual(out["deep"]["html"].count("<div"), 7)
         self.assertEqual(out["wide"]["node_count"], 300)
         self.assertTrue(out["wide"]["truncated"])
-        # Missing container: no body fallback skeleton.
-        self.assertFalse(out["missing"]["found"])
-        self.assertEqual(out["missing"]["html"], "")
+        # Scope fallback: missing child inside matched scope captures the scope container
+        # (and NEVER escapes scope to capture an outside '#nope' match).
+        self.assertFalse(out["scopeFallback"]["found"])
+        self.assertEqual(out["scopeFallback"]["capture_tier"], "scope")
+        self.assertEqual(out["scopeFallback"]["matched_selector"], '[data-e2e="chat-scope"]')
+        self.assertIn('data-e2e="chat-scope"', out["scopeFallback"]["html"])
+        self.assertNotIn("wrong-region", out["scopeFallback"]["html"])
+        # Landmark fallback: renamed primary anchor captures #root with new anchor visible.
+        self.assertFalse(out["landmarkFallback"]["found"])
+        self.assertEqual(out["landmarkFallback"]["capture_tier"], "fallback")
+        self.assertEqual(out["landmarkFallback"]["matched_selector"], "#root")
+        self.assertIn('id="root"', out["landmarkFallback"]["html"])
+        self.assertIn('data-e2e="new-anchor-name"', out["landmarkFallback"]["html"])
+        # Empty document with no body returns found=false, html="".
+        self.assertFalse(out["emptyDoc"]["found"])
+        self.assertEqual(out["emptyDoc"]["html"], "")
 
 
 if __name__ == "__main__":
