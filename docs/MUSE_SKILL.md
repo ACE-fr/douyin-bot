@@ -19,9 +19,9 @@
 
 1. **非交互 SSH 调用**：所有远程命令统一带 `ssh -o BatchMode=yes -o ConnectTimeout=10`，杜绝因密码/密钥交互提示挂死：
    ```bash
-   PI="<pi-user>@<pi-tailscale-ip>"
+   HOST="<linux-user>@<host-ip>"
    CTL="/opt/douyin-bot/bin/douyin-ctl.py"
-   ssh -o BatchMode=yes -o ConnectTimeout=10 "$PI" "$CTL status"
+   ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$CTL status"
    ```
 2. **Stdout 纯 JSON + Stderr 心跳契约**：
    - `stdout` 恒为严格单对象 JSON；长任务（`read`、`feed --browse`、`hotboard`、`comment`、`like`/`favorite`/`comment-like`、`share`）开启 `--heartbeat 5`，进度心跳仅写入 `stderr` 以维持 Tailscale SSH 活性。
@@ -41,7 +41,7 @@
 
 ## 2. 双轨工具配方与 CLI 速查
 
-以下示例均省略外层 `ssh -o BatchMode=yes -o ConnectTimeout=10 seestars@<pi-tailscale-ip> "/opt/seestars/bin/douyin-ctl.py ..."` 包装。
+以下示例均省略外层 `ssh -o BatchMode=yes -o ConnectTimeout=10 <linux-user>@<host-ip> "/opt/douyin-bot/bin/douyin-ctl.py ..."` 包装。
 
 ### 2.1 轨道 A：社交巡检与好友分享作品理解
 
@@ -158,13 +158,13 @@
 
 ```bash
 # 1. 在本地电脑通过 SSH 隧道启动一次性临时 wayvnc（仅绑 127.0.0.1，随机密码，15 分钟自动退出）：
-ssh -L 127.0.0.1:15900:127.0.0.1:5900 seestars@<pi-tailscale-ip> /opt/seestars/bin/vnc-qr-helper.sh
+ssh -L 127.0.0.1:15900:127.0.0.1:5900 <linux-user>@<host-ip> /opt/douyin-bot/bin/vnc-qr-helper.sh
 
 # 2. 打开本地 VNC 客户端连接（macOS）：
 open vnc://127.0.0.1:15900
 
 # 3. 手动完成扫码登录或安全验证后，在终端按 Ctrl+C 关闭临时 VNC，并恢复状态机：
-ssh -o BatchMode=yes seestars@<pi-tailscale-ip> "/opt/seestars/bin/douyin-ctl.py fsm resume human_verified"
+ssh -o BatchMode=yes <linux-user>@<host-ip> "/opt/douyin-bot/bin/douyin-ctl.py fsm resume human_verified"
 ```
 
 ---

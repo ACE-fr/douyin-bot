@@ -458,11 +458,26 @@ class TestArchGuardAndOpenSourceGovernanceFiles(unittest.TestCase):
             if tpl_path.is_file():
                 self.assertNotIn("seestars", tpl_path.read_text(encoding="utf-8"))
 
+        for sync_name in ("sync-to-pi.sh", "sync-from-pi.sh"):
+            sync_path = SCRIPTS_DIR / sync_name
+            if sync_path.is_file():
+                sync_src = sync_path.read_text(encoding="utf-8")
+                self.assertIn('PI_APP_DIR="${PI_APP_DIR:-/opt/douyin-bot}"', sync_src)
+
         # Full repository checkouts (including CI) include README.md and all governance files;
         # minimal runtime deployments synced via scripts/sync-to-pi.sh omit repo docs & live flags.
         if (REPO_ROOT / "README.md").is_file():
             flags_src = (REPO_ROOT / "config" / "chromium-flags.txt").read_text(encoding="utf-8")
             self.assertNotIn("seestars", flags_src)
+
+            gitignore_src = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+            for pattern in ("build/", "dist/", "*.egg-info/"):
+                self.assertIn(pattern, gitignore_src)
+
+            ci_src = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("compileall -q -f bin douyin_bot scripts tests", ci_src)
+            self.assertNotIn("douyin_bot/**/*.py", ci_src)
+
             required_files = (
                 "LICENSE",
                 "NOTICE",

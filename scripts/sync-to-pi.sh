@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Safely deploy code from local douyin-bot repo to a Raspberry Pi runtime directory.
+# Safely deploy code from local douyin-bot repo to an always-on Linux runtime directory.
 #
 # Defaults to DRY-RUN (zero remote mutations). Pass --apply to write files.
-# Never syncs secrets, cookies, state.db, venv, .git, or Pi-local playbooks.
+# Never syncs secrets, cookies, state.db, venv, .git, or host-local playbooks.
 #
 # Optional local config file (gitignored): `.sync.env.local` in repo root:
-#   PI_SSH_TARGET=seestars@<tailscale-or-lan-ip>
-#   PI_APP_DIR=/opt/seestars
-#   PI_SSH_KEY=~/.ssh/id_rsa
+#   PI_SSH_TARGET=<linux-user>@<tailscale-or-lan-ip>
+#   PI_APP_DIR=/opt/douyin-bot
+#   PI_SSH_KEY=~/.ssh/id_ed25519
 
 set -euo pipefail
 
@@ -20,7 +20,7 @@ if [[ -f "${REPO_ROOT}/.sync.env.local" ]]; then
 fi
 
 PI_SSH_TARGET="${PI_SSH_TARGET:-}"
-PI_APP_DIR="${PI_APP_DIR:-/opt/seestars}"
+PI_APP_DIR="${PI_APP_DIR:-/opt/douyin-bot}"
 PI_SSH_KEY="${PI_SSH_KEY:-}"
 PI_ENV_FILE="${PI_ENV_FILE:-}"
 PI_STATE_DIR="${PI_STATE_DIR:-}"
@@ -37,7 +37,7 @@ Usage: scripts/sync-to-pi.sh [options]
 
 Options:
   --host <user@host>   SSH target (or set PI_SSH_TARGET in .sync.env.local / env)
-  --dir <remote_dir>   Remote app directory (default: /opt/seestars)
+  --dir <remote_dir>   Remote app directory (default: /opt/douyin-bot)
   --key <path>         SSH identity file (or set PI_SSH_KEY)
   --dry-run            Preview rsync diff without modifying Pi (default)
   --apply              Actually push files to Pi and run remote verification

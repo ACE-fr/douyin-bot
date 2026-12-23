@@ -60,8 +60,8 @@ python3 scripts/arch-guard.py
 # 2. 隐私、密钥、内网 IP 与真实 19 位作品 ID 脱敏门禁
 python3 scripts/pii-check.py
 
-# 3. Python 字节码与 Shell 语法静态检查
-python3 -m py_compile bin/*.py douyin_bot/*.py douyin_bot/**/*.py scripts/*.py tests/*.py
+# 3. Python 全模块递归字节码编译与 Shell 语法静态检查
+python3 -m compileall -q -f bin douyin_bot scripts tests
 bash -n bin/*.sh bin/xdg-open scripts/*.sh
 
 # 4. 浏览器无痕 JS 探针语法检查（若本机装有 Node.js）

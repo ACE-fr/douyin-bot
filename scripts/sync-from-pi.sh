@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Safely pull committed code from a Raspberry Pi (/opt/seestars) into local douyin-bot.
+# Safely pull committed code from a remote Linux runtime directory (/opt/douyin-bot) into local douyin-bot.
 #
-# Uses `git archive` on Pi so `.git/` history, untracked backups, secrets, logs,
+# Uses `git archive` on the remote host so `.git/` history, untracked backups, secrets, logs,
 # and runtime files are NEVER copied. Defaults to DRY-RUN; pass --apply to copy.
 # Automatically runs `scripts/pii-check.py` after --apply.
 
@@ -16,7 +16,7 @@ if [[ -f "${REPO_ROOT}/.sync.env.local" ]]; then
 fi
 
 PI_SSH_TARGET="${PI_SSH_TARGET:-}"
-PI_APP_DIR="${PI_APP_DIR:-/opt/seestars}"
+PI_APP_DIR="${PI_APP_DIR:-/opt/douyin-bot}"
 PI_SSH_KEY="${PI_SSH_KEY:-}"
 PI_REF="HEAD"
 
@@ -29,7 +29,7 @@ Usage: scripts/sync-from-pi.sh [options]
 
 Options:
   --host <user@host>   SSH target (or set PI_SSH_TARGET in .sync.env.local / env)
-  --dir <remote_dir>   Remote app directory (default: /opt/seestars)
+  --dir <remote_dir>   Remote app directory (default: /opt/douyin-bot)
   --key <path>         SSH identity file (or set PI_SSH_KEY)
   --ref <git_ref>      Remote git ref to export (default: HEAD)
   --dry-run            Preview diff against local repo without overwriting (default)

@@ -38,7 +38,7 @@
 ```bash
 python3 scripts/arch-guard.py
 python3 scripts/pii-check.py
-python3 -m py_compile bin/*.py douyin_bot/*.py douyin_bot/**/*.py scripts/*.py tests/*.py
+python3 -m compileall -q -f bin douyin_bot scripts tests
 bash -n bin/*.sh bin/xdg-open scripts/*.sh
 command -v node >/dev/null && node --check douyin_bot/js/*.js || true
 python3 -W error::ResourceWarning -m unittest discover -s tests

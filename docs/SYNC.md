@@ -19,7 +19,7 @@
 
 ## 2. 文件级同步矩阵
 
-| 路径 | 本地 `douyin-bot` → 树莓派 (`sync-to-pi.sh`) | 树莓派 → 本地 `douyin-bot` (`sync-from-pi.sh`) | 说明 |
+| 路径 | 本地 `douyin-bot` → 常驻主机 (`sync-to-pi.sh`) | 常驻主机 → 本地 `douyin-bot` (`sync-from-pi.sh`) | 说明 |
 | :--- | :---: | :---: | :--- |
 | `douyin_bot/**`（含 `runtime/`、`adapters/`、`js/`、`features/`） | 同步 | 同步（仅 `git archive HEAD`） | 分层核心包与 JS 契约资产 |
 | `pyproject.toml`, `requirements.txt` | 同步 | 手动按需更新 | 包元数据与 Python 依赖清单 |
@@ -42,7 +42,7 @@
 在仓库根目录创建 `.sync.env.local`（不要提交）：
 
 ```bash
-PI_SSH_TARGET=<pi-user>@<your-pi-tailscale-or-lan-ip>
+PI_SSH_TARGET=<linux-user>@<your-tailscale-or-lan-ip>
 PI_APP_DIR=/opt/douyin-bot
 PI_SSH_KEY=~/.ssh/id_ed25519
 ```
@@ -76,52 +76,52 @@ DOUYIN_BOT_SELF_NICKNAME=<你的抖音昵称或独特子串>
 # DOUYIN_BOT_FUSE_CHAT_1H=60
 ```
 
-如需将旧树莓派 `/var/lib/seestars/{state.db,send.env}` 零停机迁移至 `~/.local/share/douyin-bot/`（自动做 WAL 一致性备份并将 `SEESTARS_*` 转为 `DOUYIN_BOT_*`），在树莓派执行：
+如需将旧环境 `/var/lib/seestars/{state.db,send.env}` 零停机迁移至 `~/.local/share/douyin-bot/`（自动做 WAL 一致性备份并将 `SEESTARS_*` 转为 `DOUYIN_BOT_*`），在远端主机执行：
 
 ```bash
 # 先 dry-run 预览，确认无误再 --apply
-/opt/seestars/scripts/migrate-pi5.sh
-/opt/seestars/scripts/migrate-pi5.sh --apply
+/opt/douyin-bot/scripts/migrate-pi5.sh
+/opt/douyin-bot/scripts/migrate-pi5.sh --apply
 ```
 
-`scripts/sync-to-pi.sh` 会在 `--apply` 前自动检查远端 `send.env` 是否已配置 `DOUYIN_BOT_SELF_NICKNAME`（或兼容旧键 `DOUYIN_SELF_NICKNAME`，仅判断键是否存在，不回显值），未配置时默认拒绝覆盖，防止评论查重静默失效。首次登录抖音后建议在树莓派执行一次 `/opt/seestars/bin/douyin-ctl.py account bind` 绑定账号指纹锁。
+`scripts/sync-to-pi.sh` 会在 `--apply` 前自动检查远端 `send.env` 是否已配置 `DOUYIN_BOT_SELF_NICKNAME`（或兼容旧键 `DOUYIN_SELF_NICKNAME`，仅判断键是否存在，不回显值），未配置时默认拒绝覆盖，防止评论查重静默失效。首次登录抖音后建议在远端主机执行一次 `/opt/douyin-bot/bin/douyin-ctl.py account bind` 绑定账号指纹锁。
 
 ---
 
-## 4. 场景一：本地开发后部署到树莓派（推荐主方向）
+## 4. 场景一：本地开发后部署到常驻主机（推荐主方向）
 
 ```bash
 # 1. 先跑脱敏自检与本地单测
 python3 scripts/pii-check.py
 python3 -m unittest discover -s tests -v
 
-# 2. 预览将同步到树莓派的差异（默认 dry-run，零改动）
+# 2. 预览将同步到远端主机的差异（默认 dry-run，零改动）
 ./scripts/sync-to-pi.sh
 
-# 3. 确认差异无误后正式同步，并在树莓派自动执行 py_compile + unittest
+# 3. 确认差异无误后正式同步，并在远端自动执行 py_compile + unittest
 ./scripts/sync-to-pi.sh --apply --commit-remote
 ```
 
-- 如需同时下发新的 `config/chromium-flags.linux.txt` / `config/chromium-flags.rpi5.txt`（及 `config/chromium-flags.txt`），追加 `--with-config`（下发后按需在树莓派 `sudo systemctl restart douyin-chromium.service`）。
-- 部署完成后建议在树莓派执行只读契约巡检，快速确认前端无 DOM/XHR 漂移：
+- 如需同时下发新的 `config/chromium-flags.linux.txt` / `config/chromium-flags.rpi5.txt`（及 `config/chromium-flags.txt`），追加 `--with-config`（下发后按需在远端主机 `sudo systemctl restart douyin-chromium.service`）。
+- 部署完成后建议在远端主机执行只读契约巡检，快速确认前端无 DOM/XHR 漂移：
   ```bash
-  /opt/seestars/bin/douyin-ctl.py canary --suite core
+  /opt/douyin-bot/bin/douyin-ctl.py canary --suite core
   ```
-- 若树莓派部署后发现异常，可直接在树莓派利用 `--commit-remote` 留下的本地检查点一键回滚：
+- 若部署后发现异常，可直接在远端主机利用 `--commit-remote` 留下的本地检查点一键回滚：
   ```bash
-  git -C /opt/seestars log -n 5 --oneline
-  git -C /opt/seestars reset --hard HEAD~1
+  git -C /opt/douyin-bot log -n 5 --oneline
+  git -C /opt/douyin-bot reset --hard HEAD~1
   ```
 
 ---
 
-## 5. 场景二：在树莓派现场调通后反向回流到 GitHub
+## 5. 场景二：在常驻主机现场调通后反向回流到 GitHub
 
-当你在树莓派现场调试、修复了某个网页 DOM 适配后，按以下步骤安全回流：
+当你在远端主机现场调试、修复了某个网页 DOM 适配后，按以下步骤安全回流：
 
 ```bash
-# 1. 先在树莓派本地 git 提交（确保只提交目标改动，不含临时备份）
-ssh "$PI_SSH_TARGET" 'git -C /opt/seestars status -s'
+# 1. 先在远端主机本地 git 提交（确保只提交目标改动，不含临时备份）
+ssh "$PI_SSH_TARGET" 'git -C /opt/douyin-bot status -s'
 
 # 2. 在本地预览从树莓派 git HEAD 导出的差异（dry-run + 预扫 PII）
 ./scripts/sync-from-pi.sh
