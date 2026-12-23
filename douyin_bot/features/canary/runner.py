@@ -21,7 +21,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -223,6 +226,13 @@ def dump_canary_fixtures(
     (which re-runs the same PII gate on the identical bytes). Any finding therefore
     aborts the whole export with PiiGateError before a single file is written, and the
     preflight can never diverge from what lands on disk.
+
+    Whole-batch atomicity: files are first written into a temporary staging
+    subdirectory inside the target directory and only published (os.replace,
+    overwriting same-named files, leaving unrelated files untouched) once every
+    staged write succeeded. Any failure mid-write or mid-publish rolls back:
+    staging is removed, already-published files are withdrawn and overwritten
+    originals restored, so the target directory gains no new files.
     """
     target_dir = Path(out_dir)
     shared_id_map: Dict[str, str] = {}
@@ -278,16 +288,50 @@ def dump_canary_fixtures(
     if findings:
         raise diag_mod.PiiGateError(findings)
 
-    # 4. Write the pre-scanned final texts verbatim (skip_sanitize still re-runs
-    #    the PII gate inside export_sanitized_fixture on identical content).
+    # 4. Stage every pre-scanned final text in a temp subdirectory of the target
+    #    (same filesystem, so publish is an atomic os.replace; skip_sanitize still
+    #    re-runs the PII gate inside export_sanitized_fixture on identical content),
+    #    then publish the whole batch. Any failure rolls back to zero new files.
+    if not final_texts:
+        return []
+    target_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".canary-staging-", dir=target_dir))
     dumped: List[Dict[str, Any]] = []
-    for key, text, out_path in final_texts:
-        res = diag_mod.export_sanitized_fixture(
-            text, out_path, id_map=shared_id_map,
-            extra_redactions=extra_redactions, include_local_blocklist=True,
-            skip_sanitize=True,
-        )
-        dumped.append({"key": key, **res})
+    published: List[Path] = []
+    backups: Dict[Path, Path] = {}
+    try:
+        for key, text, out_path in final_texts:
+            res = diag_mod.export_sanitized_fixture(
+                text, staging / out_path.name, id_map=shared_id_map,
+                extra_redactions=extra_redactions, include_local_blocklist=True,
+                skip_sanitize=True,
+            )
+            dumped.append({"key": key, **res, "path": str(out_path)})
+        # Park same-named originals inside staging so a mid-publish failure can
+        # restore them; unrelated files in target_dir are never touched.
+        for _key, _text, out_path in final_texts:
+            if out_path.exists():
+                backup = staging / f".backup-{out_path.name}"
+                os.replace(out_path, backup)
+                backups[out_path] = backup
+        for _key, _text, out_path in final_texts:
+            os.replace(staging / out_path.name, out_path)
+            published.append(out_path)
+    except BaseException:
+        for out_path in published:
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+        for out_path, backup in backups.items():
+            if backup.exists() and not out_path.exists():
+                try:
+                    os.replace(backup, out_path)
+                except OSError:
+                    pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     return dumped
 
 def _probe_chat_domain(

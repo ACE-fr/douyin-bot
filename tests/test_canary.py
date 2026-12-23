@@ -802,6 +802,73 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             self.assertIsNone(anchor["skeleton_file"])
             self.assertEqual(anchor["reason"], "container_not_found")
 
+    def test_dump_fixtures_mid_write_failure_leaves_no_new_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir)
+            (target / "keep.txt").write_text("unrelated", encoding="utf-8")
+            (target / "canary_a.json").write_text("old-a", encoding="utf-8")
+            real_export = runner_mod.diag_mod.export_sanitized_fixture
+            calls = {"n": 0}
+
+            def flaky_export(content, out_path, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated disk failure")
+                return real_export(content, out_path, **kwargs)
+
+            with mock.patch.object(
+                runner_mod.diag_mod, "export_sanitized_fixture", side_effect=flaky_export
+            ):
+                with self.assertRaises(OSError):
+                    dump_canary_fixtures(
+                        {"a": {"x": 1}, "b": {"y": 2}, "c": {"z": 3}}, target
+                    )
+            # Zero new files, originals intact, no staging leftovers.
+            self.assertEqual(
+                sorted(p.name for p in target.iterdir()), ["canary_a.json", "keep.txt"]
+            )
+            self.assertEqual((target / "canary_a.json").read_text(encoding="utf-8"), "old-a")
+            self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "unrelated")
+
+    def test_dump_fixtures_mid_publish_failure_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir)
+            (target / "keep.txt").write_text("unrelated", encoding="utf-8")
+            (target / "canary_a.json").write_text("old-a", encoding="utf-8")
+            real_replace = runner_mod.os.replace
+            state = {"published": 0}
+
+            def flaky_replace(src, dst):
+                # Fail only when publishing the second staged file into target root.
+                if Path(dst).parent == target and Path(src).name == "canary_b.json":
+                    raise OSError("simulated publish failure")
+                return real_replace(src, dst)
+
+            with mock.patch.object(runner_mod.os, "replace", side_effect=flaky_replace):
+                with self.assertRaises(OSError):
+                    dump_canary_fixtures({"a": {"x": 1}, "b": {"y": 2}}, target)
+            self.assertEqual(
+                sorted(p.name for p in target.iterdir()), ["canary_a.json", "keep.txt"]
+            )
+            self.assertEqual((target / "canary_a.json").read_text(encoding="utf-8"), "old-a")
+
+    def test_dump_fixtures_publish_overwrites_same_name_keeps_unrelated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir)
+            (target / "keep.txt").write_text("unrelated", encoding="utf-8")
+            (target / "canary_a.json").write_text("old-a", encoding="utf-8")
+            dumped = dump_canary_fixtures({"a": {"x": 1}, "b": {"y": 2}}, target)
+            self.assertEqual(
+                sorted(p.name for p in target.iterdir()),
+                ["canary_a.json", "canary_b.json", "keep.txt"],
+            )
+            self.assertIn('"x": 1', (target / "canary_a.json").read_text(encoding="utf-8"))
+            self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "unrelated")
+            self.assertEqual(
+                sorted(d["path"] for d in dumped),
+                [str(target / "canary_a.json"), str(target / "canary_b.json")],
+            )
+
     def test_node_vm_executes_dom_skeleton_sanitization(self) -> None:
         node = shutil.which("node")
         if node is None:
@@ -828,7 +895,11 @@ const item = el('div', {
   'aria-checked': 'true', 'aria-expanded': 'false'
 }, [
   el('span', { 'data-e2e': 'conversation-name', 'data-e2e-aweme-id': '__RAW_ID__',
-               'data-e2e-sec-uid': 'MS4wLjABAAAAsecretsecuidvalue' }),
+               'data-e2e-sec-uid': 'MS4wLjABAAAAsecretsecuidvalue',
+               'data-e2e-vid': 'vidsecret123',
+               'data-e2e-nickname': 'Alice', 'data-e2e-user': 'user_123',
+               'data-e2e-state': 'video-player-is-digged' }),
+  el('span', { role: 'AliceSecretRole' }),
   svg
 ]);
 const wrong = el('div', { 'data-e2e': 'wrong-region' });
@@ -876,10 +947,23 @@ console.log(JSON.stringify(out));
         self.assertNotIn("MS4w", html)
         self.assertIn('aria-label="[redacted]"', html)
         self.assertIn('data-e2e-aweme-id="[redacted]"', html)
-        # Enum aria state, identifier data-e2e and viewBox are preserved.
+        # Attribute-name whitelist: ID-bearing and unknown data-e2e-* attributes are
+        # redacted even when the value is identifier-shaped (nickname/handle shaped).
+        self.assertNotIn("Alice", html)
+        self.assertNotIn("user_123", html)
+        self.assertNotIn("vidsecret123", html)
+        self.assertIn('data-e2e-nickname="[redacted]"', html)
+        self.assertIn('data-e2e-user="[redacted]"', html)
+        self.assertIn('data-e2e-vid="[redacted]"', html)
+        self.assertIn('data-e2e-sec-uid="[redacted]"', html)
+        # Role must be a standard ARIA role; free-text roles are redacted.
+        self.assertIn('role="listitem"', html)
+        self.assertIn('role="[redacted]"', html)
+        # Enum aria state, whitelisted data-e2e/data-e2e-state and viewBox survive.
         self.assertIn('aria-checked="true"', html)
         self.assertIn('aria-expanded="false"', html)
         self.assertIn('data-e2e="conversation-name"', html)
+        self.assertIn('data-e2e-state="video-player-is-digged"', html)
         self.assertIn('viewBox="0 0 24 24"', html)
         # Hard caps hold even when the caller asks for more.
         self.assertLessEqual(out["deep"]["html"].count("<div"), 7)

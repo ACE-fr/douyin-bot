@@ -3,8 +3,9 @@
   // dom_skeleton.js — minimal sanitized DOM attribute skeleton for canary fixture export.
   // Read-only: walks the target container and serializes ONLY tagName / data-e2e* / role /
   // aria-* / SVG viewBox hierarchy. All business text is stripped. Attribute values are
-  // whitelist-based: only finite-enum aria state values and short identifier-shaped
-  // data-e2e values survive; everything else (free text, DOM ids, aweme/sec_uid style
+  // whitelist-based: only finite-enum aria state values, standard ARIA roles, and
+  // values of known non-ID data-e2e attributes survive; everything else (free text,
+  // DOM ids, unknown data-e2e-* attributes, aweme/sec_uid style
   // identifiers) is replaced with [redacted]. Depth (<=6) and node count (<=300) are
   // hard-capped in the probe itself so no caller can raise them. Invoked via
   // call_js_file structured args exclusively from the canary failure/degraded +
@@ -26,10 +27,31 @@
     "aria-selected", "aria-sort"
   ]);
   const SAFE_ARIA_VALUE = /^[A-Za-z][A-Za-z-]{0,31}$/;
-  // data-e2e contract values are short identifiers ("conversation-item"). Anything else
-  // (long digit strings, sec_uid-shaped MS4w... tokens, free text with spaces) is an
-  // identifier/personal value and must not be exported verbatim.
+  // Attribute-name whitelist for data-e2e*: only attributes whose known purpose is a
+  // selector/state contract may keep their value. ID-bearing attributes used by this
+  // codebase (data-e2e-aweme-id, data-e2e-vid, data-e2e-sec-uid) and ANY unknown
+  // data-e2e-* attribute are redacted unconditionally — an identifier-shaped value
+  // check alone cannot distinguish "conversation-item" from a nickname like "Alice"
+  // or an account handle like "user_123". Whitelisted values must still match the
+  // short-identifier contract (no long digit strings, no sec_uid-shaped MS4w...
+  // tokens, no free text).
+  const SAFE_E2E_ATTRS = new Set(["data-e2e", "data-e2e-state"]);
   const SAFE_E2E_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+  // Standard ARIA role enumeration (WAI-ARIA 1.2 concrete roles). A role value outside
+  // this set is not a real role and may be page-written free text, so it is redacted.
+  const SAFE_ROLES = new Set([
+    "alert", "alertdialog", "application", "article", "banner", "button", "cell",
+    "checkbox", "columnheader", "combobox", "complementary", "contentinfo",
+    "definition", "dialog", "directory", "document", "feed", "figure", "form",
+    "grid", "gridcell", "group", "heading", "img", "link", "list", "listbox",
+    "listitem", "log", "main", "marquee", "math", "menu", "menubar", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "navigation", "none", "note", "option",
+    "presentation", "progressbar", "radio", "radiogroup", "region", "row",
+    "rowgroup", "rowheader", "scrollbar", "search", "searchbox", "separator",
+    "slider", "spinbutton", "status", "switch", "tab", "table", "tablist",
+    "tabpanel", "term", "textbox", "timer", "toolbar", "tooltip", "tree",
+    "treegrid", "treeitem"
+  ]);
   const SAFE_VIEWBOX = /^[0-9][0-9.\s-]{0,63}$/;
   const SKIP_CHILDREN = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "IFRAME"]);
 
@@ -72,9 +94,13 @@
       const name = String(list[i].name || "");
       const lower = name.toLowerCase();
       const value = String(list[i].value === null || list[i].value === undefined ? "" : list[i].value);
-      if (lower.startsWith("data-e2e") || lower === "role") {
-        const safe = SAFE_E2E_VALUE.test(value) && !value.startsWith("MS4w");
+      if (lower.startsWith("data-e2e")) {
+        const safe = SAFE_E2E_ATTRS.has(lower) && SAFE_E2E_VALUE.test(value)
+          && !value.startsWith("MS4w");
         out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
+      } else if (lower === "role") {
+        const role = value.toLowerCase();
+        out.push('role="' + (SAFE_ROLES.has(role) ? role : "[redacted]") + '"');
       } else if (lower.startsWith("aria-")) {
         const safe = SAFE_ARIA.has(lower) && SAFE_ARIA_VALUE.test(value);
         out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
