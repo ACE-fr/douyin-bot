@@ -325,6 +325,121 @@ console.log(JSON.stringify(out));
         self.assertFalse(res["missing"]["ok"])
         self.assertEqual(res["missing"]["reason"], "react_fiber_key_not_found")
 
+    def test_node_vm_executes_page_probe_verify_comment_by_insert_ids(self) -> None:
+        if NODE_BIN is None:
+            self.skipTest("node binary not available on host")
+        js_path = str(JS_DIR / "page_probe.js")
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(js_path)}, 'utf8');
+
+const sentRequests = [];
+class MockXHR {{
+  constructor() {{
+    this.status = 0;
+    this.responseText = '';
+    this.withCredentials = false;
+    this.timeout = 0;
+    this.onload = null;
+    this.onerror = null;
+    this.ontimeout = null;
+    this._url = '';
+  }}
+  open(method, url, asyncFlag) {{
+    this._method = method;
+    this._url = url;
+    this._async = asyncFlag;
+  }}
+  send(_body) {{
+    sentRequests.push({{ method: this._method, url: this._url, withCredentials: this.withCredentials, timeout: this.timeout }});
+    if (this._url.includes('insert_ids=7000000000000000799')) {{
+      if (this.ontimeout) this.ontimeout();
+      return;
+    }}
+    this.status = 200;
+    this.responseText = JSON.stringify({{
+      status_code: 0,
+      total: 4831,
+      comments: [
+        {{
+          cid: '7000000000000000777',
+          aweme_id: '7000000000000000001',
+          text: '万评热帖秒级置顶核验',
+          create_time: 1735000999,
+          digg_count: 1,
+          reply_comment_total: 0,
+          ip_label: '上海',
+          user: {{ nickname: 'SampleSelf', sec_uid: 'MS4wLjAB_self', uid: '10088' }},
+          reply_comment: []
+        }},
+        {{
+          cid: '7000000000000000101',
+          aweme_id: '7000000000000000001',
+          text: '前排高赞热评',
+          user: {{ nickname: 'TopUser' }}
+        }}
+      ]
+    }});
+    if (this.onload) this.onload();
+  }}
+}}
+
+const sandbox = {{
+  XMLHttpRequest: MockXHR,
+  URLSearchParams: URLSearchParams,
+  document: {{ activeElement: null, querySelectorAll: () => [], querySelector: () => null }}
+}};
+const fn = vm.runInNewContext(src, sandbox);
+(async () => {{
+  const bad = await fn({{ action: 'verify_comment_by_insert_ids', aweme_id: 'bad', cid: '123' }});
+  const hit = await fn({{
+    action: 'verify_comment_by_insert_ids',
+    aweme_id: '7000000000000000001',
+    cid: '7000000000000000777',
+    template_query: 'device_platform=webapp&aid=6383&version_code=170400&aweme_id=7000000000000000999&cursor=20&count=20&a_bogus=OLD_SIG'
+  }});
+  const miss = await fn({{
+    action: 'verify_comment_by_insert_ids',
+    aweme_id: '7000000000000000001',
+    cid: '7000000000000000788'
+  }});
+  const toRes = await fn({{
+    action: 'verify_comment_by_insert_ids',
+    aweme_id: '7000000000000000001',
+    cid: '7000000000000000799'
+  }});
+  console.log(JSON.stringify({{ bad, hit, miss, toRes, sentRequests }}));
+}})();
+"""
+        res = _run_node_eval(harness)
+        self.assertFalse(res["bad"]["ok"])
+        self.assertEqual(res["bad"]["error"], "invalid_aweme_id_or_cid")
+        self.assertEqual(len(res["sentRequests"]), 3)
+
+        req0 = res["sentRequests"][0]
+        self.assertEqual(req0["method"], "GET")
+        self.assertTrue(req0["withCredentials"])
+        self.assertNotIn("a_bogus=", req0["url"])
+        self.assertIn("version_code=170400", req0["url"])
+        self.assertIn("aweme_id=7000000000000000001", req0["url"])
+        self.assertIn("cursor=0", req0["url"])
+        self.assertIn("insert_ids=7000000000000000777", req0["url"])
+
+        self.assertTrue(res["hit"]["ok"])
+        self.assertTrue(res["hit"]["matched"])
+        self.assertEqual(res["hit"]["matched_index"], 0)
+        self.assertEqual(res["hit"]["total"], 4831)
+        self.assertEqual(res["hit"]["pinned_comment"]["cid"], "7000000000000000777")
+        self.assertEqual(res["hit"]["pinned_comment"]["user"]["nickname"], "SampleSelf")
+
+        self.assertTrue(res["miss"]["ok"])
+        self.assertFalse(res["miss"]["matched"])
+        self.assertIsNone(res["miss"]["pinned_comment"])
+
+        self.assertFalse(res["toRes"]["ok"])
+        self.assertEqual(res["toRes"]["error"], "xhr_timeout")
+
     def test_node_vm_executes_media_probe_autoplay_deviation6_and_detail_bar_deviation5(self) -> None:
         if NODE_BIN is None:
             self.skipTest("node binary not available on host")

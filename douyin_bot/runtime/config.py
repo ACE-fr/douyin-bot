@@ -147,10 +147,10 @@ CHROMIUM_SERVICE: str = _read_env("DOUYIN_BOT_CHROMIUM_SERVICE", default="")
 HEADER_SAFE_TOP: float = 68.0
 TARGET_TAG_ATTR: str = "data-seestars-target"
 
-# Cap DevTools Network response buffer memory on 4GB Pi 5 (8MB total / 2MB per resource).
+# Cap DevTools Network response buffer memory on 4GB Pi 5 (64MB total / 8MB per resource).
 NETWORK_ENABLE_PARAMS: Dict[str, int] = {
-    "maxTotalBufferSize": 8 * 1024 * 1024,
-    "maxResourceBufferSize": 2 * 1024 * 1024,
+    "maxTotalBufferSize": 64 * 1024 * 1024,
+    "maxResourceBufferSize": 8 * 1024 * 1024,
 }
 LOGIN_COOKIE_NAMES = frozenset({"sessionid", "sessionid_ss", "sid_tt", "uid_tt"})
 

@@ -50,6 +50,7 @@ from .helpers import (  # noqa: F401
     evaluate_comment_restriction,
     evaluate_ledger_precheck,
     extract_aweme_id,
+    extract_new_dom_comment_cid,
     is_chat_url,
     needs_scroll_into_view,
     normalize_comment_text,
@@ -83,6 +84,7 @@ from .reply_modal import (  # noqa: F401
     read_thread_replies_for_item,
     scroll_and_find_comment_item,
     scroll_visible_comment_list,
+    verify_comment_by_insert_ids,
 )
 from .publish import (  # noqa: F401
     CDPClient,
@@ -155,6 +157,7 @@ __all__ = [
     "resolve_comment_ledger_key",
     "select_reply_target_comment",
     "evaluate_comment_restriction",
+    "extract_new_dom_comment_cid",
     "parse_publish_payload",
     "classify_publish_outcome",
     "CommentNetworkCapture",
@@ -179,6 +182,7 @@ __all__ = [
     "click_reply_and_wait_composer",
     "close_reply_composer_cleanly",
     "count_matching_all_dom_comments",
+    "verify_comment_by_insert_ids",
     "CDPClient",
     "load_send_env",
     "db_get_state",

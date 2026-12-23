@@ -5,7 +5,7 @@ douyin_bot.runtime.network — Unified 7-in-1 passive CDPNetworkTap.
 Consolidates all 7 historical NetworkCapture implementations and enforces all 3 mandatory fixes:
   (a) Ignores CORS OPTIONS preflight requests and Preflight/static resource types.
   (b) Immediately invokes `Network.getResponseBody` upon `Network.loadingFinished` inside drain/collect
-      so high-throughput media segments never evict early XHR bodies from the 8MB CDP ring buffer.
+      so high-throughput media segments never evict early XHR bodies from the 64MB CDP ring buffer.
   (c) Safely handles binary/Protobuf/base64 responses by recording http_status + is_binary=True
       without ever raising UTF-8 decode or JSON parse exceptions.
 """
@@ -215,7 +215,7 @@ class CDPNetworkTap:
         self.failures: Dict[str, List[Dict[str, Any]]] = {k: [] for k in self._matchers}
 
     def enable(self, cdp: Any, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Enable CDP Network domain with Pi-safe 8MB ring-buffer caps."""
+        """Enable CDP Network domain with Pi-safe 64MB/8MB ring-buffer caps."""
         return cdp.call("Network.enable", params if params is not None else config.NETWORK_ENABLE_PARAMS)
 
     def _match_route(self, url: str) -> Optional[str]:
@@ -311,7 +311,7 @@ class CDPNetworkTap:
         meta = self.pending.get(rid)
         if not meta:
             return 0
-        self.fetched.add(rid)
+        is_finished = rid in self.finished
 
         route = meta["route"]
         url = meta["url"]
@@ -325,6 +325,11 @@ class CDPNetworkTap:
         try:
             res = cdp.call("Network.getResponseBody", {"requestId": rid}, timeout=self.body_timeout)
             is_binary, is_b64, raw_len, raw_preview, parsed_objs = self._decode_body_safely(res or {}, ctype)
+            # Never poison self.fetched on an in-flight (unfinished) request when body is not yet readable/parsed:
+            # let Network.loadingFinished fetch the complete payload once transmission finishes.
+            if not is_finished and not parsed_objs and not is_binary:
+                return 0
+            self.fetched.add(rid)
             rec: Dict[str, Any] = {
                 "route": route,
                 "request_id": rid,
@@ -345,14 +350,21 @@ class CDPNetworkTap:
                 "payloads": parsed_objs,
                 "parse_ok": bool(parsed_objs),
                 "body_fetch_error": None,
-                "finished": rid in self.finished,
+                "body_evicted": False,
+                "finished": is_finished,
             }
             self.records[route].append(rec)
             for pl in parsed_objs:
                 self.payloads[route].append(pl)
             return 1
         except Exception as exc:
-            # Preserve status & binary classification even when CDP buffer evicted or body unreadable.
+            if not is_finished:
+                return 0
+            self.fetched.add(rid)
+            # Preserve status & binary/eviction classification when CDP buffer evicted or body unreadable.
+            err_str = repr(exc)[:160]
+            err_full = f"{exc} {err_str}"
+            body_evicted = ("No resource with given identifier" in err_full or "-32000" in err_full)
             fallback_len = max(enc_len, clen)
             rec = {
                 "route": route,
@@ -373,10 +385,11 @@ class CDPNetworkTap:
                 "payload": None,
                 "payloads": [],
                 "parse_ok": False,
-                "body_fetch_error": repr(exc)[:160],
-                "finished": rid in self.finished,
+                "body_fetch_error": err_str,
+                "body_evicted": body_evicted,
+                "finished": is_finished,
             }
-            if route in self.record_non_200_routes or rid in self.finished:
+            if route in self.record_non_200_routes or is_finished:
                 self.records[route].append(rec)
                 return 1
             return 0

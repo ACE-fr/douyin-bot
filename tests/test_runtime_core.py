@@ -1243,6 +1243,92 @@ class TestPhase5WorkflowAndSharedRuntimeHelpers(unittest.TestCase):
             fuse_check = rt_guards.check_write_fuse("share_note", db_path=db_path, send_env_file=env_file)
             self.assertEqual(fuse_check["count"], 0)
 
+    def test_issue1_network_enable_64mb_and_unfinished_fetch_no_poisoning(self):
+        self.assertEqual(
+            rt_config.NETWORK_ENABLE_PARAMS,
+            {
+                "maxTotalBufferSize": 64 * 1024 * 1024,
+                "maxResourceBufferSize": 8 * 1024 * 1024,
+            },
+        )
+
+        class InFlightPublishCDP:
+            def __init__(self):
+                self.events = collections.deque(maxlen=2000)
+                self.mode = "throw"
+                self.body_text = ""
+                self.fetch_calls = 0
+
+            def drain_events(self):
+                batch = list(self.events)
+                self.events.clear()
+                return batch
+
+            def call(self, method, params=None, timeout=15.0):
+                if method == "Network.getResponseBody":
+                    self.fetch_calls += 1
+                    if self.mode == "throw":
+                        raise RuntimeError("CDP Network.getResponseBody error: {'code': -32000, 'message': 'No data found for resource with given identifier'}")
+                    if self.mode == "evicted":
+                        raise RuntimeError("CDP Network.getResponseBody error: {'code': -32000, 'message': 'No resource with given identifier found'}")
+                    return {"body": self.body_text, "base64Encoded": False}
+                return {}
+
+        cdp = InFlightPublishCDP()
+        tap = rt_network.CDPNetworkTap(
+            routes={"publish": r"/aweme/v1/web/comment/publish"},
+            submit_routes={"publish"},
+            immediate_fetch=True,
+        )
+
+        # Step 1: responseReceived arrives before loadingFinished; premature collect(include_unfinished_submit=True)
+        # sees transient exception AND then empty partial body -> MUST NOT poison tap.fetched or append bogus record!
+        cdp.events.extend([
+            {
+                "method": "Network.requestWillBeSent",
+                "params": {"requestId": "pub_1", "type": "XHR", "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/comment/publish?aid=6383"}},
+            },
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "pub_1", "type": "XHR", "response": {"status": 200, "url": "https://www.douyin.com/aweme/v1/web/comment/publish?aid=6383", "headers": {"content-type": "application/json"}}},
+            },
+        ])
+        self.assertEqual(tap.collect(cdp, include_unfinished_submit=True), 0)
+        self.assertNotIn("pub_1", tap.fetched)
+        self.assertEqual(tap.get_records("publish"), [])
+
+        cdp.mode = "body"
+        cdp.body_text = ""
+        self.assertEqual(tap.collect(cdp, include_unfinished_submit=True), 0)
+        self.assertNotIn("pub_1", tap.fetched)
+        self.assertEqual(tap.get_records("publish"), [])
+
+        # Step 2: loadingFinished arrives -> real JSON receipt with cid is captured cleanly!
+        cdp.body_text = json.dumps({"status_code": 0, "comment": {"cid": "7000000000000000888", "aweme_id": "7000000000000000001"}})
+        cdp.events.append({"method": "Network.loadingFinished", "params": {"requestId": "pub_1", "encodedDataLength": 128}})
+        self.assertEqual(tap.drain(cdp), 1)
+        self.assertIn("pub_1", tap.fetched)
+        recs = tap.get_records("publish")
+        self.assertEqual(len(recs), 1)
+        self.assertTrue(recs[0]["parse_ok"])
+        self.assertFalse(recs[0]["body_evicted"])
+        self.assertEqual(recs[0]["payload"]["comment"]["cid"], "7000000000000000888")
+
+        # Step 3: Finished request whose body was genuinely evicted sets body_evicted=True
+        cdp.mode = "evicted"
+        cdp.events.extend([
+            {
+                "method": "Network.responseReceived",
+                "params": {"requestId": "pub_ev", "type": "XHR", "response": {"status": 200, "url": "https://www.douyin.com/aweme/v1/web/comment/publish?aid=6383", "headers": {"content-type": "application/json"}}},
+            },
+            {"method": "Network.loadingFinished", "params": {"requestId": "pub_ev", "encodedDataLength": 256}},
+        ])
+        self.assertEqual(tap.drain(cdp), 1)
+        ev_rec = tap.get_records("publish")[-1]
+        self.assertFalse(ev_rec["parse_ok"])
+        self.assertTrue(ev_rec["body_evicted"])
+        self.assertIn("No resource with given identifier", ev_rec["body_fetch_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

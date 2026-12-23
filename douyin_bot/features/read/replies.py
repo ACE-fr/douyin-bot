@@ -15,6 +15,7 @@ from .comments import (
     detect_comments_restricted,
     extract_hot_comments,
     merge_comments_and_replies,
+    parse_comment_item,
     supplement_comments_with_dom_fiber,
 )
 from .common import (
@@ -357,6 +358,57 @@ def _summarize_detect_info(info: Dict[str, Any]) -> Dict[str, Any]:
     return _fn(info)
 
 
+def _pin_comment_via_insert_ids(
+    cdp: CDPClient,
+    net: NetworkCapture,
+    aweme_id: str,
+    target_cid: str,
+) -> Dict[str, Any]:
+    """
+    O(1) in-page read-only comment lookup via `GET /aweme/v1/web/comment/list/?...&insert_ids=<cid>`
+    executed inside `page_probe.js` (auto-signed by bdms, zero global mutation).
+    """
+    aid_s = str(aweme_id or "").strip()
+    cid_s = str(target_cid or "").strip()
+    if not aid_s.isdigit() or not cid_s.isdigit():
+        return {"attempted": False, "ok": False, "matched": False, "pinned_comment": None, "reason": "invalid_id"}
+    tpl_query = ""
+    for meta in reversed(getattr(net, "comment_list_meta", []) or []):
+        raw_url = str((meta or {}).get("url") or "")
+        if "?" in raw_url:
+            tpl_query = raw_url.split("?", 1)[1]
+            break
+    try:
+        raw = _call_js_asset_retry(
+            cdp,
+            "page_probe.js",
+            args={
+                "action": "verify_comment_by_insert_ids",
+                "aweme_id": aid_s,
+                "cid": cid_s,
+                "template_query": tpl_query,
+                "count": 5,
+                "timeout_ms": 6000,
+            },
+            timeout=9.0,
+        )
+    except Exception as exc:
+        return {"attempted": True, "ok": False, "matched": False, "pinned_comment": None, "error": repr(exc)[:160]}
+    if not isinstance(raw, dict) or ("matched" not in raw and "status_code" not in raw):
+        return {"attempted": False, "ok": False, "matched": False, "pinned_comment": None, "reason": "non_dict_probe"}
+    return {
+        "attempted": True,
+        "ok": bool(raw.get("ok")),
+        "http_status": int(raw.get("http_status") or 0),
+        "status_code": raw.get("status_code"),
+        "total": raw.get("total"),
+        "matched": bool(raw.get("matched")),
+        "matched_index": int(raw.get("matched_index", -1)),
+        "pinned_comment": raw.get("pinned_comment") if isinstance(raw.get("pinned_comment"), dict) else None,
+        **({"error": str(raw["error"])[:160]} if raw.get("error") else {}),
+    }
+
+
 def _read_comments_on_page(
     cdp: CDPClient,
     net: NetworkCapture,
@@ -372,7 +424,11 @@ def _read_comments_on_page(
     with_replies = bool(getattr(args, "with_replies", False))
     max_reply_threads = max(1, min(30, int(getattr(args, "max_reply_threads", 5))))
     replies_of = str(getattr(args, "replies_of", "") or "").strip()
-    pin_cid = str(getattr(args, "cid", "") or "").strip() or replies_of
+    raw_insert_ids = str(getattr(args, "insert_ids", "") or getattr(args, "pin_cid_opt", "") or "").strip()
+    insert_cids = [tok.strip() for tok in raw_insert_ids.split(",") if tok.strip()]
+    explicit_insert_cid = insert_cids[0] if insert_cids else ""
+    legacy_cid = str(getattr(args, "cid", "") or "").strip()
+    pin_cid = explicit_insert_cid or legacy_cid or replies_of
     sort_mode = str(getattr(args, "sort", "hot") or "hot")
 
     # Fast initial detect (typically 0.8-2.0s) — never flips slides or extracts frames!
@@ -543,7 +599,7 @@ def _read_comments_on_page(
     mid_scroll_no_new = 0
     est_xhr_total = int(cmeta.get("xhr_total") or 0)
     has_pin_target = bool(pin_cid) and all(str(c.get("cid") or "") != pin_cid for c in comments)
-    if has_pin_target and est_xhr_total > 60:
+    if explicit_insert_cid or (has_pin_target and est_xhr_total > 60):
         max_scroll_rounds = 0
     else:
         max_scroll_rounds = min(36, max(10, math.ceil(limit / 10) * 4 + 4))
@@ -596,9 +652,42 @@ def _read_comments_on_page(
                 break
         budget.maybe_heartbeat("comments_scroll", f"collected={len(comments)}/{limit} round={scroll_rounds}")
 
+    # Direct O(1) cid pinning via in-page insert_ids=<cid> (primary for --insert-ids/--pin-cid, and fast first-try for --cid)
+    insert_ids_info: Optional[Dict[str, Any]] = None
+    target_insert_cid = explicit_insert_cid or (legacy_cid if (legacy_cid and all(str(c.get("cid") or "") != legacy_cid for c in comments)) else "")
+    if target_insert_cid and not restricted and not budget.expired():
+        probe_info = _pin_comment_via_insert_ids(cdp, net, actual_id, target_insert_cid)
+        insert_ids_info = {k: v for k, v in probe_info.items() if k != "pinned_comment"}
+        raw_pinned = probe_info.get("pinned_comment")
+        if probe_info.get("matched") and isinstance(raw_pinned, dict):
+            author_obj = (detail_obj or {}).get("author") or {}
+            pinned_item = parse_comment_item(
+                raw_pinned,
+                work_author_sec_uid=str(author_obj.get("sec_uid") or ""),
+                work_author_uid=str(author_obj.get("uid") or ""),
+            )
+            comments = [pinned_item] + [c for c in comments if str(c.get("cid") or "") != target_insert_cid]
+            comments = comments[:limit]
+            insert_ids_info["pinned"] = True
+            if cmeta.get("xhr_total") is None and isinstance(probe_info.get("total"), int):
+                cmeta["xhr_total"] = probe_info["total"]
+            if cmeta.get("source") in ("none", "empty"):
+                cmeta["source"] = "insert_ids"
+        elif explicit_insert_cid and any(str(c.get("cid") or "") == explicit_insert_cid for c in comments):
+            hit_existing = next(c for c in comments if str(c.get("cid") or "") == explicit_insert_cid)
+            comments = [hit_existing] + [c for c in comments if str(c.get("cid") or "") != explicit_insert_cid]
+            comments = comments[:limit]
+            insert_ids_info["pinned_from_loaded"] = True
+
     # Direct cid pinning fallback via native notification jump when --cid / --replies-of wasn't found in hot list
     notification_jump_info: Optional[Dict[str, Any]] = None
-    if pin_cid and all(str(c.get("cid") or "") != pin_cid for c in comments) and not restricted and not budget.expired():
+    if (
+        not explicit_insert_cid
+        and pin_cid
+        and all(str(c.get("cid") or "") != pin_cid for c in comments)
+        and not restricted
+        and not budget.expired()
+    ):
         try:
             import douyin_browse as _dbrowse
             notification_jump_info = _dbrowse.jump_to_comment_via_notification(
@@ -729,6 +818,7 @@ def _read_comments_on_page(
             "with_replies": with_replies,
             "replies_of": replies_of or None,
             "pin_cid": pin_cid or None,
+            "insert_ids": insert_ids_info,
             "notification_jump": notification_jump_info,
             "scroll_rounds": scroll_rounds,
             "reply_expand": reply_expand_info,
@@ -741,6 +831,9 @@ def _read_comments_on_page(
     }
     if error_tag:
         result["error"] = error_tag
+    if explicit_insert_cid or (insert_ids_info and insert_ids_info.get("matched")):
+        result["insert_ids_verified"] = bool(insert_ids_info and insert_ids_info.get("matched"))
+        result["pinned_cid"] = (explicit_insert_cid or target_insert_cid) if result["insert_ids_verified"] else None
     if replies_of:
         result["replies_of"] = replies_of
         result["target_replies"] = cmeta.get("target_replies") or []

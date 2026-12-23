@@ -93,6 +93,7 @@ from douyin_bot.features.comment import (  # noqa: E402, F401
     evaluate_ledger_precheck,
     expand_comment_section,
     extract_aweme_id,
+    extract_new_dom_comment_cid,
     get_work_tab,
     is_chat_url,
     list_page_tabs,
@@ -119,6 +120,7 @@ from douyin_bot.features.comment import (  # noqa: E402, F401
     select_comment_input_candidate,
     select_reply_target_comment,
     validate_comment_text,
+    verify_comment_by_insert_ids,
     verify_draft_text,
 )
 

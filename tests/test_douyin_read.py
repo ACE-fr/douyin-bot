@@ -2942,6 +2942,90 @@ class TestPhase3VideoIntegrationCleanupAndCli(unittest.TestCase):
         self.assertEqual(res["comments"][0]["author"], "测试艾特好友")
         self.assertTrue(res["meta"]["notification_jump"]["jumped"])
 
+    def test_comments_cli_insert_ids_and_pin_cid_o1_pinning(self):
+        """Regression (Issue #1): `comments <aweme_id> --insert-ids <cid>` pins comment at index 0 in O(1)."""
+        p = argparse.ArgumentParser()
+        sub = p.add_subparsers(dest="cmd", required=True)
+        dread.register_read_subparsers(sub)
+        ns1 = p.parse_args(["comments", "7000000000000000960", "--insert-ids", "7000000000000000961"])
+        self.assertEqual(ns1.insert_ids, "7000000000000000961")
+        ns2 = p.parse_args(["comments", "7000000000000000960", "--pin-cid", "7000000000000000962"])
+        self.assertEqual(ns2.pin_cid_opt, "7000000000000000962")
+
+        aid = "7000000000000000960"
+        target_cid = "7000000000000000961"
+        vid_url = f"https://www.douyin.com/video/{aid}"
+        budget = dread.ReadBudget(timeout_s=25.0, heartbeat_s=0.0)
+        fake_cdp = mock.MagicMock()
+        fake_cdp.events = []
+        net = dread.NetworkCapture()
+        net.comment_lists.append({
+            "status_code": 0, "total": 9876, "cursor": 20, "has_more": 1,
+            "comments": [{"cid": "7000000000000000101", "aweme_id": aid, "text": "前排高赞热评", "reply_comment_total": 0, "user": {"nickname": "路人甲"}}],
+        })
+        net.comment_list_meta.append({"url": f"https://www.douyin.com/aweme/v1/web/comment/list/?aweme_id={aid}&cursor=0&count=20", "aweme_id": aid, "cursor": "0"})
+
+        def fake_call_fn(fn_decl, args=None, **kw):
+            a = args or {}
+            if a.get("action") == "verify_comment_by_insert_ids":
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "status_code": 0,
+                    "total": 9876,
+                    "matched": True,
+                    "matched_index": 0,
+                    "pinned_comment": {
+                        "cid": target_cid,
+                        "aweme_id": aid,
+                        "text": "我的沉底评论秒级定位",
+                        "create_time": 1735001234,
+                        "digg_count": 0,
+                        "reply_comment_total": 0,
+                        "ip_label": "北京",
+                        "user": {"nickname": "示例账号", "sec_uid": "MS4wLjAB_self", "uid": "10088"},
+                        "reply_comment": [],
+                    },
+                }
+            if "hasArticleDom" in fn_decl:
+                return {"url": vid_url, "ready_state": "complete", "has_video_ready": True}
+            if "found_visible_list" in fn_decl:
+                return {"found_visible_list": True, "total_dom_items": 1, "empty_hint": False, "restricted_text": "", "panel_text": "", "items": []}
+            return True
+
+        def fake_eval(expr, await_promise=False, timeout=15.0):
+            if "hasCaptchaText" in expr:
+                return {"url": vid_url, "title": "热门视频 - 抖音", "hasCaptchaText": False, "visibleCaptchaBoxes": 0, "visibleLoginModal": False, "loginBlocking": False, "unavailable": False}
+            if "autoplay_exists" in expr:
+                return {"play_data_state": "pause", "has_pause_cls": True, "media": [], "autoplay_exists": False}
+            if expr == "location.href":
+                return vid_url
+            return fake_call_fn(expr)
+
+        fake_cdp.call_js_fn.side_effect = fake_call_fn
+        fake_cdp.eval_js.side_effect = fake_eval
+        fake_cdp.call.return_value = {"cookies": [{"name": "sessionid"}]}
+
+        import douyin_browse as _dbrowse
+        args = argparse.Namespace(
+            target=aid, limit=20, cid="", insert_ids=target_cid, pin_cid_opt="",
+            with_replies=False, max_reply_threads=5, replies_of="", sort="hot", keep_page=False,
+        )
+        with mock.patch.object(dread, "_scroll_visible_comment_list", side_effect=AssertionError("Must not scroll for --insert-ids O(1) lookup")), \
+             mock.patch.object(_dbrowse, "jump_to_comment_via_notification", side_effect=AssertionError("Must not open notification drawer for --insert-ids")), \
+             mock.patch.object(dread.time, "sleep", return_value=None):
+            res, code = dread._read_comments_on_page(fake_cdp, net, args, vid_url, aid, budget, t0=1000.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["insert_ids_verified"])
+        self.assertEqual(res["pinned_cid"], target_cid)
+        self.assertEqual(res["meta"]["scroll_rounds"], 0)
+        self.assertTrue(res["meta"]["insert_ids"]["pinned"])
+        self.assertEqual(res["comments"][0]["cid"], target_cid)
+        self.assertEqual(res["comments"][0]["text"], "我的沉底评论秒级定位")
+        self.assertEqual(res["comments"][1]["cid"], "7000000000000000101")
+
 
 if __name__ == "__main__":
     unittest.main()

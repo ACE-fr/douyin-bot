@@ -941,6 +941,85 @@ def count_matching_all_dom_comments(
     return sum(1 for t in raw if _comment_text_matches(str(t), target_text))
 
 
+def verify_comment_by_insert_ids(
+    cdp: Any,
+    aweme_id: str,
+    cid: str,
+    *,
+    template_query: str = "",
+    count: int = 5,
+    timeout: float = 8.0,
+) -> Dict[str, Any]:
+    """
+    O(1) in-page read-only verification of a top-level comment `cid` via
+    `GET /aweme/v1/web/comment/list/?...&insert_ids=<cid>` (auto-signed by bdms).
+    Never mutates window globals or prototypes; safe no-op on mock CDP stubs.
+    """
+    aid_s = str(aweme_id or "").strip()
+    cid_s = str(cid or "").strip()
+    if not aid_s.isdigit() or not cid_s.isdigit():
+        return {
+            "attempted": False,
+            "ok": False,
+            "http_status": 0,
+            "status_code": None,
+            "matched": False,
+            "matched_index": -1,
+            "pinned_comment": None,
+            "error": "missing_or_invalid_aweme_id_or_cid",
+        }
+    timeout_ms = int(max(1000.0, min(15000.0, float(timeout) * 1000.0)))
+    try:
+        raw = call_js_asset(
+            cdp,
+            "page_probe.js",
+            args={
+                "action": "verify_comment_by_insert_ids",
+                "aweme_id": aid_s,
+                "cid": cid_s,
+                "template_query": str(template_query or ""),
+                "count": max(1, min(20, int(count))),
+                "timeout_ms": timeout_ms,
+            },
+            timeout=max(3.0, float(timeout) + 2.0),
+        )
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "ok": False,
+            "http_status": 0,
+            "status_code": None,
+            "matched": False,
+            "matched_index": -1,
+            "pinned_comment": None,
+            "error": repr(exc)[:160],
+        }
+    if not isinstance(raw, dict) or ("matched" not in raw and "status_code" not in raw):
+        return {
+            "attempted": False,
+            "ok": False,
+            "http_status": 0,
+            "status_code": None,
+            "matched": False,
+            "matched_index": -1,
+            "pinned_comment": None,
+            "error": "non_dict_probe_result",
+        }
+    out: Dict[str, Any] = {
+        "attempted": True,
+        "ok": bool(raw.get("ok")),
+        "http_status": int(raw.get("http_status") or 0),
+        "status_code": raw.get("status_code"),
+        "total": raw.get("total"),
+        "matched": bool(raw.get("matched")),
+        "matched_index": int(raw.get("matched_index", -1)),
+        "pinned_comment": raw.get("pinned_comment") if isinstance(raw.get("pinned_comment"), dict) else None,
+    }
+    if raw.get("error"):
+        out["error"] = str(raw["error"])[:160]
+    return out
+
+
 __all__ = [
     "check_comment_restriction",
     "check_safety",
@@ -963,4 +1042,5 @@ __all__ = [
     "click_reply_and_wait_composer",
     "close_reply_composer_cleanly",
     "count_matching_all_dom_comments",
+    "verify_comment_by_insert_ids",
 ]

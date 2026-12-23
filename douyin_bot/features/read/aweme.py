@@ -283,6 +283,8 @@ def _add_comments_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--with-replies", action="store_true", default=False, help="展开并采集楼中楼子回复（reply_count > 0）")
     p.add_argument("--max-reply-threads", type=int, default=5, help="--with-replies 最多展开的父评论条数（默认 5）")
     p.add_argument("--cid", default="", help="定向置顶定位指定评论 cid（热门作品沉底评论自动通过通知卡片直达）")
+    p.add_argument("--insert-ids", dest="insert_ids", default="", help="通过服务端 insert_ids 参数 O(1) 定向置顶核验指定顶层评论 cid（无需翻页，支持万评热帖审计）")
+    p.add_argument("--pin-cid", dest="pin_cid_opt", default="", help="--insert-ids 的别名：O(1) 定向置顶指定评论 cid")
     p.add_argument("--replies-of", default="", help="仅展开并采集指定评论 cid 的楼中楼子回复")
     p.add_argument("--sort", choices=["hot", "time"], default="hot", help="评论排序方式（hot|time，默认 hot）")
     p.add_argument("--keep-page", action="store_true", default=False, help="结束后不停泊 work Tab")

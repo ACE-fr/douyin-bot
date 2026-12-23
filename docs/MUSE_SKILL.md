@@ -71,9 +71,11 @@
    - **优先纯文本零传输**：直接读取 JSON 中的标题文案、`digg_count`/`comment_count`、热评、`chapter_abstract`/`chapters`（抖音 AI 章节摘要）以及 `transcript`。若 `transcript.source == "xhr_caption"`，工具会自动跳过音频提取（`audio.skipped_reason == "xhr_caption_present"`）。
    - **按需视觉理解**：视频直接 `scp` 单张 `storyboard_path`（`<120KB` 拼图，`storyboard_grid` 如 `3x3`）交给云端 VLM 一次看懂全局画面，无需逐帧拉取；图文/长文按需拉取关键图。
    - **按需听觉理解**：仅当无原生字幕且确需听清口播内容时，才 `scp` `audio.path`（已按 DASH 纯音轨 → 原声 `is_original_sound` → 视频流优先级提取的 16kHz 单声道 24kbps `.ogg`/`.mp3`，默认上限 `--audio-max-sec 300`）到云端转写，完毕立刻删除云端临时文件。
-   - 仅巡检评论与楼中楼时用极速零抽帧命令：
+   - 仅巡检评论与楼中楼（或对万评热帖中已知 `cid` 执行 `O(1)` 服务端置顶核验）时用极速零抽帧命令：
      ```bash
      douyin-ctl.py comments 7000000000000000001 --limit 20 --with-replies
+     # 万评热帖按 cid 执行 O(1) 零翻页置顶审计（返回 comments[0] 与 insert_ids_verified）：
+     douyin-ctl.py comments 7000000000000000001 --insert-ids 7000000000000000101 --limit 5
      ```
 5. **受控回复与作品互动**（全部写操作均受白名单、`send.env`、5 态账本与三层安全护栏保护；Muse 调用 `say`/`reply --send` 必须带确定性 `--task-id`）：
    ```bash
@@ -145,7 +147,7 @@
 | **`3`** | 验证码 / 安全验证 / 登录失效 / `PAUSED_FOR_HUMAN` | **立即中止本轮所有抖音读写任务，绝不尝试绕过或重试！** 立刻通知用户并附上下方临时 VNC 人工恢复指引。 |
 | **`4`** | 明确失败（`FAILED_DEFINITE`：作品不可见、URL 漂移、元素遮挡、状态 `unclear`、接口拒发、私信红叹号或拒发 Toast） | 检查 `error_category`、`human_message`、`retryable`、`toast_text` 与 `rate_limited`：<br>• 若 `rate_limited=true`：已自动进入退避冷却（15m → 1h → 6h），立刻停止本轮写入。<br>• 若返回 `diag_screenshot`：可按需 `scp` 该小图到云端 VLM 识别弹窗/DOM 变化（阅后删除），切勿盲目循环重试。<br>• 若为明确业务限制（如 `3002123` 作者限评、对方未关注限发、`favorite_unsupported_on_article`）：直接放弃（绝不误当成验证码退出码 `3`）。 |
 | **`5`** | 安全闸拦截（零点击） | 按 `error` / `blocked_by` 分支处理，**绝不绕过**：<br>• `account_mismatch` → **立即告警用户并停止所有写操作**，等待用户确认登录账号。<br>• `rate_limit_cooldown_active`（`rate_limit_cooldown:*`）→ 严格等待至 `cooldown.retry_after`（剩余 `cooldown_remaining_sec` 秒），切勿擅自 `fsm clear-cooldown`。<br>• `write_fuse_tripped` → 已达高阈值防失控写熔断上限（`DOUYIN_BOT_FUSE_*` / `SEESTARS_FUSE_*`），停止同桶写入并提醒用户核查。<br>• `ALLOW_SEND!=1` / 非白名单会话 → 尊重门禁，停止写入。 |
-| **`6`** | `UNKNOWN_NEED_AUDIT`（提交状态未决或账本待审计阻塞） | **严禁自动重试！** 必须先调用只读命令（`comments` / `read` / `read-chat`）确认远端是否已生效：<br>• 若 `detail` 含 `image_confirmed_text_unverified`（图文并传图片已送达、文本未验真），**严禁重跑带 `--image` 的命令**，确认后按需改用新 `--task-id` 仅补发纯文本。<br>• 仅在只读审计证实远端确未生效时，才允许使用相同 `--task-id` 显式加 `--audit-retry` 补发一次。 |
+| **`6`** | `UNKNOWN_NEED_AUDIT`（提交状态未决或账本待审计阻塞） | **严禁自动重试！** 必须先调用只读命令（`comments` / `read` / `read-chat`）确认远端是否已生效：<br>• 高评/万评作品若已知候选 `cid`（如 `dom_cid` 或历史记录），直接用 `douyin-ctl.py comments <aweme_id> --insert-ids <cid> --limit 5` 执行 `O(1)` 服务端置顶核验，无需在热评排序列表中盲目翻页；无 `cid` 时也可结合返回的 `diag_screenshot` 辅助确认。<br>• 若 `detail` 含 `image_confirmed_text_unverified`（图文并传图片已送达、文本未验真），**严禁重跑带 `--image` 的命令**，确认后按需改用新 `--task-id` 仅补发纯文本。<br>• 仅在只读审计证实远端确未生效时，才允许使用相同 `--task-id` 显式加 `--audit-retry` 补发一次。 |
 | **`75`** | 并发忙锁或等锁超时（`run-with-lock.sh`） | 说明另一条任务正在占用 CDP 锁（`stdout` 含 `lock_busy` JSON）。跳过本步或稍后退避重试，**禁止**强加 `--no-lock` 并发执行写操作。 |
 
 > 若出现退出码 `1`（SSH 断连或未捕获运行时异常），先检查网络与 `status`，最多轻度退避重试一次，仍异常则汇报用户。

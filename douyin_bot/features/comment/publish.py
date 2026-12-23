@@ -46,6 +46,7 @@ from .helpers import (
     classify_publish_outcome,
     evaluate_ledger_precheck,
     extract_aweme_id,
+    extract_new_dom_comment_cid,
     is_chat_url,
     normalize_comment_text,
     parse_target,
@@ -60,6 +61,7 @@ from .reply_modal import (
     click_and_wait_three_signals,
     click_reply_and_wait_composer,
     close_reply_composer_cleanly,
+    collect_dom_comment_items_with_meta,
     count_matching_all_dom_comments,
     detect_page_type,
     expand_comment_section,
@@ -70,6 +72,7 @@ from .reply_modal import (
     read_draft_signals,
     read_thread_replies_for_item,
     scroll_and_find_comment_item,
+    verify_comment_by_insert_ids,
 )
 
 CDPClient = cdp_mod.CDPClient
@@ -364,6 +367,7 @@ def run_comment(
         "playback": {},
         "panel_info": {},
         "snap_before": {},
+        "thread_replies_before": [],
         "comments_before_summary": {},
         "dedupe": {},
         "ledger_target": initial_lkey,
@@ -548,6 +552,7 @@ def run_comment(
                 dry_precheck = evaluate_ledger_precheck(ex_d, max_attempts=args.max_attempts, audit_retry=bool(args.audit_retry))
 
             thread_snap = read_thread_replies_for_item(c, net, st["item_nonce"] or "", resolved_target_cid)
+            st["thread_replies_before"] = list(thread_snap.get("replies") or [])
             dedupe = check_duplicate_comments(thread_snap["replies"], author_substr=args.author, target_text=text, mode=args.dedupe)
             dedupe["scope"] = "reply_thread"
             dedupe["thread_replies_checked"] = len(thread_snap["replies"])
@@ -870,7 +875,27 @@ def run_comment(
                 "payload": {"reply_to": reply_to or None, "ledger_target": st["ledger_target"], "ledger_action_type": st["ledger_action_type"], "claim": ctx.extra.get("claim_result"), **d},
             }
 
+        try:
+            c.pause_media()
+        except Exception:
+            pass
+
+        before_cids = {
+            str(it.get("cid") or "").strip()
+            for it in list(st["snap_before"].get("dom_items") or []) + list(st["snap_before"].get("comments") or [])
+            if isinstance(it, dict) and str(it.get("cid") or "").strip()
+        }
         if is_reply:
+            for r in st.get("thread_replies_before") or []:
+                if isinstance(r, dict) and str(r.get("cid") or "").strip():
+                    before_cids.add(str(r.get("cid")).strip())
+            try:
+                nested_before = collect_dom_comment_items_with_meta(c, include_nested=True)
+                for it in (nested_before.get("items") if isinstance(nested_before, dict) else None) or []:
+                    if isinstance(it, dict) and str(it.get("cid") or "").strip():
+                        before_cids.add(str(it.get("cid")).strip())
+            except Exception:
+                pass
             before_same_text_dom = count_matching_all_dom_comments(c, text, item_nonce=st["item_nonce"])
         else:
             before_same_text_dom = sum(
@@ -882,24 +907,49 @@ def run_comment(
         net.reset_publish()
         st["composer_dirty"] = False
         ctx.dispatched = True
+        t_enter = time.time()
         c.dispatch_key("Enter", "Enter", 13)
-        return {"dispatched": True, "before_same_text_dom": before_same_text_dom}
+        return {
+            "dispatched": True,
+            "before_same_text_dom": before_same_text_dom,
+            "before_cids": before_cids,
+            "t_enter": t_enter,
+        }
 
     def _verify(ctx: WriteWorkflowContext, disp: Dict[str, Any]) -> Dict[str, Any]:
         c, aweme_id = ctx.cdp, st["aweme_id"]
         before_same_text_dom = int(disp.get("before_same_text_dom") or 0)
+        before_cids = set(disp.get("before_cids") or ())
         publish_res: Optional[Dict[str, Any]] = None
         toast_text = ""
         dom_matched = False
+        dom_cid = ""
+        dom_reply_id = ""
+        reply_parent_cid = str((st.get("reply_target_info") or {}).get("cid") or "").strip() if is_reply else ""
+        author_hint = str(getattr(args, "author", "") or "").strip()
 
-        wait_dl = time.time() + 5.5
+        def _pick_pub() -> Optional[Dict[str, Any]]:
+            if not net.publish_responses:
+                return None
+            for r in reversed(net.publish_responses):
+                if r.get("parse_ok"):
+                    return r
+            return net.publish_responses[-1]
+
+        t_enter = float(disp.get("t_enter") or time.time())
+        wait_dl = t_enter + 5.5
+        max_wait_dl = t_enter + 12.0
         got_xhr_ts: Optional[float] = None
+        unparsed_dom_ts: Optional[float] = None
         while time.time() < wait_dl:
             c.pump_events(0.30)
-            net.collect(c, include_unfinished_publish=(time.time() > wait_dl - 1.0))
-            if net.publish_responses and publish_res is None:
-                publish_res = net.publish_responses[-1]
-                got_xhr_ts = time.time()
+            net.collect(c, include_unfinished_publish=False)
+            cand_pub = _pick_pub()
+            if cand_pub is not None:
+                if publish_res is None or (not publish_res.get("parse_ok") and cand_pub.get("parse_ok")):
+                    publish_res = cand_pub
+                if got_xhr_ts is None:
+                    got_xhr_ts = time.time()
                 if publish_res.get("status_code") not in (None, 0):
                     time.sleep(0.35)
                     toast_text = safety.capture_visible_toast(c) or toast_text
@@ -907,34 +957,133 @@ def run_comment(
 
             if is_reply:
                 after_same_text_dom = count_matching_all_dom_comments(c, text, item_nonce=st["item_nonce"])
+                if after_same_text_dom > before_same_text_dom:
+                    dom_matched = True
+                if dom_matched and not dom_cid and not (publish_res and publish_res.get("cid")):
+                    try:
+                        col_now = collect_dom_comment_items_with_meta(c, include_nested=True)
+                        c_items = (col_now.get("items") if isinstance(col_now, dict) else None) or []
+                        dc_hit, dr_hit = extract_new_dom_comment_cid(
+                            c_items, text, before_cids, author_hint=author_hint, parent_cid=reply_parent_cid
+                        )
+                        if dc_hit:
+                            dom_cid = dc_hit
+                            dom_reply_id = dr_hit or dom_reply_id
+                    except Exception:
+                        pass
             else:
                 snap_now = read_comments_snapshot(c, net, aweme_id=aweme_id)
                 after_same_text_dom = sum(1 for item in snap_now["dom_items"] if _comment_text_matches(item.get("text") or "", text))
-            if after_same_text_dom > before_same_text_dom:
-                dom_matched = True
+                dc_hit, _ = extract_new_dom_comment_cid(
+                    snap_now["dom_items"], text, before_cids, author_hint=author_hint
+                )
+                if dc_hit:
+                    dom_cid = dc_hit
+                if after_same_text_dom > before_same_text_dom or bool(dom_cid):
+                    dom_matched = True
+
+            pub_cid = str((publish_res or {}).get("cid") or "").strip()
+            if (net.publish_requests and not net.publish_responses) or (dom_matched and not pub_cid and not dom_cid):
+                wait_dl = max(wait_dl, max_wait_dl)
+
+            if not net.publish_responses and time.time() >= wait_dl - 0.8:
+                net.collect(c, include_unfinished_publish=True)
+                cand_pub = _pick_pub()
+                if cand_pub is not None:
+                    publish_res = cand_pub
+                    pub_cid = str(publish_res.get("cid") or "").strip()
+                    if got_xhr_ts is None:
+                        got_xhr_ts = time.time()
+                    if publish_res.get("status_code") not in (None, 0):
+                        time.sleep(0.35)
+                        toast_text = safety.capture_visible_toast(c) or toast_text
+                        break
 
             if publish_res and dom_matched:
-                break
-            if publish_res and publish_res.get("status_code") == 0 and publish_res.get("cid") and got_xhr_ts and (time.time() - got_xhr_ts >= 1.8):
+                if pub_cid or dom_cid:
+                    break
+                if not publish_res.get("parse_ok"):
+                    if unparsed_dom_ts is None:
+                        unparsed_dom_ts = time.time()
+                        wait_dl = max(wait_dl, min(max_wait_dl, unparsed_dom_ts + 1.5))
+                    elif time.time() - unparsed_dom_ts >= 1.5:
+                        break
+                else:
+                    break
+            if publish_res and publish_res.get("status_code") == 0 and pub_cid and got_xhr_ts and (time.time() - got_xhr_ts >= 1.8):
                 break
 
         net.collect(c, include_unfinished_publish=True)
-        if net.publish_responses:
-            publish_res = net.publish_responses[-1]
+        cand_pub = _pick_pub()
+        if cand_pub is not None and (publish_res is None or (not publish_res.get("parse_ok") and cand_pub.get("parse_ok"))):
+            publish_res = cand_pub
         if not toast_text and (not publish_res or publish_res.get("status_code") != 0):
             toast_text = safety.capture_visible_toast(c)
 
         snap_post = read_comments_snapshot(c, net, aweme_id=aweme_id)
         if is_reply:
             after_same_text_dom = count_matching_all_dom_comments(c, text, item_nonce=st["item_nonce"])
+            if after_same_text_dom > before_same_text_dom:
+                dom_matched = True
+            if dom_matched and not dom_cid and not (publish_res and publish_res.get("cid")):
+                try:
+                    col_post = collect_dom_comment_items_with_meta(c, include_nested=True)
+                    c_items_post = (col_post.get("items") if isinstance(col_post, dict) else None) or []
+                    dc_hit, dr_hit = extract_new_dom_comment_cid(
+                        c_items_post, text, before_cids, author_hint=author_hint, parent_cid=reply_parent_cid
+                    )
+                    if dc_hit:
+                        dom_cid = dc_hit
+                        dom_reply_id = dr_hit or dom_reply_id
+                except Exception:
+                    pass
         else:
             after_same_text_dom = sum(1 for item in snap_post["dom_items"] if _comment_text_matches(item.get("text") or "", text))
-        if after_same_text_dom > before_same_text_dom:
-            dom_matched = True
+            if not dom_cid:
+                dc_hit, _ = extract_new_dom_comment_cid(
+                    snap_post["dom_items"], text, before_cids, author_hint=author_hint
+                )
+                if dc_hit:
+                    dom_cid = dc_hit
+            if after_same_text_dom > before_same_text_dom or bool(dom_cid):
+                dom_matched = True
 
         post_safety = check_safety(c)
         post_url = post_safety["url"] or str(c.eval_js("location.href") or "")
         post_drifted = extract_aweme_id(post_url) != aweme_id
+
+        candidate_cid = str((publish_res or {}).get("cid") or dom_cid or "").strip()
+        xhr_explicit_reject = bool(
+            publish_res is not None
+            and (
+                (publish_res.get("status_code") not in (None, 0))
+                or (isinstance(publish_res.get("http_status"), int) and 400 <= int(publish_res["http_status"]) < 500)
+            )
+        )
+        insert_ids_check: Optional[Dict[str, Any]] = None
+        insert_ids_verified = False
+        if (
+            not is_reply
+            and candidate_cid
+            and not xhr_explicit_reject
+            and not post_drifted
+            and not post_safety.get("captcha_detected")
+            and not post_safety.get("login_expired")
+        ):
+            tpl_q = net.get_latest_comment_list_query()
+            insert_ids_check = verify_comment_by_insert_ids(
+                c, aweme_id=aweme_id, cid=candidate_cid, template_query=tpl_q
+            )
+            if (
+                insert_ids_check.get("attempted")
+                and insert_ids_check.get("ok")
+                and not insert_ids_check.get("matched")
+            ):
+                time.sleep(0.60)
+                insert_ids_check = verify_comment_by_insert_ids(
+                    c, aweme_id=aweme_id, cid=candidate_cid, template_query=tpl_q
+                )
+            insert_ids_verified = bool(insert_ids_check.get("matched"))
 
         outcome = classify_publish_outcome(
             publish_res=publish_res,
@@ -944,6 +1093,9 @@ def run_comment(
             post_drifted=post_drifted,
             toast_text=toast_text,
             action=ctx.action_type,
+            dom_cid=dom_cid,
+            dom_reply_id=dom_reply_id,
+            insert_ids_verified=insert_ids_verified,
         )
         if outcome["pause_for_human"]:
             log_safety_pause(f"comment_submit_{outcome['reason']}", f"aweme={aweme_id} task={task_id}", db_path=ctx.db_path)
@@ -952,6 +1104,14 @@ def run_comment(
                 f"comment_{outcome['ledger_status'].lower()}",
                 f"task={task_id} aweme={aweme_id} cid={outcome['cid'] or ''} reason={outcome['reason']}",
                 db_path=ctx.db_path,
+            )
+
+        failure_diag: Dict[str, Any] = {}
+        if outcome["ledger_status"] != ledger.STATUS_CONFIRMED and not outcome["pause_for_human"]:
+            failure_diag = diag.capture_failure_diag(
+                c,
+                f"{ctx.action_type}_{outcome['ledger_status'].lower()}",
+                hint={"aweme_id": aweme_id, "reason": outcome["reason"]},
             )
 
         shot_info = None
@@ -965,6 +1125,9 @@ def run_comment(
         return {
             "status": outcome["ledger_status"],
             "cid": outcome["cid"],
+            "dom_cid": dom_cid or None,
+            "insert_ids_verified": insert_ids_verified,
+            "insert_ids_check": insert_ids_check,
             "detail": outcome["reason"],
             "error": outcome["reason"],
             "exit_code": outcome["exit_code"],
@@ -984,9 +1147,12 @@ def run_comment(
                 "url": post_url,
                 "drifted": post_drifted,
                 "cid": outcome["cid"],
+                "dom_cid": dom_cid or None,
                 "reply_id": outcome.get("reply_id"),
                 "xhr_confirmed": outcome["xhr_confirmed"],
                 "dom_confirmed": outcome["dom_confirmed"],
+                "insert_ids_verified": insert_ids_verified,
+                "insert_ids_check": insert_ids_check,
                 "dual_verified": outcome["dual_verified"],
                 "rate_limited": bool(outcome.get("rate_limited", False)),
                 "reason": outcome["reason"],
@@ -1008,9 +1174,11 @@ def run_comment(
                     "dom_item_count": snap_post["dom_item_count"],
                     "header_count": snap_post["header_count"],
                     "dom_matched": dom_matched,
+                    "dom_cid": dom_cid or None,
                 },
                 "safety_after": post_safety,
                 "screenshot": shot_info,
+                **failure_diag,
             },
         }
 

@@ -1459,5 +1459,301 @@ class TestQABugfixRegressions(unittest.TestCase):
             shared_cdp.close.assert_not_called()
 
 
+class TestIssue1HotVideoReceiptRecoveryAndInsertIds(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.db_path = self.tmp / "state.db"
+        _init_temp_state_db(self.db_path)
+        self.env_file = self.tmp / "send.env"
+        self.env_file.write_text("DOUYIN_BOT_ALLOW_SEND=1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_fake_cdp(self, url: str = "https://www.douyin.com/video/7000000000000000003"):
+        fake = mock.MagicMock()
+        fake.target_id = "WORK_ISSUE1"
+        fake.events = []
+        fake.eval_js.side_effect = lambda expr, **kw: url if "location.href" in expr else True
+        fake.capture_jpeg.return_value = {"path": str(self.tmp / "diag_issue1.jpg"), "bytes": 23456}
+        return fake
+
+    def test_classify_publish_outcome_evicted_body_dom_cid_and_insert_ids_matrix(self):
+        # 1. Evicted XHR body + DOM Fiber cid + insert_ids_verified -> dual-confirmed CONFIRMED with cid!
+        p_evicted = dc.parse_publish_payload(
+            None, 200, body_fetch_error="RuntimeError('No resource with given identifier')", body_evicted=True
+        )
+        self.assertTrue(p_evicted["body_evicted"])
+        o1 = dc.classify_publish_outcome(
+            p_evicted,
+            dom_matched=True,
+            dom_cid="7000000000000000701",
+            insert_ids_verified=True,
+        )
+        self.assertTrue(o1["ok"])
+        self.assertEqual(o1["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o1["exit_code"], dc.EXIT_OK)
+        self.assertEqual(o1["cid"], "7000000000000000701")
+        self.assertTrue(o1["dual_verified"])
+        self.assertTrue(o1["insert_ids_verified"])
+        self.assertEqual(o1["reason"], "dual_verified_dom_fiber_and_insert_ids")
+
+        # 2. Evicted XHR body + DOM Fiber cid (even if insert_ids wasn't available, e.g. sub-reply) -> CONFIRMED with cid!
+        o2 = dc.classify_publish_outcome(
+            p_evicted,
+            dom_matched=True,
+            dom_cid="7000000000000000702",
+            dom_reply_id="7000000000000000201",
+            insert_ids_verified=False,
+        )
+        self.assertTrue(o2["ok"])
+        self.assertEqual(o2["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o2["cid"], "7000000000000000702")
+        self.assertEqual(o2["reply_id"], "7000000000000000201")
+        self.assertEqual(o2["reason"], "dom_fiber_confirmed_evicted_xhr")
+
+        # 3. Hot-sort hid DOM item, but insert_ids verified candidate cid -> CONFIRMED with cid!
+        o3 = dc.classify_publish_outcome(
+            None,
+            dom_matched=False,
+            dom_cid="7000000000000000703",
+            insert_ids_verified=True,
+        )
+        self.assertTrue(o3["ok"])
+        self.assertEqual(o3["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o3["cid"], "7000000000000000703")
+        self.assertEqual(o3["reason"], "confirmed_by_insert_ids")
+
+        # 4. Authoritative XHR status_code=0 + cid MUST NOT downgrade when insert_ids has transient failure
+        p_ok = dc.parse_publish_payload({"status_code": 0, "comment": {"cid": "7000000000000000704"}}, 200)
+        o4 = dc.classify_publish_outcome(p_ok, dom_matched=False, insert_ids_verified=False)
+        self.assertTrue(o4["ok"])
+        self.assertEqual(o4["ledger_status"], da.STATUS_CONFIRMED)
+        self.assertEqual(o4["cid"], "7000000000000000704")
+
+        # 5. Evicted XHR body + no DOM match -> UNKNOWN_NEED_AUDIT with precise evicted_publish_body reason
+        o5 = dc.classify_publish_outcome(p_evicted, dom_matched=False)
+        self.assertFalse(o5["ok"])
+        self.assertEqual(o5["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(o5["exit_code"], dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(o5["reason"], "evicted_publish_body+dom_not_matched")
+
+        # 6. Explicit backend rejection STILL overrides optimistic DOM Fiber cid!
+        p_rej = dc.parse_publish_payload({"status_code": 2154, "status_msg": "操作频繁"}, 200)
+        o6 = dc.classify_publish_outcome(p_rej, dom_matched=True, dom_cid="7000000000000000706")
+        self.assertFalse(o6["ok"])
+        self.assertEqual(o6["ledger_status"], da.STATUS_FAILED_DEFINITE)
+        self.assertIsNone(o6["cid"])
+
+    def test_extract_new_dom_comment_cid_filters_before_cids_and_prefers_author(self):
+        before = {"7000000000000000101", "7000000000000000102"}
+        dom_items = [
+            {"cid": "7000000000000000101", "author": "示例账号", "text": "同文旧评论"},
+            {"cid": "7000000000000000103", "author": "路人甲", "text": "同文旧评论"},
+            {"cid": "7000000000000000104", "author": "示例账号🐙", "text": "同文旧评论"},
+        ]
+        cid, rid = dc.extract_new_dom_comment_cid(dom_items, "同文旧评论", before, author_hint="示例账号")
+        self.assertEqual(cid, "7000000000000000104")
+        self.assertEqual(rid, "")
+
+    def test_run_comment_evicted_xhr_recovers_cid_via_dom_fiber_and_insert_ids(self):
+        aweme_id = "7000000000000000003"
+        recovered_cid = "7000000000000000711"
+        fake_cdp = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+
+        def _on_dispatch_key(key, *a, **kw):
+            if key == "Enter":
+                fake_cdp.events.extend([
+                    {
+                        "method": "Network.requestWillBeSent",
+                        "params": {"requestId": "pub_ev_1", "type": "XHR", "request": {"method": "POST", "url": "https://www.douyin.com/aweme/v1/web/comment/publish?aid=6383"}},
+                    },
+                    {
+                        "method": "Network.responseReceived",
+                        "params": {"requestId": "pub_ev_1", "type": "XHR", "response": {"status": 200, "url": "https://www.douyin.com/aweme/v1/web/comment/publish?aid=6383", "headers": {"content-type": "application/json"}}},
+                    },
+                    {
+                        "method": "Network.loadingFinished",
+                        "params": {"requestId": "pub_ev_1", "encodedDataLength": 512},
+                    },
+                ])
+
+        def _fake_call(method, params=None, timeout=15.0):
+            if method == "Network.getResponseBody":
+                raise RuntimeError("CDP Network.getResponseBody error: {'code': -32000, 'message': 'No resource with given identifier found'}")
+            if method == "Network.getCookies":
+                return {"cookies": [{"name": "sessionid"}]}
+            return {}
+
+        fake_cdp.dispatch_key.side_effect = _on_dispatch_key
+        fake_cdp.call.side_effect = _fake_call
+        loc = {
+            "found": True, "idx": 0, "tier": 2, "tier_label": "#merge-all-comment-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        snap_before = {
+            "xhr_total": 4831, "dom_item_count": 14, "header_count": 4831, "audit_reliable": True,
+            "comments": [{"cid": "7000000000000000101", "author": "热评用户", "text": "前排热评", "source": "xhr"}],
+            "dom_items": [{"cid": "7000000000000000101", "author": "热评用户", "text": "前排热评", "source": "dom_fiber"}],
+        }
+        snap_after = {
+            "xhr_total": 4831, "dom_item_count": 15, "header_count": 4832, "audit_reliable": True,
+            "comments": snap_before["comments"],
+            "dom_items": [
+                {"cid": recovered_cid, "author": "示例账号", "text": "万评视频评论回执恢复测试", "source": "dom_fiber"},
+                *snap_before["dom_items"],
+            ],
+        }
+        insert_ok = {
+            "attempted": True,
+            "ok": True,
+            "http_status": 200,
+            "status_code": 0,
+            "total": 4832,
+            "matched": True,
+            "matched_index": 0,
+            "pinned_comment": {"cid": recovered_cid, "text": "万评视频评论回执恢复测试"},
+        }
+
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", side_effect=[snap_before, snap_after, snap_after]), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 95.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "万评视频评论回执恢复测试"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "万评视频评论回执恢复测试"},
+             ]), \
+             mock.patch.object(dc, "verify_comment_by_insert_ids", return_value=insert_ok) as m_ins, \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res, code = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="万评视频评论回执恢复测试", author="示例账号", send=True, task_id="t_issue1_evicted"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code, dc.EXIT_OK)
+        self.assertTrue(res["ok"] and res["sent"])
+        self.assertEqual(res["cid"], recovered_cid)
+        self.assertEqual(res["dom_cid"], recovered_cid)
+        self.assertTrue(res["insert_ids_verified"])
+        self.assertTrue(res["dual_verified"])
+        self.assertTrue(res["publish_xhr"]["body_evicted"])
+        self.assertGreaterEqual(fake_cdp.pause_media.call_count, 2)
+        m_ins.assert_called_once()
+        row = da.get_action("t_issue1_evicted", aweme_id, "comment", db_path=self.db_path)
+        self.assertEqual(row["status"], da.STATUS_CONFIRMED)
+        self.assertEqual(row["cid"], recovered_cid)
+
+    def test_run_comment_dynamic_wait_extends_past_5_5s_and_unknown_attaches_diag_screenshot(self):
+        aweme_id = "7000000000000000003"
+        late_cid = "7000000000000000712"
+        loc = {
+            "found": True, "idx": 0, "tier": 2, "tier_label": "#merge-all-comment-container",
+            "click_point": {"x": 240.0, "y": 387.0, "offset_x": 80.0},
+            "occlusion": {"ok": True, "inside": True, "in_header": False},
+        }
+        snap_empty = {"xhr_total": 5000, "dom_item_count": 12, "header_count": 5000, "audit_reliable": True, "comments": [], "dom_items": []}
+
+        # Part A: Publish XHR stays in-flight until t_enter + 7.2s (> old 5.5s cutoff) -> dynamic wait extends to 12s and confirms!
+        clock = [1000.0]
+
+        def _fake_time():
+            return clock[0]
+
+        fake_cdp1 = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+
+        def _fake_pump(dur=0.3):
+            clock[0] += 1.2
+
+        fake_cdp1.pump_events.side_effect = _fake_pump
+
+        def _fake_collect_slow(net_self, cdp_obj, include_unfinished_publish=False):
+            if cdp_obj.dispatch_key.called:
+                if not net_self.publish_requests:
+                    net_self.publish_requests.append({"request_id": "slow_pub_1", "method": "POST", "url": "https://www.douyin.com/aweme/v1/web/comment/publish"})
+                # While still in-flight before 11.2s, unfinished flag MUST NOT be set inside loop!
+                if not net_self.publish_responses and clock[0] < 1011.0:
+                    self.assertFalse(include_unfinished_publish)
+                if clock[0] >= 1007.2 and not net_self.publish_responses:
+                    net_self.publish_responses.append(
+                        dc.parse_publish_payload({"status_code": 0, "comment": {"cid": late_cid, "aweme_id": aweme_id}}, 200)
+                    )
+
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp1), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_empty), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 95.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "慢网回执测试"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "慢网回执测试"},
+             ]), \
+             mock.patch.object(dc.CommentNetworkCapture, "collect", _fake_collect_slow), \
+             mock.patch.object(dc, "verify_comment_by_insert_ids", return_value={"attempted": True, "ok": True, "http_status": 200, "status_code": 0, "matched": True}), \
+             mock.patch.object(dc.time, "time", side_effect=_fake_time), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_slow, code_slow = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="慢网回执测试", send=True, task_id="t_issue1_slow"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code_slow, dc.EXIT_OK)
+        self.assertEqual(res_slow["cid"], late_cid)
+        self.assertTrue(res_slow["insert_ids_verified"])
+        self.assertTrue(res_slow["dual_verified"])
+
+        # Part B: Genuine UNKNOWN_NEED_AUDIT captures diagnostic screenshot into payload!
+        clock2 = [2000.0]
+        fake_cdp2 = self._make_fake_cdp(f"https://www.douyin.com/video/{aweme_id}")
+        fake_cdp2.pump_events.side_effect = lambda dur=0.3: clock2.__setitem__(0, clock2[0] + 1.5)
+        with mock.patch.object(dc, "get_work_tab", return_value={"id": "WORK_ISSUE1", "url": "about:blank", "webSocketDebuggerUrl": "ws://mock"}), \
+             mock.patch.object(dc, "CDPClient", return_value=fake_cdp2), \
+             mock.patch.object(dc, "check_safety", return_value={"has_login_cookie": True, "captcha_detected": False, "login_expired": False, "unavailable": False, "url": f"https://www.douyin.com/video/{aweme_id}"}), \
+             mock.patch.object(dc, "read_and_stop_playback", return_value={"actions": [], "after": {"all_media_paused": True}}), \
+             mock.patch.object(dc, "detect_page_type", return_value="video"), \
+             mock.patch.object(dc, "expand_comment_section", return_value={"action": "video_comment_section"}), \
+             mock.patch.object(dc, "check_comment_restriction", return_value={"restricted": False}), \
+             mock.patch.object(dc, "read_comments_snapshot", return_value=snap_empty), \
+             mock.patch.object(dc, "locate_and_prepare_input_box", return_value=loc), \
+             mock.patch.object(dc, "click_and_wait_three_signals", return_value={"ready": True, "attempts": 1, "ready_ms": 95.0, "focus_class": True, "draft_mounted": True, "active_focused": True}), \
+             mock.patch.object(dc, "read_draft_signals", side_effect=[
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": ""},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "未知回执截图测试"},
+                 {"exists": True, "focus_class": True, "draft_mounted": True, "active_focused": True, "draft_text": "未知回执截图测试"},
+             ]), \
+             mock.patch.object(dc.time, "time", side_effect=lambda: clock2[0]), \
+             mock.patch.object(dc.time, "sleep", return_value=None), \
+             mock.patch.object(dc, "park_work_and_refocus_chat", return_value={"parked": True, "closed_extra_tabs": 0, "chat_refocused": True}):
+            res_unk, code_unk = dc.run_comment(
+                _make_args(target_opt=aweme_id, text_opt="未知回执截图测试", send=True, task_id="t_issue1_unk_diag"),
+                db_path=self.db_path,
+                send_env_file=self.env_file,
+            )
+
+        self.assertEqual(code_unk, dc.EXIT_UNKNOWN_AUDIT)
+        self.assertEqual(res_unk["ledger_status"], da.STATUS_UNKNOWN_NEED_AUDIT)
+        self.assertEqual(res_unk["diag_screenshot"], str(self.tmp / "diag_issue1.jpg"))
+        self.assertEqual(res_unk["diag_bytes"], 23456)
+        self.assertEqual(res_unk["diag_hint"]["aweme_id"], aweme_id)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

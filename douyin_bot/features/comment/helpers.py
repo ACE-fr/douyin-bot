@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+import urllib.parse
 
 from douyin_bot.adapters.douyin import endpoints as ep
 from douyin_bot.adapters.douyin import errors as dy_errors
@@ -361,11 +362,67 @@ def evaluate_comment_restriction(detail_info: Optional[Dict[str, Any]], dom_rest
     return {"restricted": False, "reason": "", "source": "", "error_code": None, "error_category": None, "human_message": "", "retryable": False, "detail": ""}
 
 
-def parse_publish_payload(payload: Any, http_status: int) -> Dict[str, Any]:
+def extract_new_dom_comment_cid(
+    dom_items: List[Dict[str, Any]],
+    target_text: str,
+    before_cids: Optional[Set[str]] = None,
+    *,
+    author_hint: str = "",
+    parent_cid: str = "",
+) -> Tuple[str, str]:
+    """
+    Extract (dom_cid, dom_reply_id) from any newly appeared Fiber-backed DOM comment item
+    matching `target_text` (whose `cid` was not in `before_cids`), preferring author-matched items.
+    """
+    seen_before = before_cids or set()
+    author_key = normalize_comment_text(author_hint).lower()
+    want_parent = str(parent_cid or "").strip()
+    author_hits: List[Tuple[str, str]] = []
+    text_hits: List[Tuple[str, str]] = []
+
+    for item in dom_items or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("cid") or "").strip()
+        if not cid or cid == "0" or cid in seen_before:
+            continue
+        if want_parent:
+            if item.get("is_nested") is False:
+                continue
+            item_rid = str(item.get("reply_id") or "").strip()
+            if item_rid and item_rid != "0" and item_rid != want_parent:
+                continue
+        txt_ok = _comment_text_matches(str(item.get("text") or ""), target_text) or bool(
+            item.get("raw_text") and _comment_text_matches(str(item.get("raw_text") or ""), target_text)
+        )
+        if not txt_ok:
+            continue
+        raw_rid = str(item.get("reply_id") or "").strip()
+        resolved_rid = "" if raw_rid == "0" else (raw_rid or want_parent)
+        ia = normalize_comment_text(str(item.get("author") or "")).lower()
+        if author_key and ia and (author_key in ia or ia in author_key):
+            author_hits.append((cid, resolved_rid))
+        text_hits.append((cid, resolved_rid))
+
+    if author_hits:
+        return author_hits[0]
+    if text_hits:
+        return text_hits[0]
+    return "", ""
+
+
+def parse_publish_payload(
+    payload: Any,
+    http_status: int,
+    *,
+    body_fetch_error: Optional[str] = None,
+    body_evicted: bool = False,
+) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         return {
             "http_status": http_status, "status_code": None, "status_msg": "", "cid": "", "aweme_id": "",
-            "reply_id": "", "reply_to_reply_id": "", "is_captcha_error": False, "is_rate_limit": False, "parse_ok": False,
+            "reply_id": "", "reply_to_reply_id": "", "is_captcha_error": False, "is_rate_limit": False,
+            "parse_ok": False, "body_fetch_error": body_fetch_error, "body_evicted": bool(body_evicted),
         }
     status_code = payload.get("status_code")
     if status_code is not None:
@@ -387,6 +444,8 @@ def parse_publish_payload(payload: Any, http_status: int) -> Dict[str, Any]:
         "is_captcha_error": bool(status_code not in (None, 0) and CAPTCHA_MSG_RE.search(status_msg)),
         "is_rate_limit": bool(status_code in safety.RATE_LIMIT_ERROR_CODES or (status_code not in (None, 0) and safety.RATE_LIMIT_MSG_RE.search(status_msg))),
         "parse_ok": True,
+        "body_fetch_error": body_fetch_error,
+        "body_evicted": bool(body_evicted),
     }
 
 
@@ -398,15 +457,34 @@ def classify_publish_outcome(
     post_drifted: bool = False,
     toast_text: str = "",
     action: str = "comment",
+    *,
+    dom_cid: str = "",
+    dom_reply_id: str = "",
+    insert_ids_verified: bool = False,
 ) -> Dict[str, Any]:
     pr = publish_res or {}
     http_status, status_code, status_msg = pr.get("http_status"), pr.get("status_code"), pr.get("status_msg") or ""
-    cid, reply_id = pr.get("cid") or "", pr.get("reply_id") or ""
+    cid = str(pr.get("cid") or "").strip()
+    reply_id = str(pr.get("reply_id") or "").strip()
+    clean_dom_cid = str(dom_cid or "").strip()
+    clean_dom_rid = str(dom_reply_id or "").strip()
+    resolved_cid = cid or clean_dom_cid
+    resolved_reply_id = reply_id or clean_dom_rid
+
     xhr_status_ok = bool(publish_res and http_status == 200 and status_code == 0)
     xhr_explicit_reject = bool(publish_res is not None and ((status_code not in (None, 0)) or (isinstance(http_status, int) and 400 <= http_status < 500)))
-    xhr_confirmed = bool(xhr_status_ok and (cid or dom_matched))
+    xhr_confirmed = bool(xhr_status_ok and (resolved_cid or dom_matched))
     dom_confirmed = bool(dom_matched and not post_drifted)
-    dual_verified = bool(xhr_confirmed and dom_confirmed)
+    insert_confirmed = bool(insert_ids_verified and resolved_cid and not post_drifted)
+    dom_fiber_confirmed = bool(
+        dom_confirmed
+        and resolved_cid
+        and (publish_res is None or (http_status == 200 and not pr.get("parse_ok")))
+    )
+    dual_verified = bool(
+        (xhr_confirmed and (dom_confirmed or insert_confirmed))
+        or (dom_confirmed and insert_confirmed)
+    )
 
     if xhr_explicit_reject:
         tr = safety.translate_douyin_error(status_code, status_msg=status_msg or (f"HTTP {http_status}" if isinstance(http_status, int) else ""), toast_text=toast_text, action=action)
@@ -414,7 +492,9 @@ def classify_publish_outcome(
         return {
             "ok": False, "ledger_status": ledger.STATUS_FAILED_DEFINITE,
             "exit_code": EXIT_CAPTCHA_OR_AUTH if pause else EXIT_FAILED_DEFINITE,
-            "cid": None, "reply_id": None, "xhr_confirmed": False, "dom_confirmed": dom_confirmed, "dual_verified": False,
+            "cid": None, "reply_id": None,
+            "dom_cid": clean_dom_cid or None, "insert_ids_verified": False,
+            "xhr_confirmed": False, "dom_confirmed": dom_confirmed, "dual_verified": False,
             "rate_limited": bool(pr.get("is_rate_limit") or tr.get("error_category") == "rate_limited"),
             "pause_for_human": pause,
             "reason": f"publish_rejected:code={status_code}:{status_msg[:80]}" if status_code not in (None, 0) else f"publish_http_{http_status}",
@@ -423,13 +503,27 @@ def classify_publish_outcome(
             "toast_text": tr.get("toast_text", toast_text or ""),
         }
 
-    if xhr_confirmed or (dom_confirmed and publish_res is None):
+    if xhr_confirmed or insert_confirmed or dom_fiber_confirmed or (dom_confirmed and publish_res is None):
         pause = bool(post_captcha or post_login_expired)
-        reason = "dual_verified_xhr_and_dom" if dual_verified else ("xhr_confirmed_with_cid" if xhr_confirmed else "dom_confirmed_without_xhr")
+        if xhr_confirmed and dom_confirmed:
+            reason = "dual_verified_xhr_dom_and_insert_ids" if insert_confirmed else "dual_verified_xhr_and_dom"
+        elif xhr_confirmed and insert_confirmed:
+            reason = "dual_verified_xhr_and_insert_ids"
+        elif dom_confirmed and insert_confirmed:
+            reason = "dual_verified_dom_fiber_and_insert_ids"
+        elif xhr_confirmed:
+            reason = "xhr_confirmed_with_cid"
+        elif insert_confirmed:
+            reason = "confirmed_by_insert_ids"
+        elif dom_fiber_confirmed and publish_res is not None:
+            reason = "dom_fiber_confirmed_evicted_xhr" if pr.get("body_evicted") else "dom_fiber_confirmed_unparsed_xhr"
+        else:
+            reason = "dom_confirmed_with_fiber_cid" if resolved_cid else "dom_confirmed_without_xhr"
         return {
             "ok": not pause, "ledger_status": ledger.STATUS_CONFIRMED,
             "exit_code": EXIT_CAPTCHA_OR_AUTH if pause else EXIT_OK,
-            "cid": cid or None, "reply_id": reply_id or None,
+            "cid": resolved_cid or None, "reply_id": resolved_reply_id or None,
+            "dom_cid": clean_dom_cid or None, "insert_ids_verified": bool(insert_confirmed),
             "xhr_confirmed": xhr_confirmed, "dom_confirmed": dom_confirmed, "dual_verified": dual_verified,
             "rate_limited": False, "pause_for_human": pause,
             "reason": f"{reason}_but_post_captcha" if pause else reason,
@@ -445,7 +539,9 @@ def classify_publish_outcome(
             hmsg = tr["human_message"]
         return {
             "ok": False, "ledger_status": ledger.STATUS_FAILED_DEFINITE, "exit_code": EXIT_CAPTCHA_OR_AUTH,
-            "cid": None, "reply_id": None, "xhr_confirmed": False, "dom_confirmed": False, "dual_verified": False,
+            "cid": None, "reply_id": None,
+            "dom_cid": clean_dom_cid or None, "insert_ids_verified": False,
+            "xhr_confirmed": False, "dom_confirmed": False, "dual_verified": False,
             "rate_limited": False, "pause_for_human": True,
             "reason": "captcha_after_submit" if post_captcha else "login_expired_after_submit",
             "error_code": None, "error_category": "captcha_required" if post_captcha else "auth_required",
@@ -459,16 +555,22 @@ def classify_publish_outcome(
         parts.append("no_publish_xhr")
     elif http_status and http_status != 200:
         parts.append(f"http_{http_status}")
-    elif status_code == 0 and not cid:
+    elif status_code == 0 and not resolved_cid:
         parts.append("status_0_missing_cid_and_dom")
+    elif pr.get("body_evicted"):
+        parts.append("evicted_publish_body")
     else:
         parts.append("unparseable_publish_response")
     if not dom_confirmed:
         parts.append("dom_not_matched")
+    elif not resolved_cid:
+        parts.append("dom_missing_cid")
     tr = safety.translate_douyin_error(None, "", toast_text=toast_text, action=action) if toast_text else None
     return {
         "ok": False, "ledger_status": ledger.STATUS_UNKNOWN_NEED_AUDIT, "exit_code": EXIT_UNKNOWN_AUDIT,
-        "cid": None, "reply_id": None, "xhr_confirmed": False, "dom_confirmed": False, "dual_verified": False,
+        "cid": None, "reply_id": None,
+        "dom_cid": clean_dom_cid or None, "insert_ids_verified": False,
+        "xhr_confirmed": False, "dom_confirmed": dom_confirmed, "dual_verified": False,
         "rate_limited": bool(tr and tr.get("error_category") == "rate_limited"), "pause_for_human": False,
         "reason": "+".join(parts), "error_code": tr.get("error_code") if tr else None,
         "error_category": (tr.get("error_category") if tr else None) or "unknown",
@@ -527,8 +629,15 @@ class CommentNetworkCapture:
         while self._seen_pub_rec_count < len(recs):
             rec = recs[self._seen_pub_rec_count]
             self._seen_pub_rec_count += 1
-            parsed = parse_publish_payload(rec.get("payload"), int(rec.get("http_status") or 0))
+            parsed = parse_publish_payload(
+                rec.get("payload"),
+                int(rec.get("http_status") or 0),
+                body_fetch_error=rec.get("body_fetch_error"),
+                body_evicted=bool(rec.get("body_evicted")),
+            )
             parsed["url"] = rec.get("base_url") or str(rec.get("url") or "").split("?")[0]
+            parsed["request_id"] = rec.get("request_id")
+            parsed["finished"] = bool(rec.get("finished", True))
             self.publish_responses.append(parsed)
         fails = self.tap.failures["publish"]
         while self._seen_pub_fail_count < len(fails):
@@ -544,6 +653,25 @@ class CommentNetworkCapture:
         self.drain(cdp)
         self.tap.collect(cdp, include_unfinished_submit=include_unfinished_publish)
         self._sync_publish_views()
+
+    def pick_best_publish_response(self) -> Optional[Dict[str, Any]]:
+        if not self.publish_responses:
+            return None
+        for r in reversed(self.publish_responses):
+            if r.get("parse_ok"):
+                return r
+        return self.publish_responses[-1]
+
+    def get_latest_comment_list_query(self) -> str:
+        reqs = self.tap.requests.get("comment_list") or []
+        for req in reversed(reqs):
+            raw_url = str(req.get("url") or "")
+            if "?" in raw_url:
+                try:
+                    return urllib.parse.urlparse(raw_url).query or ""
+                except Exception:
+                    return raw_url.split("?", 1)[1]
+        return ""
 
     def get_detail_for_aweme(self, aweme_id: str) -> Optional[Dict[str, Any]]:
         for d in reversed(self.details):
@@ -602,5 +730,5 @@ __all__ = [
     "check_three_signals", "verify_draft_text", "_is_transient_nav_error", "_comment_text_matches",
     "_merge_xhr_and_dom_comments", "check_duplicate_comments", "evaluate_ledger_precheck",
     "resolve_comment_ledger_key", "select_reply_target_comment", "evaluate_comment_restriction",
-    "parse_publish_payload", "classify_publish_outcome", "CommentNetworkCapture",
+    "extract_new_dom_comment_cid", "parse_publish_payload", "classify_publish_outcome", "CommentNetworkCapture",
 ]

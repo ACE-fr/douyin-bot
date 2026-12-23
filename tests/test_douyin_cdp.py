@@ -330,8 +330,8 @@ class TestEnsureChatTab(unittest.TestCase):
         self.assertEqual(
             cdpmod.NETWORK_ENABLE_PARAMS,
             {
-                "maxTotalBufferSize": 8 * 1024 * 1024,
-                "maxResourceBufferSize": 2 * 1024 * 1024,
+                "maxTotalBufferSize": 64 * 1024 * 1024,
+                "maxResourceBufferSize": 8 * 1024 * 1024,
             },
         )
         existing = {
