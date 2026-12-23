@@ -35,8 +35,8 @@ jobs:
 
       - name: Install package & verify clean wheel asset bundling
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e .
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install --no-build-isolation -e .
           python -m pip wheel --no-deps --no-build-isolation -w "${RUNNER_TEMP}/wheelhouse" .
           python - "${RUNNER_TEMP}/wheelhouse" <<'PY'
           import sys, zipfile
@@ -66,7 +66,7 @@ jobs:
         run: |
           python -m compileall -q -f bin douyin_bot scripts tests
           bash -n bin/*.sh bin/xdg-open scripts/*.sh
-          node --check douyin_bot/js/*.js
+          for f in douyin_bot/js/*.js; do node --check "$f"; done
 
       - name: Run Offline Unit Test Suite (strict ResourceWarning error mode)
         run: python -W error::ResourceWarning -m unittest discover -s tests -v

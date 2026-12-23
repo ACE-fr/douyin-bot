@@ -40,6 +40,6 @@ python3 scripts/arch-guard.py
 python3 scripts/pii-check.py
 python3 -m compileall -q -f bin douyin_bot scripts tests
 bash -n bin/*.sh bin/xdg-open scripts/*.sh
-command -v node >/dev/null && node --check douyin_bot/js/*.js || true
+if command -v node >/dev/null; then for f in douyin_bot/js/*.js; do node --check "$f"; done; fi
 python3 -W error::ResourceWarning -m unittest discover -s tests
 ```
