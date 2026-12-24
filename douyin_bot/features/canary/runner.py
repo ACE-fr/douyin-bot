@@ -70,6 +70,7 @@ _SENSITIVE_FIELD_REPLACEMENTS: Dict[str, str] = {
     "sender_nickname": "SamplePeer",
     "avatar_alt": "SamplePeer",
     "sender_id": "10000002",
+    "to_user_id": "10000002",
     "conversation_id": "0:1:10000001:10000002",
     "content_name": "SampleAuthor",
     "content_title": "[sanitized share title]",
@@ -298,6 +299,7 @@ def dump_canary_fixtures(
     #    then publish the whole batch. Any failure rolls back to zero new files.
     if not final_texts:
         return []
+    created_target_dir = not target_dir.exists()
     target_dir.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".canary-staging-", dir=target_dir))
     dumped: List[Dict[str, Any]] = []
@@ -352,6 +354,11 @@ def dump_canary_fixtures(
     finally:
         if not keep_staging:
             shutil.rmtree(staging, ignore_errors=True)
+            if created_target_dir:
+                try:
+                    target_dir.rmdir()
+                except OSError:
+                    pass
     return dumped
 
 def _probe_chat_domain(

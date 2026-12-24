@@ -82,7 +82,13 @@ def evidence_tier(spec: Optional[CanaryCheckSpec], result: CanaryCheckResult) ->
 _FALLBACK_SELECTORS_BY_KEY: Dict[str, Sequence[str]] = {
     "player_autoplay_switch": ('[data-e2e="player-container"]', '[data-e2e="feed-active-video"]', "#root"),
     "detail_video_info": ('[data-e2e="feed-active-video"]', '[data-e2e="player-container"]', "#root"),
-    "comment_list": ("#merge-all-comment-container", "#comment-input-container", '[data-e2e="feed-active-video"]', "#root"),
+    "comment_list": (
+        "#merge-all-comment-container",
+        '[data-e2e="video-detail"]',
+        '[data-e2e="feed-active-video"]',
+        '[data-e2e="player-container"]',
+        "#root",
+    ),
     "hot_video_links": ('[data-e2e="feed-right-list-container"]', "main", "#root"),
     "header_bar": ("#root",),
 }
@@ -209,6 +215,7 @@ _ENUM_DETAIL_VALUES = {
         '[contenteditable="true"]',
         '[data-slate-editor="true"]',
         "textarea",
+        "None",
     },
     "e2e_state": {
         "video-player-auto-playing", "video-player-auto-play-on",
@@ -234,7 +241,7 @@ _KNOWN_DETAIL_TOKENS = {
     "timeout", "error", "unknown",
     "no_conversation_items_found", "conversation_fiber_unavailable",
     "chat_composer_not_mounted_or_no_open_conversation",
-    "no_conversation_currently_open", "left_scroller_not_found",
+    "no_conversation_currently_open", "message_list_not_found", "left_scroller_not_found",
     "no_public_video_link_or_tab_feed_discovered_on_hot",
     "no_sample_aweme_provided_or_discovered",
     "aweme_detail_xhr_not_captured", "autoplay_switch_absent_on_page",
@@ -257,6 +264,8 @@ def _safe_detail_value(key: str, value: str) -> Optional[str]:
     if key == "user_digged":
         return v if v in _USER_DIGGED_VALUES else None
     if key in _NUMERIC_DETAIL_KEYS:
+        if v == "None":
+            return v
         return v if _DETAIL_NUM_RE.match(v) else None
     allowed = _ENUM_DETAIL_VALUES.get(key)
     if allowed is not None:

@@ -800,6 +800,18 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
                 "work.conflict_sample", "work", "required", "fail",
                 "reliable=False,reason=tier_a_b_conflict:xhr=inactive,dom=active,has_click_target=True",
             ),
+            CanaryCheckResult(
+                "chat.msg_item_content_anchor", "chat", "degraded", "degraded",
+                "message_list_not_found",
+            ),
+            CanaryCheckResult(
+                "chat.conversation_fiber_null", "chat", "degraded", "pass",
+                "depth=None,biz_type=None,is_muted=None",
+            ),
+            CanaryCheckResult(
+                "chat.msg_input_none", "chat", "degraded", "pass",
+                "engine=none,selector=None",
+            ),
         ]
         manifest = build_manifest(checks, None, {}, [], [])
         text = json.dumps(manifest, ensure_ascii=False)
@@ -839,6 +851,32 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             by_id["work.conflict_sample"]["detail_code"],
             "reliable=False,reason=tier_a_b_conflict:xhr=inactive,dom=active,has_click_target=True",
         )
+        self.assertEqual(
+            by_id["chat.msg_item_content_anchor"]["detail_code"],
+            "message_list_not_found",
+        )
+        self.assertEqual(
+            by_id["chat.conversation_fiber_null"]["detail_code"],
+            "depth=None,biz_type=None,is_muted=None",
+        )
+        self.assertEqual(
+            by_id["chat.msg_input_none"]["detail_code"],
+            "engine=none,selector=None",
+        )
+
+    def test_fallback_selectors_and_to_user_id_sanitization(self) -> None:
+        from douyin_bot.features.canary.runner import sanitize_captured_snapshot
+        from douyin_bot.features.canary.skeleton import _FALLBACK_SELECTORS_BY_KEY
+
+        comment_fbs = _FALLBACK_SELECTORS_BY_KEY["comment_list"]
+        self.assertNotIn("#comment-input-container", comment_fbs)
+        self.assertIn('[data-e2e="video-detail"]', comment_fbs)
+
+        cleaned, _ = sanitize_captured_snapshot(
+            {"to_user_id": "12345678901", "sender_id": "98765432109"}
+        )
+        self.assertEqual(cleaned["to_user_id"], "10000002")
+        self.assertEqual(cleaned["sender_id"], "10000002")
 
     def test_renamed_anchor_exports_fallback_skeleton_with_tier_metadata(self) -> None:
         chat_cdp = self._chat_cdp(degraded=True)
@@ -915,6 +953,16 @@ class TestCanaryDomSkeletonManifest(unittest.TestCase):
             )
             self.assertEqual((target / "canary_a.json").read_text(encoding="utf-8"), "old-a")
             self.assertEqual((target / "keep.txt").read_text(encoding="utf-8"), "unrelated")
+
+            # Newly created empty target dir is also cleaned up on failure.
+            fresh_dir = target / "new-empty-dir"
+            with mock.patch.object(
+                runner_mod.diag_mod, "export_sanitized_fixture",
+                side_effect=OSError("simulated disk failure"),
+            ):
+                with self.assertRaises(OSError):
+                    dump_canary_fixtures({"a": {"x": 1}}, fresh_dir)
+            self.assertFalse(fresh_dir.exists())
 
     def test_dump_fixtures_mid_publish_failure_rolls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1060,7 +1108,16 @@ const newStyleHooks = el('div', {
   'data-e2e': 'composer',
 }, [
   el('span', { 'data-e2e': 'msgInput' }),
-  el('span', { 'data-e2e': 'im_session_row' })
+  el('span', { 'data-e2e': 'im_session_row' }),
+  el('span', { 'data-e2e': 'v2_row' }),
+  el('span', { 'data-e2e': 'phone-13800138000' }),
+  el('span', { 'data-e2e': 'u1234567890123' }),
+  el('svg', { viewBox: '0, .3, 15, 14.9' }),
+  el('svg', { viewBox: '-1 -1 16 16' }),
+  el('svg', { viewBox: '0 0 24' }),
+  el('script', {}),
+  el('style', {}),
+  el('noscript', {})
 ]);
 const badEditor = el('div', {
   contenteditable: 'AliceSecret', 'data-slate-editor': 'yes-secret',
@@ -1091,7 +1148,14 @@ const item = el('div', {
 const wrong = el('div', { 'data-e2e': 'wrong-region' });
 const scope = el('section', { 'data-e2e': 'chat-scope' }, [item]);
 scope._q = { '[data-e2e="conversation-item"]': item };
-const rootLandmark = el('div', { id: 'root' }, [el('div', { 'data-e2e': 'new-anchor-name' })]);
+let deepRootChild = el('div', { 'data-e2e': 'deep-chat-anchor' });
+for (let i = 0; i < 18; i++) deepRootChild = el('div', {}, [deepRootChild]);
+const rootLandmark = el('div', { id: 'root' }, [
+  el('div', { 'data-e2e': 'new-anchor-name' }),
+  el('div', {}, [el('div', {})]),
+  el('script', {}),
+  deepRootChild
+]);
 let deep = el('div', { 'data-e2e': 'leaf' });
 for (let i = 0; i < 10; i++) deep = el('div', {}, [deep]);
 const wide = el('div', {}, Array.from({ length: 400 }, () => el('span', {})));
@@ -1158,6 +1222,14 @@ console.log(JSON.stringify(out));
         self.assertIn('data-e2e="composer"', html)
         self.assertIn('data-e2e="msgInput"', html)
         self.assertIn('data-e2e="im_session_row"', html)
+        self.assertIn('data-e2e="v2_row"', html)
+        self.assertNotIn("13800138000", html)
+        self.assertNotIn("u1234567890123", html)
+        self.assertIn('viewBox="0, .3, 15, 14.9"', html)
+        self.assertIn('viewBox="-1 -1 16 16"', html)
+        self.assertIn('viewBox="[redacted]"', html)
+        for omitted in ("<script", "<style", "<noscript"):
+            self.assertNotIn(omitted, html)
         self.assertNotIn("Alice", html)
         self.assertNotIn("user_123", html)
         self.assertNotIn("vidsecret123", html)
@@ -1195,7 +1267,7 @@ console.log(JSON.stringify(out));
                         "<circle", "<rect"):
             self.assertNotIn(graphic, html)
         self.assertIn('<svg viewBox="0 0 24 24"></svg>', html)
-        self.assertEqual(out["scoped"]["node_count"], 10)
+        self.assertEqual(out["scoped"]["node_count"], 16)
         self.assertFalse(out["scoped"]["truncated"])
         # Hard caps hold even when the caller asks for more.
         self.assertLessEqual(out["deep"]["html"].count("<div"), 7)
@@ -1208,12 +1280,18 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["scopeFallback"]["matched_selector"], '[data-e2e="chat-scope"]')
         self.assertIn('data-e2e="chat-scope"', out["scopeFallback"]["html"])
         self.assertNotIn("wrong-region", out["scopeFallback"]["html"])
-        # Landmark fallback: renamed primary anchor captures #root with new anchor visible.
+        # Landmark fallback: renamed primary anchor captures #root with both shallow
+        # and depth-18 semantic anchors visible, while omitting <script> and empty noise.
         self.assertFalse(out["landmarkFallback"]["found"])
         self.assertEqual(out["landmarkFallback"]["capture_tier"], "fallback")
         self.assertEqual(out["landmarkFallback"]["matched_selector"], "#root")
-        self.assertIn('id="root"', out["landmarkFallback"]["html"])
-        self.assertIn('data-e2e="new-anchor-name"', out["landmarkFallback"]["html"])
+        fb_html = out["landmarkFallback"]["html"]
+        self.assertIn('id="root"', fb_html)
+        self.assertIn('data-e2e="new-anchor-name"', fb_html)
+        self.assertIn('data-e2e="deep-chat-anchor"', fb_html)
+        self.assertNotIn("<script", fb_html)
+        self.assertEqual(fb_html.count("<div></div>"), 0)
+        self.assertFalse(out["landmarkFallback"]["truncated"])
         # Empty document with no body returns found=false, html="".
         self.assertFalse(out["emptyDoc"]["found"])
         self.assertEqual(out["emptyDoc"]["html"], "")

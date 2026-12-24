@@ -58,6 +58,7 @@
   // attributes and capitalized/free-text values (e.g. "Alice") redact to [redacted].
   const SAFE_E2E_ATTRS = new Set(["data-e2e", "data-e2e-state"]);
   const SAFE_E2E_VALUE = /^[a-z][A-Za-z0-9_:-]{0,63}$/;
+  const SAFE_E2E_DIGITS_RUN = /\d{8,}/;
   const E2E_AWEME_ID_ATTRS = new Set(["data-e2e-aweme-id", "data-e2e-vid"]);
   const AWEME_19_SHAPE = /^7\d{18}$/;
   // Safe static layout landmark IDs referenced by selectors.py; all other DOM ids are dropped.
@@ -79,7 +80,7 @@
     "tabpanel", "term", "textbox", "timer", "toolbar", "tooltip", "tree",
     "treegrid", "treeitem"
   ]);
-  const SAFE_VIEWBOX = /^[0-9][0-9.\s-]{0,63}$/;
+  const SAFE_VIEWBOX = /^-?(?:\d+\.?\d*|\.\d+)(?:[\s,]+-?(?:\d+\.?\d*|\.\d+)){3}$/;
   // sec_uid shape: any retained attribute whose value contains one is emitted as the
   // synthetic sec_uid alone (never the surrounding text), so exported skeletons stay
   // usable as fixtures without leaking the real identifier. sanitize_fixture_text on
@@ -98,7 +99,8 @@
     "play", "pause", "open", "closed", "active", "inactive", "on", "off",
     "checked", "unchecked", "visible", "hidden"
   ]);
-  const SKIP_CHILDREN = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "IFRAME"]);
+  const OMIT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT"]);
+  const SKIP_CHILDREN = new Set(["TEXTAREA", "IFRAME"]);
   // Pure-graphics SVG tags: an <svg> is serialized as a single node (viewBox kept)
   // and its subtree is never walked; these tags encountered outside an <svg> are
   // likewise emitted without descending into their children.
@@ -209,7 +211,7 @@
           out.push(name + '="' + value + '"');
         } else {
           const safe = SAFE_E2E_ATTRS.has(lower) && value.length <= 64
-            && SAFE_E2E_VALUE.test(value);
+            && SAFE_E2E_VALUE.test(value) && !SAFE_E2E_DIGITS_RUN.test(value);
           out.push(name + '="' + (safe ? escAttr(value) : "[redacted]") + '"');
         }
       } else if (lower === "role") {
@@ -221,7 +223,8 @@
         const safe = Boolean(allowed) && allowed.includes(v);
         out.push(name + '="' + (safe ? v : "[redacted]") + '"');
       } else if (lower === "viewbox") {
-        out.push('viewBox="' + (SAFE_VIEWBOX.test(value) ? escAttr(value) : "[redacted]") + '"');
+        const safeVb = value.length <= 64 && SAFE_VIEWBOX.test(value.trim());
+        out.push('viewBox="' + (safeVb ? escAttr(value.trim()) : "[redacted]") + '"');
       } else if (EDITOR_ENUM_ATTRS.has(lower)) {
         const safe = SAFE_EDITOR_VALUE.test(value);
         out.push(lower + '="' + (safe ? escAttr(value.toLowerCase()) : "[redacted]") + '"');
@@ -234,12 +237,13 @@
   };
 
   const serialize = (el, depth) => {
+    const upper = String(el.tagName || "").toUpperCase();
+    if (OMIT_TAGS.has(upper)) return "";
     if (nodeCount >= maxNodes) { truncated = true; return ""; }
     nodeCount += 1;
-    const tag = String(el.tagName || "div").toLowerCase();
+    const tag = upper ? upper.toLowerCase() : "div";
     const open = "<" + tag + attrsOf(el) + ">";
-    if (SKIP_CHILDREN.has(String(el.tagName || "").toUpperCase())
-        || SVG_GRAPHIC_TAGS.has(tag)) {
+    if (SKIP_CHILDREN.has(upper) || SVG_GRAPHIC_TAGS.has(tag)) {
       // <svg> counts as this one node; its graphics subtree is pruned, not
       // truncated, so the truncated flag stays untouched.
       return open + "</" + tag + ">";
@@ -251,13 +255,96 @@
     let inner = "";
     const kids = el.children || [];
     for (let i = 0; i < kids.length; i++) {
+      if (OMIT_TAGS.has(String(kids[i].tagName || "").toUpperCase())) continue;
       if (nodeCount >= maxNodes) { truncated = true; break; }
       inner += serialize(kids[i], depth + 1);
     }
     return open + inner + "</" + tag + ">";
   };
 
-  const html = serialize(hit.el, 0);
+  // Semantic-pruned traversal for broad landmark/body fallbacks (#root sits 10-28 levels
+  // above real [data-e2e] hooks on Douyin Web): keep only nodes carrying structural/semantic
+  // attributes (or input/textarea/svg[viewBox]) plus their ancestor chain, still hard-capped
+  // at maxNodes=300 and bounded traversal depth/visits.
+  const isSemanticFallbackNode = (el, tag) => {
+    if (tag === "textarea" || tag === "input") return true;
+    const list = el.attributes || [];
+    let hasViewBox = false;
+    for (let i = 0; i < list.length; i++) {
+      const lower = String(list[i].name || "").toLowerCase();
+      const value = String(list[i].value === null || list[i].value === undefined ? "" : list[i].value);
+      if (lower === "id" && SAFE_LANDMARK_IDS.has(value)) return true;
+      if (lower.startsWith("data-e2e")) return true;
+      if (lower === "role" && SAFE_ROLES.has(value.toLowerCase())) return true;
+      if (EDITOR_ENUM_ATTRS.has(lower)) return true;
+      if (lower === "data-state" && SAFE_STATE_VALUES.has(value.toLowerCase())) return true;
+      if (lower.startsWith("aria-")) {
+        const allowed = SAFE_ARIA_VALUES[lower];
+        if (Boolean(allowed) && allowed.includes(value.toLowerCase())) return true;
+      }
+      if (lower === "viewbox") hasViewBox = true;
+    }
+    return tag === "svg" && hasViewBox;
+  };
+
+  const serializeFallback = (rootEl) => {
+    const maxFallbackDepth = 36;
+    const maxFallbackVisited = 2000;
+    let visited = 0;
+    const kept = new Set();
+
+    const mark = (el, depth) => {
+      if (!el) return false;
+      const upper = String(el.tagName || "").toUpperCase();
+      if (OMIT_TAGS.has(upper)) return false;
+      if (visited >= maxFallbackVisited) { truncated = true; return false; }
+      visited += 1;
+      const tag = upper ? upper.toLowerCase() : "div";
+      const selfKeep = isSemanticFallbackNode(el, tag);
+      let childKeep = false;
+      if (!SKIP_CHILDREN.has(upper) && !SVG_GRAPHIC_TAGS.has(tag)) {
+        const kids = el.children || [];
+        if (depth >= maxFallbackDepth) {
+          if (kids.length) truncated = true;
+        } else {
+          for (let i = 0; i < kids.length; i++) {
+            if (mark(kids[i], depth + 1)) childKeep = true;
+          }
+        }
+      }
+      if (selfKeep || childKeep) {
+        kept.add(el);
+        return true;
+      }
+      return false;
+    };
+
+    mark(rootEl, 0);
+
+    const emit = (el) => {
+      const upper = String(el.tagName || "").toUpperCase();
+      if (OMIT_TAGS.has(upper)) return "";
+      if (nodeCount >= maxNodes) { truncated = true; return ""; }
+      nodeCount += 1;
+      const tag = upper ? upper.toLowerCase() : "div";
+      const open = "<" + tag + attrsOf(el) + ">";
+      if (SKIP_CHILDREN.has(upper) || SVG_GRAPHIC_TAGS.has(tag)) {
+        return open + "</" + tag + ">";
+      }
+      let inner = "";
+      const kids = el.children || [];
+      for (let i = 0; i < kids.length; i++) {
+        if (!kept.has(kids[i])) continue;
+        if (nodeCount >= maxNodes) { truncated = true; break; }
+        inner += emit(kids[i]);
+      }
+      return open + inner + "</" + tag + ">";
+    };
+
+    return emit(rootEl);
+  };
+
+  const html = captureTier === "fallback" ? serializeFallback(hit.el) : serialize(hit.el, 0);
   return {
     ok: true,
     found: captureTier === "target",
